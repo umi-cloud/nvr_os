@@ -37,14 +37,12 @@
 	};
 
 	/*
-	 * 两颗可控灯(第 8/11/12 页):
-	 * - work-led:LED2300 黄灯 "System_Work_LED",阳极经 4.7K 接 VCC_3V3,阴极接 GPIO5_D7
-	 *   (净标 WORK_PWM_LED),拉低点亮。产测 nvr-factory 按 /sys/class/leds/work-led 驱动它
-	 * - power-led:LED2000 绿灯 "System_Power_LED",GPIO5_D6(净标 SATA_LED)经 510R 接阳极,
-	 *   阴极接 SATA 电源座第 11 脚 SATA_DAS(硬盘自己的活动指示输出);另有一颗蓝灯 LED1
-	 *   反并联在同一对网络上。绿灯需 GPIO 高且 DAS 低才亮:不插硬盘时 DAS 悬空、没有回路,
-	 *   这颗"电源灯"不会亮;DAS 空闲电平随硬盘而异,极性待实测
-	 * GPIO5_D6/D7 由芯片引脚表(IRFPA_FSYNC/IRFPA_MCLK 为 VCCIO5 域最后两脚)推定
+	 * 两颗灯(第 8/11/12 页),各有插针/贴片双封装二选一(LED3/LED2300、LED1/LED2000):
+	 * - work-led:LED2300 电源/工作灯,阳极经 R2318 4.7K 接 VCC_3V3,阴极接 GPIO5_D7
+	 *   (净标 WORK_PWM_LED),拉低点亮,软件全控。产测 nvr-factory 按 /sys/class/leds/work-led 驱动它
+	 * - sata-led:LED2000 硬盘活动灯,GPIO5_D6(净标 SATA_LED)经 R2002 接阳极,阴极接 SATA 座
+	 *   P11 SATA_DAS。GPIO 置高只是给灯供电,亮灭由硬盘拉低 DAS 决定,不插盘不亮属正常
+	 * GPIO5_D6/D7 = PWM2_CH6/CH7_M0(pwm2m0-ch6/ch7-pins 为 <5 0x1e>/<5 0x1f>)
 	 */
 	gpio-leds {
 		compatible = "gpio-leds";
@@ -57,8 +55,8 @@
 			linux,default-trigger = "default-on";
 		};
 
-		power-led {
-			label = "power-led";
+		sata-led {
+			label = "sata-led";
 			gpios = <&gpio5 RK_PD6 GPIO_ACTIVE_HIGH>;
 			linux,default-trigger = "default-on";
 		};
@@ -441,5 +439,11 @@
  */
 &usb_drd_dwc3 {
 	dr_mode = "host";
+	status = "okay";
+};
+
+/* 硬件看门狗:SoC dtsi 默认 disabled,不开则 systemd RuntimeWatchdogSec 无 /dev/watchdog0 可喂,
+ * 卡死后不会复位,产测 watchdog 项也会失败(2026-10-29 上板发现) */
+&wdt {
 	status = "okay";
 };

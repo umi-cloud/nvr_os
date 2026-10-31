@@ -1,6 +1,6 @@
 # nvr-os — RK3566 / RV1126B Linux SDK
 
-主线是 RK3566。RV1126B 板子未到手,软件按原理图与 BOM 先行适配(产测、dts、打包已能出包,真机未验):RV1126B 于 2026-09-16 接入,自研 SATA 版型 `rv1126b-nvr-sata-v1.0` 于 2026-10-21
+主线是 RK3566。RV1126B 首板 2026-10-23 到手,原 BOM 的 4GB LPDDR3 颗粒进不了内核,2026-10-24 换 2GB 颗粒后可启动,内核/网口/产测在真机上的验证待做(产测、dts、打包已能出包):RV1126B 于 2026-09-16 接入,自研 SATA 版型 `rv1126b-nvr-sata-v1.0` 于 2026-10-21
 按原理图建档,**真机未验**(此前验证软件栈用的 Luckfox Aura 开发板板型已同日删除,
 实测结论保留在 git 历史与新板 dts 注释里)。单内核单 rootfs:
 - `kernel/`:6.1.172(armbian 官方镜像 `rk-6.1-rkr7.2`,无需账号)。2026-10-21 由 `rk-6.1-rkr6.1`(6.1.118)升级,
@@ -158,7 +158,7 @@ mkfirmware 必须在宿主机执行:buildroot 的 host 工具容器里跑不了(
   老化中心跳闪、通过常亮、任何一步失败慢闪(1 秒)。老化架无显示器,只看这颗灯
   ⚠ **开发板影响**:新刷机、没写过 SN 的板子开机会进产测、nvr-edge 不起来,开发时
   `nvr-factory stage set shipped` 后重启;产测上线前已写过 SN 的板子不受影响。未适配产测的板型(官方 EVB 等)直接正常启动。
-  **rv1126b-nvr-sata 已适配**(2026-10-21,未上板):项为 board ddr emmc eth usbeth sata usb rtc npu venc thermal watchdog,
+  **rv1126b-nvr-sata 已适配**(2026-10-21 建档,2026-10-29 首次真机跑通:board/ddr/emmc/eth/rtc/npu/venc/thermal/watchdog 过,sata/usb 因未接盘判失败,usbeth 因刷机时 C207 短接把 hub 按在复位里而找不到 RTL8152;eth 项的 sysfs speed 在 rv1126b 上读 EINVAL,nic_check 已加 dmesg 回退;rtc 项期望名改为 rockchip-rtc):项为 board ddr emmc eth usbeth sata usb rtc npu venc thermal watchdog,
   无 hdmi/tf;sata 项按"唯一的 5Gbps USB 盘"找 JMS578 后面的硬盘并报 uas/usb-storage,usb 项测前面板 USB2 口;
   板级阈值在 `etc/nvr/factory-rv1126b-nvr-sata.conf`(DDR 容量等待 BOM);NPU 模型按板型分
   (`npu-check-rv1126b.rknn`,来源见 mk-rootfs-bookworm.sh)。SN 前缀 `UMNVR1126`。
@@ -278,20 +278,22 @@ mkfirmware 必须在宿主机执行:buildroot 的 host 工具容器里跑不了(
     **真机未验**)。DTS `rv1126b-nvr-sata-v1.0`(独立 dts 不 include EVB dtsi,电源树照官方 EVB1 V12:
     CPU PWM 调压 + RK801 PMIC 供 NPU/LOGIC/DDR/1V8/3V3)+ 片段 `rv1126b-nvr.config`(在 Aura 片段基础上加
     SCSI/USB 存储/UAS、RTL8152、motorcomm/realtek PHY、gpio-leds)。
-    硬件(BOM 2026-10-22 核对):LPDDR3(容量 BOM 未标)、eMMC 64G、SoC 内置 RTC(CR1220 备电)、
+    硬件(BOM 2026-10-22 核对):LPDDR3(⚠ 首板 BOM 的 hynix H9CCNNNCLTMLAR 4GB QDP 料训练通过但真实读写出错、进不了内核,2026-10-24 换三星 K4E6E304EB-EGCF 2GB 后可启动;RV1126B 手册支持 2 rank 共 4GB,但该料不在 Rockchip AVL,4GB 方案须 FAE 确认或换料,详见硬件目录 docs/review-V1.0.md 末节)、eMMC 64G、SoC 内置 RTC(CR1220 备电)、
     千兆 RGMII **RTL8211F-CG**(原理图按 YT8531C 画,strap 含义不同,地址/时延上板读回;**M1 引脚组**,
     复位 GPIO5_B4;⚠ BOM 同时贴了晶振 Y6600 与 R6612/R6614 0R,按 YT8531C 的外部时钟接法,RTL8211F 这样接
     没有时钟,改法:去 R6612/R6614、补 C6605/C6606 18pF 走晶振,或去晶振与 R6612、把 25M 飞到 XTAL_IN)、
     USB 百兆 RTL8152B、**RTL8822BS WiFi/BT 模组已贴(U6200,SDIO+UART2)但 dts/内核未配**、
     音频(TCS7191A 功放、MIC、耳机座)已贴未配。J4 调试串口与 J9 USB 下载座 BOM 都贴(2.54mm 4 针),
-    引脚按 PCB 文件(PADS,4 层 177×178mm,元件全在顶层;原理图/PCB/BOM 与评审改板清单在
+    引脚按 PCB 文件(PADS,4 层 177×178mm,双面贴装(顶面 406 件、底面 199 件,LPDDR3 的 VREF 分压与时钟端接在 U3100 正下方的底面);原理图/PCB/BOM 与评审改板清单在
     `/data/Projects/UMI-NVR-RV1126B/`,2026-10-22 从本仓根目录迁出):
     J4 1=GND 2=TX 3=RX 4=3V3;J9 1=5V(勿接)2=D+ 3=D- 4=GND,J9 直接并在 PL2586 上游脚上。
     MaskRom 测试点 TP1500/TP1501 在 SoC 旁(117,97)/(117,95)mm。
     **RV1126B 无原生 SATA**:硬盘走 JMS578 USB3-SATA 桥——SS 对接 dwc3(固定 host,USB2 对接 PL2586 hub,
     hub 下游 2 个 USB-A + RTL8152B),JMS578 的 USB2 对接 EHCI 作降级。盘在系统里是 USB(UAS)盘,
     产测的 sata 项与 nvr-edge 挂盘逻辑若按 /dev/sda 的 SATA 属性判断需适配。
-    灯:work-led GPIO5_D7(低有效,产测用)、power-led GPIO5_D6(回路经硬盘 DAS 脚,不插盘不亮)。
+    灯(各有贴片/插针双封装二选一):work-led = LED2300/LED3,电源兼工作灯,3V3→4.7K→LED→GPIO5_D7,低有效,产测用;
+    sata-led = LED2000/LED1,硬盘活动灯,GPIO5_D6→R2002→LED→硬盘 DAS 脚,GPIO 置高只是供电、亮灭由硬盘决定,不插盘不亮。
+    板上没有不受软件控制的电源灯。R2002 原理图 510Ω 但 BOM 贴 4.7K,偏暗,V2.0 BOM 待改。
     无 SD 卡槽、无 USB-C 下载口(MaskRom 烧录)、音频与 WiFi 模组位未配。
     **上板待办**:RGMII 时延标定(现为 EVB 值,Aura 上这组值丢包 25%)、LED/PHY 复位极性、DAS 空闲电平
 - ⚠ **两块板的固件不通用,烧前先确认 `.BoardConfig.mk` 软链指向哪块**。SATA 板 dts 会
