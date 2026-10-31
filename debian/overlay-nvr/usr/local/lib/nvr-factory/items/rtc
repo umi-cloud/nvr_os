@@ -7,7 +7,7 @@ r=/sys/class/rtc/rtc0
 [ -d $r ] || { echo "no rtc0"; exit 1; }
 name=$(cut -d' ' -f1 $r/name)
 case "$(board)" in
-rv1126b-nvr-sata) want=rtc-rockchip ;;
+rv1126b-nvr-sata) want=rockchip-rtc ;;   # 6.1 内核里 SoC RTC 的 name 是 rockchip-rtc(2026-10-30 上板核对)
 *) want=hym8563 ;;
 esac
 case "$name" in *$want*) ;; *) echo "rtc0 is $name, expected $want (battery-backed)"; exit 1 ;; esac

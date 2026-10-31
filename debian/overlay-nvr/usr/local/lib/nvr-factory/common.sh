@@ -77,7 +77,13 @@ nic_check() {
 		sleep 1
 	done
 	[ "$(cat "$n/carrier" 2>/dev/null)" = 1 ] || { echo "$ifc no link"; return 1; }
-	speed=$(cat "$n/speed"); duplex=$(cat "$n/duplex")
+	speed=$(cat "$n/speed" 2>/dev/null); duplex=$(cat "$n/duplex" 2>/dev/null)
+	if [ -z "$speed" ] || [ "$speed" = -1 ]; then
+		# rv1126b 的 stmmac 读 sysfs speed 返回 EINVAL(2026-10-30 上板),退回取内核最后一条链路消息
+		local l; l=$(dmesg | grep -o "$ifc: Link is Up - [0-9]*[MG]bps/[A-Za-z]*" | tail -1)
+		case "$l" in *" - 1Gbps/"*) speed=1000 ;; *" - 100Mbps/"*) speed=100 ;; *" - 10Mbps/"*) speed=10 ;; esac
+		case "$l" in */Full) duplex=full ;; */Half) duplex=half ;; esac
+	fi
 	[ "$speed" = "$want" ] && [ "$duplex" = full ] ||
 		{ echo "$ifc link ${speed}M/${duplex}, need ${want}M/full"; return 1; }
 	for i in $(seq 30); do
