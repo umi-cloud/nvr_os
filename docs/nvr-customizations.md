@@ -94,7 +94,7 @@ systemd-run 代执行挂盘与写网络配置),改之前先读该文件的注释
 |---|---|
 | `tools/linux/Linux_Pack_Firmware/rockdev/rk356x-nvr-package-file` | update.img 打包清单,`build.sh updateimg` 依赖 |
 | `tools/linux/Linux_Pack_Firmware/rockdev/rv1126b-package-file` | 新增,rv1126b 打包清单(暂不含 oem/userdata) |
-| `u-boot/` | 2026-10-23 整棵换为 Rockchip 上游 `github.com/rockchip-linux/u-boot` next-dev **锁定在 `1c535d65b8`(2026-07-28)**,不自动跟进。next-dev 是原厂开发主线(SDK 发布包即其快照),此提交未经原厂发布测试,靠本项目上板验证兜底:2026-10-23 在 RK3566 SATA 板上验证启动、开机 logo 交接内核、HDMI 固定 RGB、SATA、双网口、reboot loader 与产测各项均正常(RV1126B 只编译通过)。相对此前的 rv1126b SDK(2025-06-20)多出 A/B 修复、RK3566 访问 AHCI 卡死修复、2026-03 批量 CVE 补丁与 RV1126B 大内存/温度驱动等;旧树备份在 `/data/backup/nvr-os-uboot-rv1126bsdk-20261023/`。本仓改动:`.gitignore` 追加 `/*.bin.digest`、`/*.bin.gz`;Makefile 的 `UBOOTVERSION` 由原厂写死的 `next-dev` 恢复为上游标准写法,并新增 `localversion`(内容为锁定的提交号),启动显示 `U-Boot 2017.09-1c535d65b8`;`2017.09` 是上游代码基线,不要改成拉取日期;换 u-boot 版本时同步改 `localversion` |
+| `u-boot/` | 2026-10-23 整棵换为 Rockchip 上游 `github.com/rockchip-linux/u-boot` next-dev **锁定在 `1c535d65b8`(2026-07-28)**,不自动跟进。next-dev 是原厂开发主线(SDK 发布包即其快照),此提交未经原厂发布测试,靠本项目上板验证兜底:2026-10-23 在 RK3566 SATA 板上验证启动、开机 logo 交接内核、HDMI 固定 RGB、SATA、双网口、reboot loader 与产测各项均正常(RV1126B 只编译通过)。相对此前的 rv1126b SDK(2025-06-20)多出 A/B 修复、RK3566 访问 AHCI 卡死修复、2026-03 批量 CVE 补丁与 RV1126B 大内存/温度驱动等;旧树备份在 `/data/backup/nvr-os-uboot-rv1126bsdk-20261023/`。本仓改动:`.gitignore` 追加 `/*.bin.digest`、`/*.bin.gz`;Makefile 的 `UBOOTVERSION` 由原厂写死的 `next-dev` 恢复为上游标准写法,并新增 `localversion`(内容为锁定的提交号),启动显示 `U-Boot 2017.09-1c535d65b8`;`2017.09` 是上游代码基线,不要改成拉取日期;换 u-boot 版本时同步改 `localversion`。2026-10-24 修 `include/configs/rv1126b_common.h`:上游把 `__stringify(KERNEL_ADDR1_R)` 写进引号里,宏不展开,内存大于 3GB 时 `kernel_addr1_r`/`kernel_addr1_aarch32_r` 解析成 0,改为引号外拼接(RV1126、RK3128 同名配置写的是字面量)。4GB 板尚未走到加载内核,这条路径未上板验证 |
 | `buildroot/fs/cpio/cpio.mk` | 一处改动 |
 | `docs/nvr-edge-integration.md` | rootfs 对下发组件承诺的 ABI 面 |
 | `docker/` | 编译环境,Dockerfile 与 run.sh,宿主机缺依赖必须走它 |
@@ -103,12 +103,14 @@ systemd-run 代执行挂盘与写网络配置),改之前先读该文件的注释
 
 `rkbin/` 的唯一提交是原厂的 checkpatch 脚本改动,不是本项目的。
 
+`rkbin/` 本项目改动(2026-10-24,RV1126B):新增 `bin/rv11/` 下 DDR v1.10、SPL v1.06(取自 rockchip-linux/rkbin)与 BL31 v1.14、BL32 v1.08(取自 **flipperdevices/rkbin**,它同步原厂内部提交,官方 GitHub 镜像 2026-06-26 后停更);`RKBOOT/RV1126BMINIALL.ini`、`RKTRUST/RV1126BTRUST.ini` 改指这些版本,内容与上游 ini 一致。BL32 的 `SEC=0`(上游默认),make.sh 不把 OP-TEE 打进 uboot.img,本固件不运行 OP-TEE;若以后启用 OP-TEE 且内存大于 3GB,必须用 BL32 v1.07 以上(v1.07 修了 DDR 从 0 起始被 TEE 判为非法地址)。旧版 v1.03/v1.07 文件保留在目录里未删。
+
 ## 上游更新状态
 
 核验日期 2026-10-21(上次 2026-09-09);同日已升级 librknnrt、RK3566 启动固件(DDR/BL31/BL32)与 Debian 安全更新,内核按决定不升。查法:内核看 armbian/linux-rockchip 各分支 Makefile;
 用户态库看 rockchip-linux/mpp、airockchip/librga、airockchip/rknn-toolkit2、JeffyCN/mirrors(libmali)
 与 tsukumijima/libmali-rockchip;启动固件看 **rockchip-linux/rkbin 的 GitHub 公开镜像**(不需要 Gerrit
-账号,上次记成"拉不到"是错的);Debian 对比 bookworm-security 的 Packages 与 rootfs 的 dpkg status。
+账号,上次记成"拉不到"是错的;⚠ 该镜像 2026-06-26 后停更,更新的原厂提交看 flipperdevices/rkbin);Debian 对比 bookworm-security 的 Packages 与 rootfs 的 dpkg status。
 
 | 组件 | 当前 | 上游最新 | 结论 |
 |---|---|---|---|
@@ -123,7 +125,7 @@ systemd-run 代执行挂盘与写网络配置),改之前先读该文件的注释
 | SPL / usbplug | v1.14 / v1.17 | v1.14 / v1.17 | 已是最新 |
 | BL31 | **v1.46**(2026-10-21 升级) | v1.46 | 已升,只修 dmcinfo 接口取容量 |
 | BL32(OP-TEE) | **v2.18**(2026-10-21 升级) | v2.18 | 已升,安全补丁、安全存储异常掉电恢复、PKCS11 修复 |
-| RV1126B 启动固件 | DDR v1.03 / SPL v1.03 / BL31 v1.07 | DDR v1.10(lp4x tb 版)/ SPL v1.06 / BL31 v1.13 | 有更新,随 RV1126B 自研板选型时一并评估 |
+| RV1126B 启动固件 | **DDR v1.10 / SPL v1.06 / BL31 v1.14 / BL32 v1.08**(2026-10-24 升级) | 同左(flipperdevices/rkbin 2026-09) | 已升。DDR v1.03→v1.10 对首板 4GB QDP LPDDR3 数据错误无改善;BL31 v1.14 为非 GPIO0 唤醒与 J/M 型号 CANFD;BL32 未打包 |
 | u-boot | rv1126b SDK 2025-06 树 | 未查 | 2026-09-16 换树,见上表 |
 | Debian 基础包 | 12.15,apt 快照 **2026-10-21** 重捕获 | 12.15 | 已升:13 个安全更新(openssl/libssl3、libexpat1、liblzma5、libpcre2、libpng16、libssh2、perl-base、ca-certificates、tzdata、gstreamer base/good 等)全部进镜像;gstreamer 1080p I420 经 RGA 闭环复测通过。构建脚本补了 `apt-get upgrade`,否则 debootstrap 基底里的包清空快照也升不上去 |
 
