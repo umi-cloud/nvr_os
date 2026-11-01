@@ -201,7 +201,8 @@ mkfirmware 必须在宿主机执行:buildroot 的 host 工具容器里跑不了(
   CPU0 1050 万次、其余三核各约 38 万)。4~6 路 RTSP over TCP 全走这条路,CPU0 先到顶。
   掩码留出 CPU0 给硬中断与 NAPI,和 IRQ 抢同一个核会互相打断
 - **网口灯**:RTL8211F LCR 由 PHY 节点 `realtek,led-lcr` 指定(stmmac 的 led_fixup 原来写死 0xc160),
-  NVR 板取 0xc20b(LED0 常亮 link,LED1/LED2 收发闪烁),两颗灯都闪、没有常亮则改回 0xc160
+  无 SATA 板取 0xc20b(LED0 常亮 link,LED1/LED2 收发闪烁);SATA 板 V2.1 的 RJ45 灯接 LED1(黄)、LED2(绿),取 0xae00(绿灯常亮 link,黄灯收发闪烁)。
+  USB 百兆口 RTL8152 由 USB 设备节点 `realtek,led-sel` 写 `PLA_LEDSEL`(LED0/1/2 各 4 位:10M/100M/1000M/ACT);SATA 板 V2.1 黄灯接 LED0、绿灯接 LED1,取 0x0c38(效果同千兆口,2026-11-01 实测),无该属性的板保持芯片默认 0x0ca9
 - **ssh host key 首启生成**:镜像不带 host key,`nvr-ssh-hostkeys.service` 首启 `ssh-keygen -A`,每台设备
   各不相同。代价是每刷一次固件 known_hosts 都会报 key 变化,开发期用 `-o StrictHostKeyChecking=no` 即可
 - **machine-id 出厂为空**(构建期 `: > /etc/machine-id`,`/var/lib/dbus/machine-id` 软链过去):

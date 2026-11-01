@@ -354,6 +354,30 @@
  * 要恢复调频,可按顺序试:vdd_logic/OPP 提到 950mV 对齐无 SATA 板;删 324/528 档只留
  * 780 以上;或用 ddrbin_tool 调 324 档 DDR3 时序。每一步都要重新跑压力验证。
  */
+/*
+ * 网口灯:V2.1 的 RJ45 座带灯,黄灯接 PHY LED1,绿灯接 PHY LED2,LED0 未接。
+ * 公共 dts 的 0xc20b 把 link 放在 LED0 上,这里会变成两颗灯都只随收发闪烁;
+ * 按常规改为 0xae00:绿灯(LED2)常亮表示 link,黄灯(LED1)随收发闪烁。
+ */
+&rgmii_phy1 {
+	realtek,led-lcr = <0xae00>;
+};
+
+/*
+ * USB 百兆口(RTL8152B)的灯:黄灯接 LED0,绿灯接 LED1。芯片默认 0x0ca9 在百兆下
+ * 是绿灯只闪、黄灯不亮;与千兆口统一为 0x0c38:绿灯常亮表示 link,黄灯随收发闪烁。
+ */
+&usb_host0_ehci {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	usb_eth: device@1 {
+		compatible = "usbbda,8152";
+		reg = <1>;
+		realtek,led-sel = <0x0c38>;
+	};
+};
+
 &dmc {
 	/*
 	 * 2026-09-10 第三次实测,仍然失败,已改回 disabled:

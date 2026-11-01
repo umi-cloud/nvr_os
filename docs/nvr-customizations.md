@@ -29,6 +29,7 @@
 | `arch/arm64/configs/rv1126b-nvr.config` | 新增 | RV1126B 板级片段,叠加在官方 `rv1126b_defconfig` 上(USB 存储/UAS、RTL8152、PHY、LED、MPP、容器) |
 | `arch/arm64/boot/dts/rockchip/Makefile` | 修改 | 加入 `rv1126b-nvr-sata-v1.0.dtb`(原 Luckfox Aura 条目已随该板型删除) |
 | `drivers/net/ethernet/stmicro/stmmac/stmmac_main.c` | 修改 | RTL8211F 网口灯 LCR 原来写死 0xc160,改为读 PHY 节点的 `realtek,led-lcr` |
+| `drivers/net/usb/r8152.c` | 修改 | RTL8152 网口灯:`r8152b_init` 读 USB 设备节点的 `realtek,led-sel` 写 `PLA_LEDSEL`,无该属性的板不变 |
 | `logo.bmp` / `logo_kernel.bmp` | 替换 | 开机 logo |
 | `.gitignore` | 修改 | 排除构建产物 |
 

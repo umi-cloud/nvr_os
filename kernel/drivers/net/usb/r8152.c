@@ -27,6 +27,7 @@
 #include <linux/firmware.h>
 #include <crypto/hash.h>
 #include <linux/usb/r8152.h>
+#include <linux/of.h>
 
 /* Information for net-next */
 #define NETNEXT_VERSION		"12"
@@ -6919,6 +6920,19 @@ static void rtl_tally_reset(struct r8152 *tp)
 	ocp_write_word(tp, MCU_TYPE_PLA, PLA_RSTTALLY, ocp_data);
 }
 
+/*
+ * RTL8152 网口灯:PLA_LEDSEL 按 LED0/1/2 各 4 位定义:
+ *   bit0 10M  bit1 100M  bit2 1000M  bit3 ACT(收发闪烁)。
+ * 可由 USB 设备节点的 realtek,led-sel 指定,未指定时保持芯片默认值(0x0ca9)。
+ */
+static void r8152b_led_config(struct r8152 *tp)
+{
+	u32 ledsel;
+
+	if (!of_property_read_u32(tp->udev->dev.of_node, "realtek,led-sel", &ledsel))
+		ocp_write_word(tp, MCU_TYPE_PLA, PLA_LEDSEL, ledsel);
+}
+
 static void r8152b_init(struct r8152 *tp)
 {
 	u32 ocp_data;
@@ -6926,6 +6940,8 @@ static void r8152b_init(struct r8152 *tp)
 
 	if (test_bit(RTL8152_INACCESSIBLE, &tp->flags))
 		return;
+
+	r8152b_led_config(tp);
 
 	data = r8152_mdio_read(tp, MII_BMCR);
 	if (data & BMCR_PDOWN) {
