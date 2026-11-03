@@ -305,6 +305,8 @@ mkfirmware 必须在宿主机执行:buildroot 的 host 工具容器里跑不了(
   换板后必须重编内核:`./docker/run.sh ./build.sh kernel` 再 mkfirmware/updateimg;
   rootfs 两块板共用,不必重建。快速自检:反编译 dtb 看 `rk809` 节点数,无 SATA 板应为 0。
   两块板的 dts 与 BoardConfig 直到 2026-09 才补入库(此前只有旧名 v10 在库里),改完记得 `git status`
+- **RK3566 DDR bin 必须改 CK 压摆率**:`phy_ddr3_clk_sr_when_odten/odtoff=31`(原厂默认 0;值取自这批板的原厂安卓固件)。
+  默认值下约一半 SATA 板 MaskRom 写训练全失败、工厂下载 Boot 失败。换 DDR 版本时用 `rkbin/tools/ddrbin_tool.py rk3568` 重做,见 docs/nvr-customizations.md
 - DDR 类型由 rkbin 闭源 blob 自动识别(DDR3/DDR4/LP4X 同一 blob),换内存不改源码;调参用 `rkbin/tools/ddrbin_tool`
 
 ## git 仓库结构(重要)
