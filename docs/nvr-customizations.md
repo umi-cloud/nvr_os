@@ -122,7 +122,7 @@ systemd-run 代执行挂盘与写网络配置),改之前先读该文件的注释
 | rknpu 驱动 | 0.9.8 | 随内核 | rkr7.2、6.12 里仍是 0.9.8 |
 | libmali | g52-g24p0 | g52 仍只有 g13p0、g24p0 | 没有与 g29p1 配套的用户态库,升内核前要先验证 g24p0 配 g29p1 kbase |
 | gst-rockchip 插件 | 1.14-4 | 按分支发布 | **刻意钉住**,重编后 1080p I420 走 RGA 必失败 |
-| RK3566 DDR 初始化 | **v1.26 1056MHz,改 CK 压摆率**(2026-11-03,`rk3566_ddr_1056MHz_v1.26_clksr31.bin`) | v1.26 | 原厂 bin 用 `ddrbin_tool.py rk3568` 只改 `phy_ddr3_clk_sr_when_odten=31`、`phy_ddr3_clk_sr_when_odtoff=31`(默认 0),取自这批板原厂安卓固件(X98KPRO,其 DDR 为 v1.16 780MHz 加同两项,逐字节核对一致)。默认值下工厂约一半板子 MaskRom 写训练全失败、下载 Boot 失败;改后失败板下载 Boot 通过。升级 DDR 版本时须重做这两项 |
+| RK3566 DDR 初始化 | **v1.16 780MHz,CK 压摆率 31**(2026-11-03,`rk3566_ddr_780MHz_v1.16_clksr31.bin`,与原厂安卓固件 X98KPRO 的 DDR bin 逐字节相同) | v1.26 | 原厂 bin 用 `ddrbin_tool.py rk3568` 只改 `phy_ddr3_clk_sr_when_odten/odtoff=31`(默认 0)。工厂失败板实测:默认 0 时写训练全失败、下载 Boot 失败;v1.26 1056MHz + 压摆率 31 开机 60 次 Bad page state 后 panic;v1.26 920MHz + 压摆率 31 能开机但老化第 1 轮 memtester FAILURE;v1.16 780MHz + 压摆率 31 正常开机。8 颗 x8 共用 CK/CA 负载重,余量只够 780MHz |
 | SPL / usbplug | v1.14 / v1.17 | v1.14 / v1.17 | 已是最新 |
 | BL31 | **v1.46**(2026-10-21 升级) | v1.46 | 已升,只修 dmcinfo 接口取容量 |
 | BL32(OP-TEE) | **v2.18**(2026-10-21 升级) | v2.18 | 已升,安全补丁、安全存储异常掉电恢复、PKCS11 修复 |

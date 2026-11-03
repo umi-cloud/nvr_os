@@ -73,7 +73,7 @@ SATA 板**用外挂 HYM8563**(i2c1@0x51,CR1220 纽扣电池备电,rtc0,内核 hc
 (断电两分钟能撑住只是靠电容)。两颗同时注册时 RK809 作为 MFD 子设备先抢 rtc0,
 `aliases { rtc0 = &hym8563 }` 无效,所以 nvr.config 关掉了 `CONFIG_RTC_DRV_RK808`。
 新板 HYM8563 从没写过时间时读出 2000 年,NTP 对时后内核十几秒内自动写入。fake-hwclock 已从 rootfs 裁掉。
-**DDR 调频(dmc)按板区分**:无 SATA 板开 auto-freq(324↔1056);**SATA 板 dmc 关闭、定频 1056**——
+**DDR 调频(dmc)按板区分**:无 SATA 板开 auto-freq(324↔1056);**SATA 板 dmc 关闭、定频于 loader 频率(780MHz,见下文 DDR bin 一条)**——
 该板开调频后随机 Oops(非法指令/PID 1 段错误),panic 时 cur_freq 均为 324MHz,loader 降 780 无改善,
 关 dmc 后 4 核+硬编压力与 memtester 1GB 全过。两板差异:无 SATA 板 dmc 的 center-supply 是 950mV 固定
 `vdd_fixed`(调频不动电压),SATA 板是 RK809 `vdd_logic` 900mV(真调压)。恢复调频的路径写在 SATA dts 注释里。
@@ -305,6 +305,7 @@ mkfirmware 必须在宿主机执行:buildroot 的 host 工具容器里跑不了(
   换板后必须重编内核:`./docker/run.sh ./build.sh kernel` 再 mkfirmware/updateimg;
   rootfs 两块板共用,不必重建。快速自检:反编译 dtb 看 `rk809` 节点数,无 SATA 板应为 0。
   两块板的 dts 与 BoardConfig 直到 2026-09 才补入库(此前只有旧名 v10 在库里),改完记得 `git status`
+- **RK3566 SATA 板 DDR 只能跑 780MHz**:1056/920MHz 在工厂失败板上分别 panic / 老化 memtester 出错(2026-11-03),8 颗 x8 共用 CK/CA 余量不足
 - **RK3566 DDR bin 必须改 CK 压摆率**:`phy_ddr3_clk_sr_when_odten/odtoff=31`(原厂默认 0;值取自这批板的原厂安卓固件)。
   默认值下约一半 SATA 板 MaskRom 写训练全失败、工厂下载 Boot 失败。换 DDR 版本时用 `rkbin/tools/ddrbin_tool.py rk3568` 重做,见 docs/nvr-customizations.md
 - DDR 类型由 rkbin 闭源 blob 自动识别(DDR3/DDR4/LP4X 同一 blob),换内存不改源码;调参用 `rkbin/tools/ddrbin_tool`
