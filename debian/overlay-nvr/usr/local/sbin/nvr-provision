@@ -10,6 +10,7 @@
 # vendor_storage_write() 的返回值(第 447 行调用后直接 return 0),所以 `vendor_storage -w`
 # **无论成败都退出 0** —— /dev/vendor_storage 打不开、ioctl 失败,命令行上一律看不出来。
 # 靠 set -e 挡不住,只能自己读回来逐字段比。校验不过时退出非零,产线工装据此拦下该机。
+# 报错一律英文:产测写号失败时把第一行报错原样显示在 tty1,fbcon 只有西文字形
 set -e
 
 # -t file 取原始字节:-t string 的输出带 "[INFO] VENDOR_SN_ID:" 等打印前缀,没有 SN 前缀可供截取
@@ -38,14 +39,14 @@ show() {
 }
 
 [ "$1" = show ] && { show; exit 0; }
-[ $# -eq 3 ] || { echo "用法: nvr-provision <SN 16位> <MAC-gmac1> <MAC-usb> | show" >&2; exit 2; }
+[ $# -eq 3 ] || { echo "usage: nvr-provision <SN(16 chars)> <MAC-gmac1> <MAC-usb> | show" >&2; exit 2; }
 sn=$1; m1=$(echo "$2" | tr 'A-F' 'a-f'); m2=$(echo "$3" | tr 'A-F' 'a-f')
-printf '%s' "$sn" | grep -qE '^[A-Za-z0-9]{16}$' || { echo "SN 必须为 16 位字母数字" >&2; exit 1; }
+printf '%s' "$sn" | grep -qE '^[A-Za-z0-9]{16}$' || { echo "SN must be 16 letters/digits: $sn" >&2; exit 1; }
 for m in "$m1" "$m2"; do
-	echo "$m" | grep -qE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || { echo "MAC 格式错误: $m" >&2; exit 1; }
-	case "$m" in ?[13579bdf]:*) echo "MAC 首字节最低位为 1(组播): $m" >&2; exit 1;; esac
+	echo "$m" | grep -qE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || { echo "bad MAC format: $m" >&2; exit 1; }
+	case "$m" in ?[13579bdf]:*) echo "multicast MAC (first byte odd): $m" >&2; exit 1;; esac
 done
-[ "$m1" != "$m2" ] || { echo "两个 MAC 不能相同" >&2; exit 1; }
+[ "$m1" != "$m2" ] || { echo "MAC1 and MAC2 are the same: $m1" >&2; exit 1; }
 hex="$(echo "$m1$m2" | tr -d ':')"
 
 vendor_storage -w VENDOR_SN_ID -t string -i "$sn" >/dev/null
@@ -57,16 +58,16 @@ got_sn=$(read_sn || true)
 got_hex=$(read_mac_hex || true)
 bad=0
 [ "$got_sn" = "$sn" ] || {
-	echo "校验失败 SN : 期望 $sn,回读 ${got_sn:-<空>}" >&2; bad=1
+	echo "vendor verify failed, SN: want $sn, got ${got_sn:-<empty>}" >&2; bad=1
 }
 [ "$got_hex" = "$hex" ] || {
-	echo "校验失败 MAC: 期望 $hex,回读 ${got_hex:-<空>}" >&2; bad=1
+	echo "vendor verify failed, MAC: want $hex, got ${got_hex:-<empty>}" >&2; bad=1
 }
 [ "$bad" = 0 ] || {
-	echo "vendor 区写入未生效,本机不可放行" >&2
+	echo "vendor storage write did not take effect, do not ship" >&2
 	exit 1
 }
 
 # USB 网口的 MAC 由 udev 按 .link 在开机时套上,这里立即生成文件,下次开机生效
-/usr/local/sbin/nvr-usb-eth-link
-echo "写入并校验通过,重启后生效:"; show
+/usr/local/sbin/nvr-usb-eth-link || { echo "failed to write USB NIC .link (SN/MAC already written)" >&2; exit 1; }
+echo "written and verified, effective after reboot:"; show

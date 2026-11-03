@@ -243,11 +243,13 @@ scan_provision() {
 			else note="too many MACs - scan SN to start over"; m1=; m2=; break; fi
 		done
 		[ -n "$sn" ] && [ -n "$m1" ] && [ -n "$m2" ] || continue
-		if cmd_provision "$sn" "$m1" "$m2"; then
+		# 失败原因既进 journal 也上屏:产线操作员看不到 journal
+		if cmd_provision "$sn" "$m1" "$m2" 2>"$FACTORY_RUN/provision.err"; then
 			exec 3<&-
 			return 0
 		fi
-		note="PROVISION FAILED (see journal) - scan SN to start over"
+		cat "$FACTORY_RUN/provision.err" >&2
+		note="PROVISION FAILED: $(head -1 "$FACTORY_RUN/provision.err" | tr -cd '[:print:]' | cut -c1-70) - scan SN to start over"
 		sn=; m1=; m2=
 	done
 }
@@ -299,6 +301,10 @@ aging_run() {
 		[ "$temp" -lt "$AGING_THERMAL_MAX_C" ] || fail="thermal ${temp}C >= ${AGING_THERMAL_MAX_C}C"
 		: > $SCREEN
 		for i in ddr1 ddr2 ddr3 npu venc; do
+			# memtester 出错后仍跑完整轮(256M 约 18 分钟)才返回非零,错误先出现在本轮输出里
+			if [ ! -f $AG/$i.fail ] && [ "${i#ddr}" != "$i" ] && grep -aq FAILURE $AG/$i.last 2>/dev/null; then
+				echo "FAILURE in round $(($(cat $AG/$i.rounds 2>/dev/null || echo 0) + 1))" > $AG/$i.fail
+			fi
 			if [ -f $AG/$i.fail ]; then
 				fail=${fail:-"$i $(cat $AG/$i.fail)"}
 				echo "$i|FAIL||$(cat $AG/$i.fail)" >> $SCREEN
@@ -319,6 +325,10 @@ aging_run() {
 	done
 	wait 2>/dev/null
 	rm -f $h264
+	# 到点被停掉的那一轮没有退出码,它已报出的内存错误只在输出里,判 PASS 前再查一次
+	[ -n "$fail" ] || for i in ddr1 ddr2 ddr3; do
+		grep -aq FAILURE $AG/$i.last 2>/dev/null && { fail="$i memtester FAILURE in last round"; break; }
+	done
 	clock=$(printf '%02d:%02d' $((el / 60)) $((el % 60)))
 	if [ -n "$fail" ]; then
 		printf '{"aging":"FAIL","reason":"%s","seconds":%d,"max_temp":%d}\n' "$(json_esc "$fail")" $el $max > $FACTORY_RUN/aging.json
