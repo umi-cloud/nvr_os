@@ -135,8 +135,9 @@ mkfirmware 必须在宿主机执行:buildroot 的 host 工具容器里跑不了(
   都退出 0,靠 `set -e` 挡不住。`nvr-provision` 因此在写完后**回读逐字段比对**,不一致即退出非零,
   产线工装应据退出码拦机。样机上实测过这个坑:MAC 有值而 SN 一直是空的,旧版脚本照样打印
   「已写入」并退出 0(`/proc/device-tree/serial-number` 那时回落到 SoC 芯片 ID)。
-  SN 16 位,前缀按芯片:rk3566 板 `UMNVR3566`、rv1126b 板 `UMNVR1126`(nvr-provision 与产测扫码解析
-  运行时看 dtb 决定);u-boot 下次启动把 SN 注入 `/serial-number`(nvr-edge/vsync 的设备 SN),
+  SN 只校验 16 位字母数字、不限前缀(2026-11-03 起;此前按芯片固定 `UMNVR3566`/`UMNVR1126`)。
+  产测扫码取条码中恰好 16 位的字母数字串作 SN,出现两个即整条拒绝;读回走 `-t file` 原始字节
+  (`-t string` 的输出带打印前缀);u-boot 下次启动把 SN 注入 `/serial-number`(nvr-edge/vsync 的设备 SN),
   MAC1 注入 gmac1(dts 别名 `ethernet0`,因此网口名是 **end0**);MAC2 给 USB 网口(r8152 无 EEPROM,
   开机随机):`nvr-usb-eth-link` 按 vendor 区生成 `/etc/systemd/network/20-usb-eth.link`,由 udev 在网卡
   出现、尚未 UP 时套上,**写文件后下次开机生效**。不要在运行中改 r8152 的 MAC(曾间歇性 Tx timeout
@@ -161,7 +162,7 @@ mkfirmware 必须在宿主机执行:buildroot 的 host 工具容器里跑不了(
   **rv1126b-nvr-sata 已适配**(2026-10-21 建档,2026-10-29 首次真机跑通:board/ddr/emmc/eth/rtc/npu/venc/thermal/watchdog 过,sata/usb 因未接盘判失败,usbeth 因刷机时 C207 短接把 hub 按在复位里而找不到 RTL8152;eth 项的 sysfs speed 在 rv1126b 上读 EINVAL,nic_check 已加 dmesg 回退;rtc 项期望名改为 rockchip-rtc):项为 board ddr emmc eth usbeth sata usb rtc npu venc thermal watchdog,
   无 hdmi/tf;sata 项按"唯一的 5Gbps USB 盘"找 JMS578 后面的硬盘并报 uas/usb-storage,usb 项测前面板 USB2 口;
   板级阈值在 `etc/nvr/factory-rv1126b-nvr-sata.conf`(DDR 容量等待 BOM);NPU 模型按板型分
-  (`npu-check-rv1126b.rknn`,来源见 mk-rootfs-bookworm.sh)。SN 前缀 `UMNVR1126`。
+  (`npu-check-rv1126b.rknn`,来源见 mk-rootfs-bookworm.sh)。
   **运行时输出一律英文**(fbcon 只有西文字形;注释仍用中文)。tty1 顶部彩色结论栏 + 全部测试项与测量值,
   内核只编 16x32 字体使 1080p 下可读(720p 一屏 22 行,SATA 板 13 项占 20 行,再加项要换布局)。
   ⚠ tty1 画面依赖 nvr.config 2026-10-20 补的 `CONFIG_FB`/`DRM_FBDEV_EMULATION`:此前内核 FB 未开,

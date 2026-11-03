@@ -1,5 +1,5 @@
 #!/bin/sh
-# 产线写入设备身份:SN(16 位字母数字,前缀按芯片:rk3566 板 UMNVR3566、rv1126b 板 UMNVR1126)
+# 产线写入设备身份:SN(16 位字母数字,不限前缀)
 # 与两个网口 MAC,落到 eMMC vendor 区。
 #   nvr-provision <SN> <MAC-gmac1> <MAC-usb>       写入、回读校验
 #   nvr-provision show                              只回读
@@ -12,17 +12,12 @@
 # 靠 set -e 挡不住,只能自己读回来逐字段比。校验不过时退出非零,产线工装据此拦下该机。
 set -e
 
-# SN 前缀按芯片定,rootfs 两颗芯片共用,只能运行时看 dtb
-sn_prefix() {
-	case "$(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null)" in
-	*rockchip,rv1126b*) echo UMNVR1126 ;;
-	*) echo UMNVR3566 ;;
-	esac
-}
-
+# -t file 取原始字节:-t string 的输出带 "[INFO] VENDOR_SN_ID:" 等打印前缀,没有 SN 前缀可供截取
 read_sn() {
-	vendor_storage -r VENDOR_SN_ID -t string 2>/dev/null |
-		grep -aoE 'UMNVR[0-9A-Za-z]+' | head -1
+	f=$(mktemp)
+	vendor_storage -r VENDOR_SN_ID -t file -i "$f" >/dev/null 2>&1 || true
+	tr -d '\0' < "$f" | grep -aoE '[0-9A-Za-z]+' | head -1
+	rm -f "$f"
 }
 
 # 回读 12 字节 MAC 区,输出 24 位小写 hex(两个 MAC 首尾相接)
@@ -45,9 +40,7 @@ show() {
 [ "$1" = show ] && { show; exit 0; }
 [ $# -eq 3 ] || { echo "用法: nvr-provision <SN 16位> <MAC-gmac1> <MAC-usb> | show" >&2; exit 2; }
 sn=$1; m1=$(echo "$2" | tr 'A-F' 'a-f'); m2=$(echo "$3" | tr 'A-F' 'a-f')
-pfx=$(sn_prefix)
-case "$sn" in $pfx??????? ) ;; *) echo "SN 必须为 $pfx 开头共 16 位" >&2; exit 1;; esac
-printf '%s' "$sn" | grep -qE '^[A-Za-z0-9]{16}$' || { echo "SN 只能含字母数字" >&2; exit 1; }
+printf '%s' "$sn" | grep -qE '^[A-Za-z0-9]{16}$' || { echo "SN 必须为 16 位字母数字" >&2; exit 1; }
 for m in "$m1" "$m2"; do
 	echo "$m" | grep -qE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || { echo "MAC 格式错误: $m" >&2; exit 1; }
 	case "$m" in ?[13579bdf]:*) echo "MAC 首字节最低位为 1(组播): $m" >&2; exit 1;; esac

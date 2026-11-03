@@ -47,15 +47,7 @@ stage_set() {
 	[ "$(stage_get)" = "$1" ] || { echo "failed to write stage: $1" >&2; return 1; }
 }
 
-sn_get() { vendor_read VENDOR_SN_ID | grep -aoE 'UMNVR[0-9A-Za-z]+' | head -1; }
-
-# SN 前缀按芯片:rk3566 板 UMNVR3566,rv1126b 板 UMNVR1126(与 nvr-provision 一致)
-sn_prefix() {
-	case "$(board)" in
-	rv1126b-*) echo UMNVR1126 ;;
-	*) echo UMNVR3566 ;;
-	esac
-}
+sn_get() { vendor_read VENDOR_SN_ID | grep -aoE '[0-9A-Za-z]+' | head -1; }
 
 # 所有 thermal zone 的最高温度(摄氏度)
 max_temp_c() {
