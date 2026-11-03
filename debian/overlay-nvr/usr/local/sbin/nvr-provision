@@ -52,6 +52,10 @@ hex="$(echo "$m1$m2" | tr -d ':')"
 vendor_storage -w VENDOR_SN_ID -t string -i "$sn" >/dev/null
 vendor_storage -w VENDOR_LAN_MAC_ID -t hex -i "$hex" >/dev/null
 sync
+# vendor 区写入不经块层,要对 eMMC 块设备 fsync 才会刷 eMMC 内部写缓存(同 common.sh vendor_flush)
+for b in /sys/block/mmcblk*; do
+	[ "$(cat "$b/device/type" 2>/dev/null)" = MMC ] && sync "/dev/${b##*/}"
+done
 
 # 回读校验(见文件头):写入命令的退出码不可信,以实际读回的内容为准
 got_sn=$(read_sn || true)

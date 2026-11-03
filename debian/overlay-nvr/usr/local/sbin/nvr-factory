@@ -364,12 +364,16 @@ aging_run() {
 # ---------- 命令 ----------
 
 cmd_boot() {
-	local st mode
+	local st mode i
 	mkdir -p $FACTORY_RUN
 	rm -f $ACTIVE
+	# vendor 区没就绪时阶段与 SN 都读成空,会把老化板误判成新板重跑单板测试;等一会儿,仍没有就报错
+	for i in $(seq 100); do vendor_ready && break; sleep 0.1; done
 	st=$(stage_get)
 	if [ -z "$(board)" ]; then
 		mode=normal # rootfs 多芯片共用,未适配产测的板型直接正常启动
+	elif ! vendor_ready; then
+		mode=novendor
 	else
 		case "$st" in
 		shipped) mode=normal ;;
@@ -406,6 +410,10 @@ cmd_auto() {
 			"factory flow complete - rebooting into normal mode   $(tr -d '{}"' < $AGING_RESULT 2>/dev/null | tr ',' ' ')"
 		sleep 3
 		cmd_finish --reboot || { led fail; draw 41 "FINISH FAILED   SN=$(sn_get)" "see journal - send to repair"; }
+		;;
+	novendor)
+		led fail
+		draw 41 "VENDOR STORAGE NOT READY - REBOOT" "stage/SN unreadable this boot; if it repeats after reboot, send to repair"
 		;;
 	*)
 		led fail

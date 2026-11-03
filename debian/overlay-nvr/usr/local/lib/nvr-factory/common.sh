@@ -40,10 +40,25 @@ vendor_read() {
 
 stage_get() { vendor_read "$STAGE_ID"; }
 
+# vendor 区驱动(sdmmc_vendor_storage.c)在内核线程里最多等 eMMC 3 秒,超时则本次开机不注册
+# /dev/vendor_storage。此时读出来全是空,不能当成"没写过"
+vendor_ready() { [ -c /dev/vendor_storage ]; }
+
+# vendor 区写入直接发 eMMC 读写命令,不经块层,不会刷 eMMC 内部写缓存;写完立刻断电可能丢
+# (回读校验读的是内核内存里的副本,证明不了已落盘)。对 eMMC 块设备 fsync 会下发 FLUSH_CACHE
+vendor_flush() {
+	local b
+	for b in /sys/block/mmcblk*; do
+		[ "$(cat "$b/device/type" 2>/dev/null)" = MMC ] && sync "/dev/${b##*/}"
+	done
+	return 0
+}
+
 # 写入后回读校验:vendor_storage -w 无论成败都退出 0(见 nvr-provision 文件头)
 stage_set() {
 	vendor_storage -w "$STAGE_ID" -t string -i "$1" >/dev/null 2>&1
 	sync
+	vendor_flush
 	[ "$(stage_get)" = "$1" ] || { echo "failed to write stage: $1" >&2; return 1; }
 }
 
