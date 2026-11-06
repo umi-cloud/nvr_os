@@ -75,9 +75,11 @@ max_temp_c() {
 }
 
 # 网口检查:有 link、协商到 $2 Mbps 全双工、DHCP 拿到地址、对网关(或 ETH_PING_TARGET)ping 零丢包。
+# ping 最多测 ETH_PING_TRIES 轮,有一轮零丢包即通过:几十块板同时测时网关会限速丢 ICMP,
+# 一轮偶发丢包不该判坏板;网口真有问题时每轮都丢,照样拦下。不放宽单轮丢包率,理由同上。
 # 成功输出一行结论,失败输出原因并返回 1
 nic_check() {
-	local ifc=$1 want=$2 n=/sys/class/net/$1 i speed duplex t out
+	local ifc=$1 want=$2 n=/sys/class/net/$1 i speed duplex t out loss
 	[ -d "$n" ] || { echo "no $ifc"; return 1; }
 	for i in $(seq 10); do
 		[ "$(cat "$n/carrier" 2>/dev/null)" = 1 ] && break
@@ -93,18 +95,23 @@ nic_check() {
 	fi
 	[ "$speed" = "$want" ] && [ "$duplex" = full ] ||
 		{ echo "$ifc link ${speed}M/${duplex}, need ${want}M/full"; return 1; }
-	for i in $(seq 30); do
+	for i in $(seq "$ETH_DHCP_WAIT_SEC"); do
 		ip -4 -o addr show dev "$ifc" | grep -q inet && break
 		sleep 1
 	done
-	ip -4 -o addr show dev "$ifc" | grep -q inet || { echo "$ifc no DHCP address"; return 1; }
+	ip -4 -o addr show dev "$ifc" | grep -q inet ||
+		{ echo "$ifc no DHCP address in ${ETH_DHCP_WAIT_SEC}s"; return 1; }
 	t=${ETH_PING_TARGET:-$(ip -4 route show default dev "$ifc" | awk '{print $3; exit}')}
 	[ -n "$t" ] || { echo "$ifc no default gateway and ETH_PING_TARGET unset"; return 1; }
-	out=$(ping -c "$ETH_PING_COUNT" -i 0.2 -W 1 -I "$ifc" "$t" 2>&1)
-	echo "$out" >&2
-	echo "$out" | grep -q ' 0% packet loss' ||
-		{ echo "$ifc ping $t $(echo "$out" | grep -o '[0-9.]*% packet loss')"; return 1; }
-	echo "$ifc ${want}M/full, ping $t 0% loss"
+	for i in $(seq "$ETH_PING_TRIES"); do
+		out=$(ping -c "$ETH_PING_COUNT" -i 0.2 -W 1 -I "$ifc" "$t" 2>&1)
+		echo "$out" >&2
+		echo "$out" | grep -q ' 0% packet loss' && { echo "$ifc ${want}M/full, ping $t 0% loss (try $i)"; return 0; }
+		loss=$(echo "$out" | grep -o '[0-9.]*% packet loss')
+		sleep 1
+	done
+	echo "$ifc ping $t ${loss:-failed} in all $ETH_PING_TRIES tries"
+	return 1
 }
 
 # 块设备顺序读速率(MB/s),绕过页缓存。$1=设备 $2=读取量(MB)
