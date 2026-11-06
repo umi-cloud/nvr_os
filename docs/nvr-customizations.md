@@ -42,7 +42,7 @@ RK809 与 HYM8563 的 RTC 取舍、电源域、RGMII 时延、ISP/CSI 链禁用�
 |---|---|---|
 | `mk-rootfs-bookworm.sh` | 新增 | bookworm rootfs 构建脚本,debootstrap 直建,不用 linaro 基底 |
 | `overlay-nvr/` | 新增 | 本项目应用层,42 个文件,见下表 |
-| `nvr-factory/npu-check.c` | 新增 | 产测 NPU 自检源码,构建时交叉编译进 `/usr/local/lib/nvr-factory/` |
+| `factory-test/npu-check.c` | 新增 | 产测 NPU 自检源码,构建时交叉编译进 `/usr/local/lib/factory-test/` |
 | `pkgbuild/` | 新增 | mpp/librga 的 bookworm arm64 打包配方与踩坑记录 |
 | `authorized_keys` | 新增 | 设备专用 ssh 公钥,构建时装入 `/root/.ssh/` |
 | `packages/` | 增删 | 换成 bookworm 构建的 deb;`packages/apt-mirror-bookworm/` 是本地 apt 快照 |
@@ -57,22 +57,22 @@ RK809 与 HYM8563 的 RTC 取舍、电源域、RGMII 时延、ISP/CSI 链禁用�
 | `usr/local/bin/vsync` | vsync 引导器 |
 | `usr/local/lib/nvr/nvr-edge` + `VERSION` | 出厂基线主程序与版本记录 |
 | `usr/local/lib/vsync/vsync` | vsync 出厂基线 |
-| `usr/local/sbin/nvr-provision` | 产线写 SN 与两个 MAC 到 vendor storage |
+| `usr/local/sbin/provision` | 产线写 SN 与两个 MAC 到 vendor storage |
 | `usr/local/bin/memtester` | 取自 Rockchip `overlay-debug`(4.5.0),产测 ddr 项与老化要用;rootfs 改 release 构建后不再带 overlay-debug |
-| `usr/local/sbin/nvr-factory` + `usr/local/lib/nvr-factory/` | 产测:按 vendor 区阶段标记决定开机行为,单板自动测试、tty1 显示、写号与出厂收尾 |
+| `usr/local/sbin/factory-test` + `usr/local/lib/factory-test/` | 产测:按 vendor 区阶段标记决定开机行为,单板自动测试、tty1 显示、写号与出厂收尾 |
 | `etc/nvr/factory.conf` | 产测判定阈值 |
 | `etc/nvr/factory-rv1126b-nvr-sata.conf` | RV1126B SATA 板的产测阈值覆盖(common.sh 按板型 source) |
-| `usr/lib/systemd/system/*.service.d/10-nvr-factory.conf` | 产测期间不启动 getty@tty1、nvr、vsync |
-| `usr/local/sbin/nvr-usb-eth-link` | 按 vendor 区第二个 MAC 生成 USB 网口的 `.link` |
-| `usr/local/sbin/nvr-hostname` | 主机名设为 `UMI-<SN 后 6 位>` |
-| `usr/local/sbin/nvr-net-tuning` | 开启 RPS,把收包处理摊到 CPU0 之外 |
+| `usr/lib/systemd/system/*.service.d/10-factory-mode.conf` | 产测期间不启动 getty@tty1、nvr、vsync |
+| `usr/local/sbin/usb-eth-mac` | 按 vendor 区第二个 MAC 生成 USB 网口的 `.link` |
+| `usr/local/sbin/hostname-from-sn` | 主机名设为 `UMI-<SN 后 6 位>` |
+| `usr/local/sbin/rps-tuning` | 开启 RPS,把收包处理摊到 CPU0 之外 |
 | `usr/local/sbin/netpolicy` | 双网口:每口一张路由表 + 源地址规则,千兆口无外网而 USB 口有时切换默认出口 |
 | `etc/sysctl.d/60-multihomed-arp.conf` | 两口同网段时只由 IP 所在网口应答 ARP |
 | `etc/systemd/resolved.conf.d/10-dns.conf` | DNS 用各网口 DHCP 下发的,阿里 DNS 兜底 |
 | `usr/lib/systemd/system/*.service` | 上述脚本的 unit,以及 nvr/vsync 主服务 |
 | `etc/nvr/` | MQTT CA 证书与两个组件的环境变量 |
-| `etc/systemd/system.conf.d/10-nvr-watchdog.conf` | PID 1 喂硬件看门狗,30 秒 |
-| `etc/systemd/journald.conf.d/10-nvr.conf` | 日志封顶 64M |
+| `etc/systemd/system.conf.d/10-watchdog.conf` | PID 1 喂硬件看门狗,30 秒 |
+| `etc/systemd/journald.conf.d/10-size-limit.conf` | 日志封顶 64M |
 
 `nvr.service` 的沙箱配置与 nvr-edge 的行为强耦合(`ProtectSystem=full` 下靠
 systemd-run 代执行挂盘与写网络配置),改之前先读该文件的注释。

@@ -117,16 +117,16 @@ else
 	echo -e "\033[33m 未找到交叉编译器或 external/rktoolkit,跳过 vendor_storage \033[0m"
 fi
 
-# 产测 NPU 自检(nvr-factory/npu-check.c)与测试模型。头文件和模型取自 external/rknpu2
+# 产测 NPU 自检(factory-test/npu-check.c)与测试模型。头文件和模型取自 external/rknpu2
 # (不入库);缺了只告警,镜像照出,但产测的 npu 项会判失败,产测固件必须带上
 RKNPU2=../external/rknpu2
 NPU_MODEL=$RKNPU2/examples/rknn_common_test/model/RK356X/mobilenet_v1.rknn
 if [ -n "$CROSS_GCC" ] && [ -f $NPU_MODEL ]; then
-	$CROSS_GCC -O2 -o /tmp/npu-check.$$ nvr-factory/npu-check.c \
+	$CROSS_GCC -O2 -o /tmp/npu-check.$$ factory-test/npu-check.c \
 		-I $RKNPU2/runtime/RK356X/Linux/librknn_api/include \
 		-L packages/$ARCH/rknpu2/rknpu2-rk356x-v2.5.0 -lrknnrt
-	sudo install -D -m 755 /tmp/npu-check.$$ $TARGET_ROOTFS_DIR/usr/local/lib/nvr-factory/npu-check
-	sudo install -m 644 $NPU_MODEL $TARGET_ROOTFS_DIR/usr/local/lib/nvr-factory/npu-check.rknn
+	sudo install -D -m 755 /tmp/npu-check.$$ $TARGET_ROOTFS_DIR/usr/local/lib/factory-test/npu-check
+	sudo install -m 644 $NPU_MODEL $TARGET_ROOTFS_DIR/usr/local/lib/factory-test/npu-check.rknn
 	rm -f /tmp/npu-check.$$
 	echo -e "\033[36m 产测 npu-check 已编入 \033[0m"
 else
@@ -136,7 +136,7 @@ fi
 # RV1126B 目录,文件取自 /data/backup/sdk-inspect/rknpu2x/usr/share/model/RV1126B/,手工放到这里
 NPU_MODEL_RV1126B=$RKNPU2/examples/rknn_mobilenet_demo/model/RV1126B/mobilenet_v1.rknn
 if [ -f $NPU_MODEL_RV1126B ]; then
-	sudo install -D -m 644 $NPU_MODEL_RV1126B $TARGET_ROOTFS_DIR/usr/local/lib/nvr-factory/npu-check-rv1126b.rknn
+	sudo install -D -m 644 $NPU_MODEL_RV1126B $TARGET_ROOTFS_DIR/usr/local/lib/factory-test/npu-check-rv1126b.rknn
 	echo -e "\033[36m RV1126B 版 NPU 测试模型已装入 \033[0m"
 else
 	echo -e "\033[31m 未找到 RV1126B 版 NPU 模型,rv1126b 板产测 npu 项将判失败 \033[0m"
@@ -201,7 +201,7 @@ EOF
 fi
 
 # 主机名 / hosts / fstab / dns(chroot 内 apt 需要)
-# rootfs 多芯片共用,默认名不带芯片型号;有序列号的板子开机由 nvr-hostname 改成 UMI-<SN后6位>
+# rootfs 多芯片共用,默认名不带芯片型号;有序列号的板子开机由 hostname-from-sn 改成 UMI-<SN后6位>
 echo nvr | sudo tee $TARGET_ROOTFS_DIR/etc/hostname > /dev/null
 sudo tee $TARGET_ROOTFS_DIR/etc/hosts > /dev/null <<'EOF'
 127.0.0.1	localhost
@@ -247,7 +247,7 @@ RouteMetric=100
 # 重新生成 machine-id,DHCP 服务器当成新设备另发地址。实测同一块板刷几次换了三个 IP,
 # 出厂重刷或现场恢复出厂后依赖固定 IP 的对接方会断
 ClientIdentifier=mac
-# 主机名由 nvr-hostname 按 SN 定为 UMI-<后 6 位>,不让 DHCP 下发的主机名覆盖;
+# 主机名由 hostname-from-sn 按 SN 定为 UMI-<后 6 位>,不让 DHCP 下发的主机名覆盖;
 # 不关的话 networkd 每次拿到租约都去改主机名,被拒后报 "Could not set hostname: Access denied"
 UseHostname=no
 
@@ -289,7 +289,7 @@ EOF
 # 实测(2026-08):ntp.aliyun.com stratum3/24ms、ntp1 stratum2/11ms。
 # FallbackNTP 仅在阿里云全部不可达时才启用,给无 RTC 的板子留条后路。
 sudo mkdir -p $TARGET_ROOTFS_DIR/etc/systemd/timesyncd.conf.d
-sudo tee $TARGET_ROOTFS_DIR/etc/systemd/timesyncd.conf.d/10-nvr.conf > /dev/null <<'EOF'
+sudo tee $TARGET_ROOTFS_DIR/etc/systemd/timesyncd.conf.d/10-ntp-servers.conf > /dev/null <<'EOF'
 [Time]
 NTP=ntp.aliyun.com ntp1.aliyun.com
 FallbackNTP=cn.pool.ntp.org
@@ -394,7 +394,7 @@ echo root:root | chpasswd
 # ssh 策略写成 drop-in:sshd_config 第 12 行的 Include 在主文件设置之前,
 # 先出现的配置生效,drop-in 因此权威,且回滚只需删这一个文件
 if [ -s /root/.ssh/authorized_keys ]; then
-	cat > /etc/ssh/sshd_config.d/10-nvr.conf <<'SSHD'
+	cat > /etc/ssh/sshd_config.d/10-key-only.conf <<'SSHD'
 # 仅密钥登录。密码认证关闭后,root 密码只对串口 console 有效。
 PermitRootLogin prohibit-password
 PubkeyAuthentication yes
@@ -424,9 +424,9 @@ for u in apt-daily.timer apt-daily-upgrade.timer e2scrub_all.timer dpkg-db-backu
 done
 systemctl disable adbd.service e2scrub_reap.service 2>/dev/null || true
 
-# ssh host key:镜像里不带,首启由 nvr-ssh-hostkeys.service 生成,每台设备各不相同
+# ssh host key:镜像里不带,首启由 ssh-hostkeys.service 生成,每台设备各不相同
 rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub
-systemctl enable nvr-ssh-hostkeys.service
+systemctl enable ssh-hostkeys.service
 
 # machine-id:同 ssh host key,是每台设备必须唯一的身份,不能随镜像出厂。
 # 截成 0 字节是 systemd 约定的「首启」标记,PID 1 开机自行生成并落盘。
@@ -442,23 +442,23 @@ ln -sf /etc/machine-id /var/lib/dbus/machine-id
 systemctl mask systemd-firstboot.service
 
 # USB 网口 MAC:按 vendor 区第二个 MAC 生成 .link,由 udev 开机套用(不在运行中改 MAC)
-if [ -f /lib/systemd/system/nvr-usb-eth-link.service ]; then
-	systemctl enable nvr-usb-eth-link.service
+if [ -f /lib/systemd/system/usb-eth-mac.service ]; then
+	systemctl enable usb-eth-mac.service
 fi
 
 # 主机名唯一化(UMI-<SN 后 6 位>),两块板同名会被路由器派同一个 IP
 # RPS:GMAC 单队列,中断固定在 CPU0,不开 RPS 时整条收包路径都挤在一个核上
-if [ -f /lib/systemd/system/nvr-net-tuning.service ]; then
-	systemctl enable nvr-net-tuning.service
+if [ -f /lib/systemd/system/rps-tuning.service ]; then
+	systemctl enable rps-tuning.service
 fi
 
-if [ -f /lib/systemd/system/nvr-hostname.service ]; then
-	systemctl enable nvr-hostname.service
+if [ -f /lib/systemd/system/hostname-from-sn.service ]; then
+	systemctl enable hostname-from-sn.service
 fi
 
-# 产测:开机读厂商区阶段标记,未出厂的板子跑产测、不启动业务(见 /usr/local/sbin/nvr-factory)
-if [ -f /lib/systemd/system/nvr-factory.service ]; then
-	systemctl enable nvr-factory-stage.service nvr-factory.service
+# 产测:开机读厂商区阶段标记,未出厂的板子跑产测、不启动业务(见 /usr/local/sbin/factory-test)
+if [ -f /lib/systemd/system/factory-test.service ]; then
+	systemctl enable factory-stage.service factory-test.service
 fi
 
 # 串口控制台:内核 cmdline 是 console=tty1 console=ttyFIQ0,但 Debian 只自动启用

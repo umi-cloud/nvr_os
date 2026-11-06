@@ -64,7 +64,7 @@
 
 电源方案(无 SATA 板):无 I2C PMIC(i2c0 禁用是刻意的)——vdd_cpu/vdd_logic 为 PWM 调压 DC-DC
 (800-1200mV,DVFS 有效),其余固定 LDO;SATA 板改用 RK809-5(vdd_cpu 仍 PWM 调压)。
-NTP 源钉阿里云(`/etc/systemd/timesyncd.conf.d/10-nvr.conf`:`ntp.aliyun.com ntp1.aliyun.com`,
+NTP 源钉阿里云(`/etc/systemd/timesyncd.conf.d/10-ntp-servers.conf`:`ntp.aliyun.com ntp1.aliyun.com`,
 cn.pool 兜底)——Debian 默认池会先连试境外 IPv6 地址超时数轮,无 RTC 的板子这段时间只能用旧时间。
 注意 ntp2~ntp7.aliyun.com 与 ntp.aliyun.com 是同一个 anycast 地址,列多个不增加冗余。
 RTC:无 SATA 板无 RTC,靠 systemd-timesyncd clock file(每分钟落盘)恢复时间;
@@ -122,35 +122,35 @@ mkfirmware 必须在宿主机执行:buildroot 的 host 工具容器里跑不了(
 
 - **NVR 板(nvr-ddr3)**:Debian 12 bookworm **headless**(glibc 2.36),`debian/mk-rootfs-bookworm.sh` debootstrap 直建,含 mpp/rga/rknpu2(rknn_server 默认启用,连板调试即插即用)、libmali-g24p0-x11-wayland-gbm、gst 1.22+rkmpp 插件
 - **ssh 仅密钥登录**:公钥来自 `debian/authorized_keys`(入库,追加一行即多一把),
-  装到 `/root/.ssh/` 后由 `sshd_config.d/10-nvr.conf` 关掉密码认证。用 drop-in 是因为
+  装到 `/root/.ssh/` 后由 `sshd_config.d/10-key-only.conf` 关掉密码认证。用 drop-in 是因为
   主文件第 12 行的 `Include` 在设置之前,sshd 取先出现的值。构建时若无该文件则自动
   保持密码登录(没公钥还禁密码 = 造出登不上的机器)。root 密码仍是 root/root,
   但**只对串口 console 有效**,是密钥丢失时的唯一后路
 - **串口控制台**:`serial-getty@ttyFIQ0` 已启用,root/root 密码登录(Rockchip overlay 原来写死
   `--autologin root` 免密进 shell,构建脚本已 sed 掉)。`systemctl reboot loader` 可远程进烧写模式,
   不用按 recovery 键
-- **设备身份(vendor storage,eMMC 末尾厂商区)**:`nvr-provision <SN> <MAC1> <MAC2>` 写入,`show` 回读。
+- **设备身份(vendor storage,eMMC 末尾厂商区)**:`provision <SN> <MAC1> <MAC2>` 写入,`show` 回读。
   ⚠ **写入命令的退出码不可信**:原厂 `external/rktoolkit/vendor_storage.c` 的 main() 丢掉了
   `vendor_storage_write()` 的返回值(第 447 行调用后直接 `return 0`),`vendor_storage -w` 无论成败
-  都退出 0,靠 `set -e` 挡不住。`nvr-provision` 因此在写完后**回读逐字段比对**,不一致即退出非零,
+  都退出 0,靠 `set -e` 挡不住。`provision` 因此在写完后**回读逐字段比对**,不一致即退出非零,
   产线工装应据退出码拦机。样机上实测过这个坑:MAC 有值而 SN 一直是空的,旧版脚本照样打印
   「已写入」并退出 0(`/proc/device-tree/serial-number` 那时回落到 SoC 芯片 ID)。
   SN 只校验 16 位字母数字、不限前缀(2026-11-03 起;此前按芯片固定 `UMNVR3566`/`UMNVR1126`)。
   产测扫码取条码中恰好 16 位的字母数字串作 SN,出现两个即整条拒绝;读回走 `-t file` 原始字节
   (`-t string` 的输出带打印前缀);u-boot 下次启动把 SN 注入 `/serial-number`(nvr-edge/vsync 的设备 SN),
   MAC1 注入 gmac1(dts 别名 `ethernet0`,因此网口名是 **end0**);MAC2 给 USB 网口(r8152 无 EEPROM,
-  开机随机):`nvr-usb-eth-link` 按 vendor 区生成 `/etc/systemd/network/20-usb-eth.link`,由 udev 在网卡
+  开机随机):`usb-eth-mac` 按 vendor 区生成 `/etc/systemd/network/20-usb-eth.link`,由 udev 在网卡
   出现、尚未 UP 时套上,**写文件后下次开机生效**。不要在运行中改 r8152 的 MAC(曾间歇性 Tx timeout
   卡死并冻结整机网络)。Debian 的 `73-usb-net-by-mac.link` 会抢先匹配 USB 网卡、盖掉 persistent 策略,
   这就是它原来每次开机 MAC 都变的原因。工具是官方
   `external/rktoolkit/vendor_storage.c`,构建期交叉编译进 `/usr/local/sbin`。**upgrade_tool 只能写 SN 不能写 MAC**
-- **产测 `nvr-factory`**(单板自动测试 + 扫码写号 + 120 分钟老化 + 组装后自动收尾;人工项未做):
-  开机由 `nvr-factory-stage.service` 读 vendor 区阶段标记(`VENDOR_CUSTOM_ID_20`):空且无 SN → 单板测试,
+- **产测 `factory-test`**(单板自动测试 + 扫码写号 + 120 分钟老化 + 组装后自动收尾;人工项未做):
+  开机由 `factory-stage.service` 读 vendor 区阶段标记(`VENDOR_CUSTOM_ID_20`):空且无 SN → 单板测试,
   `pcba-pass` → **老化**(`AGING_MINUTES` 默认 120 分钟,3 路 memtester + NPU + 硬编码循环满载,每 10 秒巡检,
   任一路报错或温度超 `AGING_THERMAL_MAX_C` 判失败;**必须一次开机连续跑满,中途断电下次从零重来**,
   因为只有跑满才写 `aging-pass`),`aging-pass` → **组装后上电即自动收尾**(不快检不扫码,清现场、
   阶段 → `shipped`,然后**重启**而非关机:组装工位若没上过电,第一次上电的就是用户)→ 正常启动;
-  ssh 手动 `nvr-factory finish` 仍默认关机。收尾清空 machine-id,DHCP 客户端标识随之变化,IP 会变;
+  ssh 手动 `factory-test finish` 仍默认关机。收尾清空 machine-id,DHCP 客户端标识随之变化,IP 会变;
   **产测期间 getty@tty1、nvr、vsync 都不启动**(drop-in 条件)。
   **工作灯约定**(V2.1:LED2001 与 LED1 并联,经 R2008 510R 由 GPIO0_C3 驱动,高电平两颗同亮,状态始终一致;
   J8(2P,未贴)1 脚为灯正极、2 脚为地,可外接面板灯。开机早期 GPIO 未驱动时两颗都不亮,没有独立电源灯。
@@ -158,7 +158,7 @@ mkfirmware 必须在宿主机执行:buildroot 的 host 工具容器里跑不了(
   SATA 灯 LED2/LED3 由 GPIO3_D0 使能、硬盘 DAS 驱动,不受产测控制):单板测试中快闪、
   老化中心跳闪、通过常亮、任何一步失败慢闪(1 秒)。老化架无显示器,只看这颗灯
   ⚠ **开发板影响**:新刷机、没写过 SN 的板子开机会进产测、nvr-edge 不起来,开发时
-  `nvr-factory stage set shipped` 后重启;产测上线前已写过 SN 的板子不受影响。未适配产测的板型(官方 EVB 等)直接正常启动。
+  `factory-test stage set shipped` 后重启;产测上线前已写过 SN 的板子不受影响。未适配产测的板型(官方 EVB 等)直接正常启动。
   **rv1126b-nvr-sata 已适配**(2026-10-21 建档,2026-10-29 首次真机跑通:board/ddr/emmc/eth/rtc/npu/venc/thermal/watchdog 过,sata/usb 因未接盘判失败,usbeth 因刷机时 C207 短接把 hub 按在复位里而找不到 RTL8152;eth 项的 sysfs speed 在 rv1126b 上读 EINVAL,nic_check 已加 dmesg 回退;rtc 项期望名改为 rockchip-rtc):项为 board ddr emmc eth usbeth sata usb rtc npu venc thermal watchdog,
   无 hdmi/tf;sata 项按"唯一的 5Gbps USB 盘"找 JMS578 后面的硬盘并报 uas/usb-storage,usb 项测前面板 USB2 口;
   板级阈值在 `etc/nvr/factory-rv1126b-nvr-sata.conf`(DDR 容量等待 BOM);NPU 模型按板型分
@@ -174,12 +174,12 @@ mkfirmware 必须在宿主机执行:buildroot 的 host 工具容器里跑不了(
   YCbCr444 时默认输出 YUV444,内核接管 logo 沿用它,与内核默认的 RGB 对不上,黑底显示成紫色
   (2026-10-21 实测)。该属性只有 u-boot 读(u-boot 用的是内核 dtb),内核默认就是 RGB
   ⚠ 只往 tty1 写字不够:fbcon 接管时的普通提交替换不掉 logo 图层,画面会停在 logo 上(getty 能切过去是因为
-  它把终端重置回文本模式)。`nvr-factory` 的 `fb_show` 用 perl 发 KDSETMODE 图形→文本触发强制提交,其他要上屏的程序照此处理
+  它把终端重置回文本模式)。`factory-test` 的 `fb_show` 用 perl 发 KDSETMODE 图形→文本触发强制提交,其他要上屏的程序照此处理
   **写号用扫码枪插主板**:主板贴预印条码(SN + 两个 MAC,条码里先 MAC1 千兆、后 MAC2 USB 网口),单板全过后
-  屏幕提示扫码,`nvr-factory` 从 tty1 读一行、严格解析(对不上的片段整条拒绝,提示重扫)后调 nvr-provision。
+  屏幕提示扫码,`factory-test` 从 tty1 读一行、严格解析(对不上的片段整条拒绝,提示重扫)后调 provision。
   不能防重号(板子看不到别的板)。真实条码格式待拿到标签核对;带 `MAC1:` 之类文字前缀的格式目前会被拒。
-  明细 JSON 在 `/run/nvr-factory/`,ssh 上也可调 `nvr-factory result/provision/finish`。
-  屏幕与工作灯只在产测模式(`/run/nvr-factory/active` 存在)下才动:出厂后 ssh 调 `nvr-factory test`
+  明细 JSON 在 `/run/factory-test/`,ssh 上也可调 `factory-test result/provision/finish`。
+  屏幕与工作灯只在产测模式(`/run/factory-test/active` 存在)下才动:出厂后 ssh 调 `factory-test test`
   排查问题不会弄乱用户的 HDMI 画面和灯
   写号只认本次开机**完整跑完且无跳过项**的 PASS。判定阈值在 `/etc/nvr/factory.conf`(DDR 容量等待按 BOM 校准)。
   npu 项依赖构建时从 `external/rknpu2`(不入库)取头文件与 mobilenet 模型编出 `npu-check`,缺则该项判失败。
@@ -187,7 +187,7 @@ mkfirmware 必须在宿主机执行:buildroot 的 host 工具容器里跑不了(
   npu/venc/thermal/watchdog 通过,单板约 75 秒(memtester 占 60 秒);旧版 mobilenet 模型在 librknnrt 2.3.2/2.5.0 上均可用,
   单次推理约 5ms。sata/usb3/tf/hdmi 因没接工装盘、U 盘、TF 卡、显示器判失败,**这四项的通过路径未验证**。
   阶段切换、systemd 单元、tty1 画面、写号与 finish 只在开发机上用替身跑过,未上板
-- **主机名** `UMI-<SN 后 6 位>`(`nvr-hostname.service` 每次开机幂等):两块板同名时路由器按主机名派同一 IP
+- **主机名** `UMI-<SN 后 6 位>`(`hostname-from-sn.service` 每次开机幂等):两块板同名时路由器按主机名派同一 IP
 - **两个网口都走 DHCP,千兆 end0 优先**(`08-usb-eth.network` metric 2000,`10-lan.network` metric 100):
   两口同网段时内核只看 metric,相同会把 RTSP 和默认出口压到 100M 的 RTL8152 上(实测踩过)。
   **USB 口按 `Driver=r8152` 匹配且文件名排在前面**(networkd 取字典序第一个匹配的 .network):
@@ -207,14 +207,14 @@ mkfirmware 必须在宿主机执行:buildroot 的 host 工具容器里跑不了(
   - `sysctl.d/60-multihomed-arp.conf`:`arp_ignore=1`、`arp_announce=2`,同网段时两口不再替对方应答 ARP
   - IPv6 RA 默认路由 metric 同样 end0 100、USB 口 2000;源地址路由与上行切换只做了 IPv4
   - 摄像头内网没有 DHCP(全静态 IP)时千兆口拿不到地址,要靠 nvr-edge 写 `05-` 配置,未做
-- **RPS 收包分流**(`nvr-net-tuning.service`,`rps_cpus=0xe`):GMAC 只有一个 RX 队列,中断固定
+- **RPS 收包分流**(`rps-tuning.service`,`rps_cpus=0xe`):GMAC 只有一个 RX 队列,中断固定
   落在 CPU0,不开 RPS 时从软中断到 TCP 协议栈整条收包路径都挤在这一个核上(实测 NET_RX 软中断
   CPU0 1050 万次、其余三核各约 38 万)。4~6 路 RTSP over TCP 全走这条路,CPU0 先到顶。
   掩码留出 CPU0 给硬中断与 NAPI,和 IRQ 抢同一个核会互相打断
 - **网口灯**:RTL8211F LCR 由 PHY 节点 `realtek,led-lcr` 指定(stmmac 的 led_fixup 原来写死 0xc160),
   无 SATA 板取 0xc20b(LED0 常亮 link,LED1/LED2 收发闪烁);SATA 板 V2.1 的 RJ45 灯接 LED1(黄)、LED2(绿),取 0xae00(绿灯常亮 link,黄灯收发闪烁)。
   USB 百兆口 RTL8152 由 USB 设备节点 `realtek,led-sel` 写 `PLA_LEDSEL`(LED0/1/2 各 4 位:10M/100M/1000M/ACT);SATA 板 V2.1 黄灯接 LED0、绿灯接 LED1,取 0x0c38(效果同千兆口,2026-11-01 实测),无该属性的板保持芯片默认 0x0ca9
-- **ssh host key 首启生成**:镜像不带 host key,`nvr-ssh-hostkeys.service` 首启 `ssh-keygen -A`,每台设备
+- **ssh host key 首启生成**:镜像不带 host key,`ssh-hostkeys.service` 首启 `ssh-keygen -A`,每台设备
   各不相同。代价是每刷一次固件 known_hosts 都会报 key 变化,开发期用 `-o StrictHostKeyChecking=no` 即可
 - **machine-id 出厂为空**(构建期 `: > /etc/machine-id`,`/var/lib/dbus/machine-id` 软链过去):
   0 字节是 systemd 约定的首启标记,PID 1 开机自行生成。**不清空则全部设备共用一个 id**,而

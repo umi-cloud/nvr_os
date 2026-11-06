@@ -1,0 +1,9 @@
+#!/bin/bash
+# 内存:容量对得上 BOM(缺颗粒/DDR training 降容会少一截)+ 可选一轮短 memtester。
+# 内存稳定性靠老化(3 路 memtester 满载 AGING_MINUTES 分钟)筛,单板测试默认只查容量
+. /usr/local/lib/factory-test/common.sh
+mb=$(( $(awk '/^MemTotal:/{print $2}' /proc/meminfo) / 1024 ))
+[ "$mb" -ge "$DDR_MIN_MB" ] || { echo "size ${mb}MB < ${DDR_MIN_MB}MB"; exit 1; }
+[ "$DDR_TEST_MB" -gt 0 ] || { echo "${mb}MB (memtester in aging)"; exit 0; }
+memtester "${DDR_TEST_MB}M" "$DDR_TEST_LOOPS" >&2 || { echo "memtester failed (${mb}MB)"; exit 1; }
+echo "${mb}MB, memtester ${DDR_TEST_MB}M x${DDR_TEST_LOOPS} ok"
