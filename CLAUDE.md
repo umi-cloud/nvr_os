@@ -148,7 +148,10 @@ mkfirmware 必须在宿主机执行:buildroot 的 host 工具容器里跑不了(
   开机由 `factory-stage.service` 读 vendor 区阶段标记(`VENDOR_CUSTOM_ID_20`):空且无 SN → 单板测试,
   `pcba-pass` → **老化**(`AGING_MINUTES` 默认 120 分钟,3 路 memtester + NPU + 硬编码循环满载,每 10 秒巡检,
   任一路报错或温度超 `AGING_THERMAL_MAX_C` 判失败;**必须一次开机连续跑满,中途断电下次从零重来**,
-  因为只有跑满才写 `aging-pass`),`aging-pass` → **组装后上电即自动收尾**(不快检不扫码,清现场、
+  因为只有跑满才写 `aging-pass`;memtester 输出里一出现 `FAILURE` 即判失败,不等整轮跑完。
+  **老化失败**时原因与现场(出错项、时间温度、memtester 的 FAILURE 行或其他负载最后几行输出)存
+  `/userdata/.factory-test-aging-fail`,之后每次开机只显示这份红屏、不再重跑(老化架无显示器,
+  失败板断电换工位接显示器看原因);维修后 `factory-test stage set pcba-pass` 清记录重新老化),`aging-pass` → **组装后上电即自动收尾**(不快检不扫码,清现场、
   阶段 → `shipped`,然后**重启**而非关机:组装工位若没上过电,第一次上电的就是用户)→ 正常启动;
   ssh 手动 `factory-test finish` 仍默认关机。收尾清空 machine-id,DHCP 客户端标识随之变化,IP 会变;
   **产测期间 getty@tty1、nvr、vsync 都不启动**(drop-in 条件)。

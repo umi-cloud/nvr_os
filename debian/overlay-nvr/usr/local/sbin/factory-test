@@ -20,6 +20,9 @@ SUMMARY=$FACTORY_RUN/summary.json
 SCREEN=$FACTORY_RUN/screen      # 屏幕列表数据源,每行 item|status|seconds|message
 AG=$FACTORY_RUN/aging           # 老化各路负载的轮数、失败标记与最后一轮输出
 AGING_RESULT=/userdata/.factory-test-aging.json   # /run 重启即清空,老化结论另存;finish 时删除
+# 老化失败记录:老化架没有显示器,失败板断电后换工位接显示器看原因,所以失败细节存 userdata,
+# 下次开机直接显示、不再重跑老化(重跑会冲掉现场)。stage set 或 finish 时删除
+AGING_FAIL=/userdata/.factory-test-aging-fail
 TTY=/dev/tty1
 LED=/sys/class/leds/work-led
 
@@ -289,6 +292,20 @@ aging_load() {
 	done
 }
 
+# 显示老化失败记录:红色横幅写原因,列表是失败那一刻各路负载的状态,下面是时间温度与出错现场
+aging_fail_show() {
+	local l
+	cp $AGING_FAIL.screen $SCREEN 2>/dev/null || : > $SCREEN
+	led fail
+	draw 41 "AGING FAILED: $(head -1 $AGING_FAIL)   SN=$(sn_get)" \
+		"send to repair; to re-run aging after repair: factory-test stage set pcba-pass"
+	scr '\n'
+	tail -n +2 $AGING_FAIL | while IFS= read -r l; do
+		scr '  \033[1;31m%.110s\033[0;40;97m\n' "$l"
+	done
+	return 0
+}
+
 aging_run() {
 	local dur=$((AGING_MINUTES * 60)) t0 el=0 temp max=0 fail= pids= p sn i clock
 	local h264=/tmp/factory-test-aging.h264
@@ -346,8 +363,21 @@ aging_run() {
 	clock=$(printf '%02d:%02d' $((el / 60)) $((el % 60)))
 	if [ -n "$fail" ]; then
 		printf '{"aging":"FAIL","reason":"%s","seconds":%d,"max_temp":%d}\n' "$(json_esc "$fail")" $el $max > $FACTORY_RUN/aging.json
-		led fail
-		draw 41 "AGING FAIL  $clock   SN=$sn" "$fail - send to repair"
+		# 第 1 行原因,第 2 行时间与温度,其后是出错那一路的现场:memtester 的 FAILURE 行(地址与数据),
+		# 其他负载取最后几行输出。memtester 进度用退格覆盖,先把退格、回车换成换行再取
+		{
+			echo "$fail"
+			echo "at $clock of $(printf '%02d:00' $AGING_MINUTES), max ${max}C, $(date '+%F %T')"
+			for i in ddr1 ddr2 ddr3 npu venc; do
+				case $i in
+				ddr*) tr '\b\r' '\n\n' < $AG/$i.last 2>/dev/null | grep -a -m3 FAILURE ;;
+				*) [ -f $AG/$i.fail ] && tail -3 $AG/$i.last 2>/dev/null ;;
+				esac | sed "s/^ */$i: /"
+			done
+		} | tr -cd '[:print:]\n' > $AGING_FAIL
+		cp $SCREEN $AGING_FAIL.screen
+		sync
+		aging_fail_show
 		echo "aging FAIL after ${el}s: $fail"
 		return 1
 	fi
@@ -400,7 +430,7 @@ cmd_auto() {
 		run_items && scan_provision "PASS  $n/$n   board=$(board)"
 		;;
 	aging)
-		aging_run
+		if [ -f $AGING_FAIL ]; then aging_fail_show; else aging_run; fi
 		;;
 	finish)
 		# 组装后上电:不快检、不扫码,直接收尾(2026-10-21 产线定)
@@ -461,7 +491,10 @@ cmd_stage() {
 	[ $# = 0 ] && { st=$(stage_get); echo "${st:-<empty>}"; return 0; }
 	[ "$1" = set ] && [ $# = 2 ] || usage
 	case "$2" in pcba | pcba-pass | aging-pass | shipped) ;; *) echo "invalid stage: $2" >&2; return 2 ;; esac
-	stage_set "$2" && echo "stage -> $2 (takes effect after reboot)"
+	stage_set "$2" || return 1
+	# 维修后重新老化:改阶段即清掉上次的老化失败记录,否则下次开机仍只显示失败
+	rm -f $AGING_FAIL $AGING_FAIL.screen
+	echo "stage -> $2 (takes effect after reboot)"
 }
 
 case "${1:-}" in
