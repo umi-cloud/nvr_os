@@ -1,0 +1,16 @@
+[Unit]
+Description=Dual NIC routing policy (source routing + uplink failover)
+# 读的是 networkd 装进 main 表的 DHCP 路由;USB 网卡枚举较晚,脚本每轮重新查找
+After=systemd-networkd.service
+Wants=systemd-networkd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/netpolicy
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -217,8 +217,9 @@ EOF
 
 # 网络: systemd-networkd(systemd 自带,替代 NetworkManager)
 # 本板无 WiFi/BT,产品形态为有线接入免配网,NM 的连接管理与 D-Bus 链路用不上。
-# 不装 systemd-resolved —— networkd 只管 IP,DNS 由下方静态 resolv.conf 固定,
-# 职责单一且不会有任何组件回头改写它。
+# DNS 交给 systemd-resolved:各网口用自己 DHCP 下发的 DNS、从自己的口发查询,阿里 DNS 只兜底
+# (overlay-nvr/etc/systemd/resolved.conf.d)。原来静态 resolv.conf 固定阿里 DNS、不用 DHCP 下发的,
+# 两口接不同网络或现场禁公网 DNS 时解析不了。源地址路由与上行口切换见 netpolicy。
 # 两个口分两份配置,靠路由 metric 定优先级:gmac1(systemd 按设备树别名命名为 end0,曾是 end1)
 # 是千兆 RGMII 口,metric 100;USB 网口(r8152,无别名叫 eth1,RTL8152 只有 100M)metric 2000。
 # 两口同网段时内核只看 metric,实测两者都 1024 会把摄像头 RTSP 和默认出口全压到 100M 的 USB 口上,
@@ -252,6 +253,10 @@ UseHostname=no
 
 [DHCPv6]
 UseHostname=no
+
+[IPv6AcceptRA]
+# IPv6 默认路由与 IPv4 同样千兆口优先;不设时两口 RA 路由都是 1024,走哪个口不确定
+RouteMetric=100
 EOF
 sudo tee $TARGET_ROOTFS_DIR/etc/systemd/network/08-usb-eth.network > /dev/null <<'EOF'
 [Match]
@@ -268,6 +273,9 @@ UseHostname=no
 
 [DHCPv6]
 UseHostname=no
+
+[IPv6AcceptRA]
+RouteMetric=2000
 EOF
 
 # NTP:不配则吃编译进去的 FallbackNTP(debian.pool.ntp.org)。实测设备在国内会先
@@ -309,7 +317,7 @@ apt-get update
 apt-get -y upgrade
 
 # 基础系统 + 网络 + ssh + 存储/调试工具(headless,本板无 WiFi/BT)
-${APT_INSTALL} systemd-sysv systemd-timesyncd udev dbus kmod sudo locales \
+${APT_INSTALL} systemd-sysv systemd-timesyncd systemd-resolved udev dbus kmod sudo locales \
 	ca-certificates bash-completion \
 	ethtool \
 	iptables \
@@ -321,6 +329,12 @@ ${APT_INSTALL} systemd-sysv systemd-timesyncd udev dbus kmod sudo locales \
 	libdrm2 \
 	libwayland-client0 libwayland-server0 libx11-6 libx11-xcb1 libxcb1 libxcb-dri2-0 libxcb-dri3-0 libxcb-present0 libxcb-xfixes0 \
 	gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+# systemd-resolved 的 postinst 把 /etc/resolv.conf 换成指向 /run 的软链,chroot 里没有 resolved,
+# 后续联网装包会解析失败;构建期先换回宿主那份,出厂软链在最后写(见"设备端 DNS")
+if [ -L /etc/resolv.conf ] && [ -f /etc/.resolv.conf.systemd-resolved.bak ]; then
+	rm -f /etc/resolv.conf
+	mv /etc/.resolv.conf.systemd-resolved.bak /etc/resolv.conf
+fi
 
 # locale / 时区
 sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen
@@ -450,7 +464,10 @@ fi
 systemctl enable serial-getty@ttyFIQ0.service
 
 # 网络由 systemd-networkd 接管(配置见 /etc/systemd/network/10-lan.network)
-systemctl enable systemd-networkd.service
+systemctl enable systemd-networkd.service systemd-resolved.service
+if [ -f /lib/systemd/system/netpolicy.service ]; then
+	systemctl enable netpolicy.service
+fi
 
 # nvr-edge: 仅在 overlay-nvr 带了出厂基线时启用
 if [ -f /lib/systemd/system/nvr.service ]; then
@@ -507,18 +524,10 @@ deb http://deb.debian.org/debian bookworm-updates main contrib non-free non-free
 deb http://deb.debian.org/debian-security bookworm-security main contrib non-free non-free-firmware
 EOF
 
-# 设备端默认 DNS: 覆盖掉 chroot 阶段拷入的构建机 resolv.conf
-# (docker 构建时那份是 Docker Engine 生成的,指向宿主 systemd-resolved 的
-#  127.0.0.53,板上完全无效)
-# 无 NetworkManager / systemd-resolved,不存在任何会改写本文件的组件,
-# 故这四条即设备最终生效的 DNS;DHCP 下发的 DNS 不参与
-sudo rm -f $TARGET_ROOTFS_DIR/etc/resolv.conf
-sudo tee $TARGET_ROOTFS_DIR/etc/resolv.conf > /dev/null <<'EOF'
-nameserver 223.5.5.5
-nameserver 223.6.6.6
-nameserver 2400:3200::1
-nameserver 2400:3200:baba::1
-EOF
+# 设备端 DNS: 换掉 chroot 阶段拷入的构建机 resolv.conf,指向 systemd-resolved 的本地 stub
+# (127.0.0.53)。各网口 DNS 与兜底 DNS 见 overlay-nvr/etc/systemd/resolved.conf.d
+sudo rm -f $TARGET_ROOTFS_DIR/etc/resolv.conf $TARGET_ROOTFS_DIR/etc/.resolv.conf.systemd-resolved.bak
+sudo ln -s ../run/systemd/resolve/stub-resolv.conf $TARGET_ROOTFS_DIR/etc/resolv.conf
 
 # 出厂基线写进 /etc/os-release(freedesktop 规范允许发行方扩展字段,按规范加 NVR_ 前缀)。
 # 只写 OTA 之后运行时推不出来的出厂 nvr 版本;芯片、架构、glibc、librknnrt 版本

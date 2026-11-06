@@ -1,0 +1,112 @@
+#!/bin/bash
+# 双网口路由策略(千兆口 end0 + 板载 USB 网口 r8152),两口接同一网络或不同网络都要能用。
+# 每 INTERVAL 秒做两件事:
+#
+# 1. 源地址路由:每个口一张路由表(end0 → 100,USB 口 → 101),内容照抄 main 表里该口的路由
+#    (DHCP 下发的网关、网段),再加一条 "from <本口 IP> lookup <本口表>"。
+#    没有它时回包只看目的地址:不同网段时,别处访问 USB 口 IP 的回包会从 end0 出去,
+#    去回不同路、连接不通。DHCP 地址会变,networkd 又不能按动态地址写规则,故在这里跟着同步。
+#
+# 2. 上行口选择:默认出口靠 metric(end0 100、USB 2000,见 mk-rootfs-bookworm.sh),千兆口优先。
+#    千兆口接的若是摄像头内网(有 DHCP、无外网),所有外网流量和 DNS 都会卡死在它的网关上。
+#    两口都有默认路由时,经各口分别 ping 公网探测点:end0 连续 FAIL_N 次不通而 USB 口通,
+#    就加一条 metric 更小的默认路由走 USB 口;end0 连续 OK_N 次恢复后撤掉。
+#    两口都不通(例如现场禁 ICMP)时不动,保持千兆口优先。
+#    摄像头在哪个口的网段就直接走哪个口(内核网段路由),与默认出口无关。
+#
+# 只处理 IPv4;IPv6 两口的 RA 路由 metric 在 .network 里已按同样的优先级设置。
+# 内核没开 CONFIG_IP_MULTIPLE_TABLES 时第 1 件跳过,第 2 件照做。
+set -u
+
+INTERVAL=10
+PROBES="223.5.5.5 223.6.6.6 119.29.29.29"
+FAIL_N=3
+OK_N=2
+FAILOVER_METRIC=50
+# 本服务自己加的路由用独立的 proto 号标记,同步路由表时据此排除,撤销时据此精确删除
+PROTO=99
+
+usb_if() {
+	local n
+	for n in /sys/class/net/*; do
+		[ "$(basename "$(readlink -f "$n/device/driver" 2>/dev/null)")" = r8152 ] && { echo "${n##*/}"; return; }
+	done
+}
+
+ipv4_of() { ip -4 -o addr show dev "$1" scope global 2>/dev/null | awk '{split($4, a, "/"); print a[1]; exit}'; }
+gw_of() { ip -4 route show table main default dev "$1" 2>/dev/null | grep -v "proto $PROTO" | awk '{print $3; exit}'; }
+
+# 经指定网口探测公网,任一探测点通即算通
+probe() {
+	local t
+	for t in $PROBES; do
+		ping -q -n -c 1 -W 2 -I "$1" "$t" >/dev/null 2>&1 && return 0
+	done
+	return 1
+}
+
+declare -A last
+policy_ok=1
+
+# $1=网口 $2=路由表号 $3=规则优先级
+sync_source_route() {
+	local ifc=$1 table=$2 pref=$3 ip routes key r
+	ip=$(ipv4_of "$ifc")
+	routes=$(ip -4 route show table main dev "$ifc" 2>/dev/null | grep -v "proto $PROTO")
+	key="$ip|$routes"
+	# networkd 重启时会删掉它不认识的规则与路由(ManageForeignRoutingPolicyRules),规则没了就重建
+	[ "${last[$ifc]:-}" = "$key" ] && { [ -z "$ip" ] || [ $policy_ok = 0 ] || [ -n "$(ip -4 rule show pref "$pref")" ]; } && return
+	last[$ifc]=$key
+	ip -4 route flush table "$table" 2>/dev/null
+	while ip -4 rule del pref "$pref" 2>/dev/null; do :; done
+	[ -n "$ip" ] || return
+	while read -r r; do
+		[ -n "$r" ] && ip -4 route add table "$table" $r dev "$ifc" 2>/dev/null
+	done <<< "$routes"
+	if ip -4 rule add pref "$pref" from "$ip" lookup "$table" 2>/dev/null; then
+		echo "netpolicy: $ifc $ip -> table $table"
+	elif [ $policy_ok = 1 ]; then
+		policy_ok=0
+		echo "netpolicy: kernel has no policy routing (CONFIG_IP_MULTIPLE_TABLES), source routing disabled" >&2
+	fi
+}
+
+failover_del() { ip -4 route del default proto $PROTO 2>/dev/null; }
+
+failover=0 efail=0 eok=0
+failover_del
+while :; do
+	usb=$(usb_if)
+	sync_source_route end0 100 1000
+	[ -n "$usb" ] && sync_source_route "$usb" 101 1001
+
+	egw=$(gw_of end0)
+	ugw=
+	[ -n "$usb" ] && ugw=$(gw_of "$usb")
+	if [ -z "$egw" ] || [ -z "$ugw" ]; then
+		# 只有一个口有默认路由时没什么可选,内核自然走那一个
+		[ $failover = 1 ] && { failover_del; failover=0; echo "netpolicy: one uplink left, failover cleared"; }
+		efail=0 eok=0
+	elif [ $failover = 0 ]; then
+		if probe end0; then
+			efail=0
+		else
+			efail=$((efail + 1))
+			if [ $efail -ge $FAIL_N ] && probe "$usb"; then
+				ip -4 route replace default via "$ugw" dev "$usb" proto $PROTO metric $FAILOVER_METRIC &&
+					{ failover=1; eok=0; echo "netpolicy: end0 has no internet, default route -> $usb via $ugw"; }
+			fi
+		fi
+	else
+		# USB 口网关变了(DHCP 换租)就跟着更新
+		ip -4 route show default proto $PROTO | grep -q "via $ugw dev $usb" ||
+			ip -4 route replace default via "$ugw" dev "$usb" proto $PROTO metric $FAILOVER_METRIC
+		if probe end0; then
+			eok=$((eok + 1))
+			[ $eok -ge $OK_N ] && { failover_del; failover=0; efail=0; echo "netpolicy: end0 internet back, default route -> end0"; }
+		else
+			eok=0
+		fi
+	fi
+	sleep $INTERVAL
+done

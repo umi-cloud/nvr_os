@@ -24,9 +24,9 @@
 |---|---|---|
 | `arch/arm64/boot/dts/rockchip/rk3566-nvr-ddr3-v1.0.dts` | 新增 | 无 SATA 板设备树,override 风格基于官方 box-demo dtsi |
 | `arch/arm64/boot/dts/rockchip/rk3566-nvr-ddr3-sata-v1.0.dts` | 新增 | SATA 板,include 上一份只维护差异 |
-| `arch/arm64/configs/nvr.config` | 新增 | defconfig 片段,与官方 `rk3566.config` 叠加使用;2026-10-21 起 device-mapper 核心内置(`BLK_DEV_DM`、`DM_UEVENT`,不开具体 target) |
+| `arch/arm64/configs/nvr.config` | 新增 | defconfig 片段,与官方 `rk3566.config` 叠加使用;2026-10-21 起 device-mapper 核心内置(`BLK_DEV_DM`、`DM_UEVENT`,不开具体 target);2026-11-06 起开策略路由(`IP_MULTIPLE_TABLES`、`IPV6_MULTIPLE_TABLES`,供 netpolicy 双网口源地址路由) |
 | `arch/arm64/boot/dts/rockchip/rv1126b-nvr-sata-v1.0.dts` | 新增 | RV1126B NVR SATA 板(UMI-NVR-RV1126B-V1.0),独立 dts 不 include EVB dtsi;2026-10-21 建档,真机未验 |
-| `arch/arm64/configs/rv1126b-nvr.config` | 新增 | RV1126B 板级片段,叠加在官方 `rv1126b_defconfig` 上(USB 存储/UAS、RTL8152、PHY、LED、MPP、容器) |
+| `arch/arm64/configs/rv1126b-nvr.config` | 新增 | RV1126B 板级片段,叠加在官方 `rv1126b_defconfig` 上(USB 存储/UAS、RTL8152、PHY、LED、MPP、容器、策略路由) |
 | `arch/arm64/boot/dts/rockchip/Makefile` | 修改 | 加入 `rv1126b-nvr-sata-v1.0.dtb`(原 Luckfox Aura 条目已随该板型删除) |
 | `drivers/net/ethernet/stmicro/stmmac/stmmac_main.c` | 修改 | RTL8211F 网口灯 LCR 原来写死 0xc160,改为读 PHY 节点的 `realtek,led-lcr` |
 | `drivers/net/usb/r8152.c` | 修改 | RTL8152 网口灯:`r8152b_init` 读 USB 设备节点的 `realtek,led-sel` 写 `PLA_LEDSEL`,无该属性的板不变 |
@@ -66,6 +66,9 @@ RK809 与 HYM8563 的 RTC 取舍、电源域、RGMII 时延、ISP/CSI 链禁用�
 | `usr/local/sbin/nvr-usb-eth-link` | 按 vendor 区第二个 MAC 生成 USB 网口的 `.link` |
 | `usr/local/sbin/nvr-hostname` | 主机名设为 `UMI-<SN 后 6 位>` |
 | `usr/local/sbin/nvr-net-tuning` | 开启 RPS,把收包处理摊到 CPU0 之外 |
+| `usr/local/sbin/netpolicy` | 双网口:每口一张路由表 + 源地址规则,千兆口无外网而 USB 口有时切换默认出口 |
+| `etc/sysctl.d/60-multihomed-arp.conf` | 两口同网段时只由 IP 所在网口应答 ARP |
+| `etc/systemd/resolved.conf.d/10-dns.conf` | DNS 用各网口 DHCP 下发的,阿里 DNS 兜底 |
 | `usr/lib/systemd/system/*.service` | 上述脚本的 unit,以及 nvr/vsync 主服务 |
 | `etc/nvr/` | MQTT CA 证书与两个组件的环境变量 |
 | `etc/systemd/system.conf.d/10-nvr-watchdog.conf` | PID 1 喂硬件看门狗,30 秒 |
