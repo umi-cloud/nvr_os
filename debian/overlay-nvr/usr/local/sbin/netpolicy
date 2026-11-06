@@ -2,8 +2,10 @@
 # 双网口路由策略(千兆口 end0 + 板载 USB 网口 r8152),两口接同一网络或不同网络都要能用。
 # 每 INTERVAL 秒做两件事:
 #
-# 1. 源地址路由:每个口一张路由表(end0 → 100,USB 口 → 101),内容照抄 main 表里该口的路由
-#    (DHCP 下发的网关、网段),再加一条 "from <本口 IP> lookup <本口表>"。
+# 1. 源地址路由:每个口一张路由表(end0 → 100,USB 口 → 101),内容是 main 表去掉别的口的默认路由
+#    (本口的网关与网段 + 另一个口、docker 等的网段;两口同网段时只留本口那条),
+#    再加一条 "from <本口 IP> lookup <本口表>"。只抄本口路由的话,绑了本口 IP 去访问另一个口的
+#    网段或容器(172.17/16)也会被送到本口网关。
 #    没有它时回包只看目的地址:不同网段时,别处访问 USB 口 IP 的回包会从 end0 出去,
 #    去回不同路、连接不通。DHCP 地址会变,networkd 又不能按动态地址写规则,故在这里跟着同步。
 #
@@ -50,10 +52,16 @@ policy_ok=1
 
 # $1=网口 $2=路由表号 $3=规则优先级
 sync_source_route() {
-	local ifc=$1 table=$2 pref=$3 ip routes key r
+	local ifc=$1 table=$2 pref=$3 ip main own others key r
 	ip=$(ipv4_of "$ifc")
-	routes=$(ip -4 route show table main dev "$ifc" 2>/dev/null | grep -v "proto $PROTO")
-	key="$ip|$routes"
+	main=$(ip -4 route show table main 2>/dev/null | grep -v "proto $PROTO")
+	own=$(ip -4 route show table main dev "$ifc" 2>/dev/null | grep -v "proto $PROTO")
+	# 别的口的路由去掉默认路由与和本口重复的网段;linkdown 是状态标记,不能原样回填
+	others=$(printf '%s\n' "$main" | grep -v " dev $ifc " | grep -v '^default ' |
+		awk -v own="$(printf '%s\n' "$own" | awk '{print $1}')" \
+			'BEGIN { n = split(own, a, "\n"); for (i = 1; i <= n; i++) s[a[i]] = 1 } !($1 in s)' |
+		sed 's/ linkdown//')
+	key="$ip|$main"
 	# networkd 重启时会删掉它不认识的规则与路由(ManageForeignRoutingPolicyRules),规则没了就重建
 	[ "${last[$ifc]:-}" = "$key" ] && { [ -z "$ip" ] || [ $policy_ok = 0 ] || [ -n "$(ip -4 rule show pref "$pref")" ]; } && return
 	last[$ifc]=$key
@@ -62,7 +70,10 @@ sync_source_route() {
 	[ -n "$ip" ] || return
 	while read -r r; do
 		[ -n "$r" ] && ip -4 route add table "$table" $r dev "$ifc" 2>/dev/null
-	done <<< "$routes"
+	done <<< "$own"
+	while read -r r; do
+		[ -n "$r" ] && ip -4 route add table "$table" $r 2>/dev/null
+	done <<< "$others"
 	if ip -4 rule add pref "$pref" from "$ip" lookup "$table" 2>/dev/null; then
 		echo "netpolicy: $ifc $ip -> table $table"
 	elif [ $policy_ok = 1 ]; then

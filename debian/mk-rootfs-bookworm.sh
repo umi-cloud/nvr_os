@@ -309,12 +309,16 @@ sudo mount -t devpts none $TARGET_ROOTFS_DIR/dev/pts 2>/dev/null || true
 
 sudo chroot $TARGET_ROOTFS_DIR /bin/bash -e <<'EOF'
 export DEBIAN_FRONTEND=noninteractive
-APT_INSTALL="apt-get install -y --no-install-recommends"
+# 配置文件冲突一律保留现有文件(overlay 预放的,如 /etc/pulse/client.conf)。不加时 dpkg 会停下来问
+# Y/I/N/O/D/Z,而本脚本是经标准输入喂给 bash 的,dpkg 会把后面几行脚本当回答读走:
+# 以前碰巧读到空行按默认保留,2026-11-06 读走了 if 开头的一行(当成 I),构建报语法错
+APT_OPTS="-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+APT_INSTALL="apt-get install $APT_OPTS --no-install-recommends"
 
 apt-get update
 # debootstrap 基底缓存里的包(perl-base、liblzma5、libpcre2、tzdata 等)只靠 install 不会升级,
 # 清空 apt 快照联网重建时也拿不到安全更新;离线时只从本地快照取版本,不影响可复现
-apt-get -y upgrade
+apt-get $APT_OPTS upgrade
 
 # 基础系统 + 网络 + ssh + 存储/调试工具(headless,本板无 WiFi/BT)
 ${APT_INSTALL} systemd-sysv systemd-timesyncd systemd-resolved udev dbus kmod sudo locales \
@@ -347,7 +351,7 @@ ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
 echo Asia/Shanghai > /etc/timezone
 
 # Rockchip 加速组件(bullseye 构建的 deb 在更新的 glibc 上直接可用)
-dpkg -i /packages/librockchip-mpp1_*.deb /packages/librockchip-vpu0_*.deb \
+dpkg -i --force-confdef --force-confold /packages/librockchip-mpp1_*.deb /packages/librockchip-vpu0_*.deb \
 	/packages/rockchip-mpp-demos_*.deb /packages/librga2_*.deb \
 	/packages/libmali-bifrost-g52-g24p0-x11-wayland-gbm_*.deb \
 	/packages/gstreamer1.0-rockchip1_*.deb
