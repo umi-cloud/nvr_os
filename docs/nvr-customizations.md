@@ -67,6 +67,7 @@ RK809 与 HYM8563 的 RTC 取舍、电源域、RGMII 时延、ISP/CSI 链禁用�
 | `usr/local/sbin/hostname-from-sn` | 主机名设为 `UMI-<SN 后 6 位>` |
 | `usr/local/sbin/rps-tuning` | 开启 RPS,把收包处理摊到 CPU0 之外 |
 | `usr/local/sbin/netpolicy` | 双网口:每口一张路由表 + 源地址规则,千兆口无外网而 USB 口有时切换默认出口 |
+| `etc/iproute2/rt_protos.d/netpolicy.conf` | 给 netpolicy 加的路由注册 proto 名 `netpolicy`(200) |
 | `etc/sysctl.d/60-multihomed-arp.conf` | 两口同网段时只由 IP 所在网口应答 ARP |
 | `etc/systemd/resolved.conf.d/10-dns.conf` | DNS 用各网口 DHCP 下发的,阿里 DNS 兜底 |
 | `usr/lib/systemd/system/*.service` | 上述脚本的 unit,以及 nvr/vsync 主服务 |

@@ -197,13 +197,13 @@ mkfirmware 必须在宿主机执行:buildroot 的 host 工具容器里跑不了(
   `st_gmac`,`udevadm info` 里没有该属性),写 `Driver=` 匹配不上 → 网口拿不到任何配置、没有
   DHCP。改这两份配置前先在板上核对 `networkctl status`。`05-` 前缀留给 nvr-edge 运行时写的
   网卡配置,优先级高于出厂这两份
-- **双网口接同一网络或不同网络都要能用**(2026-11-06,未上板验证):
+- **双网口接同一网络或不同网络都要能用**(2026-11-06 在 UMI-EST001 上验证:per-link DNS、源地址选路、千兆口断外网 41 秒切走、恢复 20 秒切回):
   - DNS 走 `systemd-resolved`:各口用自己 DHCP 下发的 DNS、从自己的口发查询,阿里 DNS 只作
     `FallbackDNS`(`resolved.conf.d/10-dns.conf`);`/etc/resolv.conf` 是指向 stub 的软链。
     原来静态写死阿里 DNS、不用 DHCP 下发的,两口接不同网络或现场禁公网 DNS 时解析不了
   - `netpolicy.service`:每口一张路由表(end0 100、USB 口 101)+ `from <本口 IP>` 规则,回包从进来的
     口出去(依赖内核 `IP_MULTIPLE_TABLES`,两份 config 片段都已开);两口都有默认路由时经各口 ping
-    公网,end0 连续 3 次不通而 USB 口通就加一条 metric 50、`proto 99` 的默认路由走 USB 口,恢复后撤掉
+    公网,end0 连续 3 次不通而 USB 口通就加一条 metric 50、`proto netpolicy`(rt_protos.d 注册为 200)的默认路由走 USB 口,恢复后撤掉
   - `sysctl.d/60-multihomed-arp.conf`:`arp_ignore=1`、`arp_announce=2`,同网段时两口不再替对方应答 ARP
   - IPv6 RA 默认路由 metric 同样 end0 100、USB 口 2000;源地址路由与上行切换只做了 IPv4
   - 摄像头内网没有 DHCP(全静态 IP)时千兆口拿不到地址,要靠 nvr-edge 写 `05-` 配置,未做

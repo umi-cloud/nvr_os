@@ -25,8 +25,9 @@ PROBES="223.5.5.5 223.6.6.6 119.29.29.29"
 FAIL_N=3
 OK_N=2
 FAILOVER_METRIC=50
-# 本服务自己加的路由用独立的 proto 号标记,同步路由表时据此排除,撤销时据此精确删除
-PROTO=99
+# 本服务自己加的路由用独立的 proto 标记,同步路由表时据此排除,撤销时据此精确删除。
+# 名字在 /etc/iproute2/rt_protos.d/netpolicy.conf 注册(编号 200),ip route 输出里显示的就是这个名字
+PROTO=netpolicy
 
 usb_if() {
 	local n
