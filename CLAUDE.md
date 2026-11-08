@@ -203,9 +203,12 @@ mkfirmware 必须在宿主机执行:buildroot 的 host 工具容器里跑不了(
 - **双网口接同一网络或不同网络都要能用**(2026-11-06 在 UMI-EST001 上验证:per-link DNS、源地址选路、千兆口断外网 41 秒切走、恢复 20 秒切回):
   - DNS 走 `systemd-resolved`:各口用自己 DHCP 下发的 DNS、从自己的口发查询,阿里 DNS 只作
     `FallbackDNS`(`resolved.conf.d/10-dns.conf`);`/etc/resolv.conf` 是指向 stub 的软链。
-    原来静态写死阿里 DNS、不用 DHCP 下发的,两口接不同网络或现场禁公网 DNS 时解析不了
+    原来静态写死阿里 DNS、不用 DHCP 下发的,两口接不同网络或现场禁公网 DNS 时解析不了。
+    两份 `.network` 都设 `RoutesToDNS=no`:默认开着时某口 DHCP 下发网段外的 DNS(如 223.5.5.5),
+    networkd 会加 `223.5.5.5 via <该口网关>` 主机路由,全机到该地址的流量被钉在该口(UMI-020099 现场见过);
+    resolved 本身按网口发包(2026-11-08 实测无主机路由时查询仍从 eth1 出)
   - `netpolicy.service`:每口一张路由表(end0 100、USB 口 101)+ `from <本口 IP>` 规则,回包从进来的
-    口出去(依赖内核 `IP_MULTIPLE_TABLES`,两份 config 片段都已开);两口都有默认路由时经各口 ping
+    口出去。表里是本口全部路由 + 别的口/docker 的直连网段,别的口带网关的路由不抄(依赖内核 `IP_MULTIPLE_TABLES`,两份 config 片段都已开);两口都有默认路由时经各口 ping
     公网,end0 连续 3 次不通而 USB 口通就加一条 metric 50、`proto netpolicy`(rt_protos.d 注册为 200)的默认路由走 USB 口,恢复后撤掉
   - `sysctl.d/60-multihomed-arp.conf`:`arp_ignore=1`、`arp_announce=2`,同网段时两口不再替对方应答 ARP
   - IPv6 RA 默认路由 metric 同样 end0 100、USB 口 2000;源地址路由与上行切换只做了 IPv4

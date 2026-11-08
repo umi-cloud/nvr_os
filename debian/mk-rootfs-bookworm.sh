@@ -250,6 +250,10 @@ ClientIdentifier=mac
 # 主机名由 hostname-from-sn 按 SN 定为 UMI-<后 6 位>,不让 DHCP 下发的主机名覆盖;
 # 不关的话 networkd 每次拿到租约都去改主机名,被拒后报 "Could not set hostname: Access denied"
 UseHostname=no
+# 不给网段外的 DNS 服务器加主机路由:resolved 按网口发查询,包自然从该口出去。
+# 开着时某个口的 DHCP 下发 223.5.5.5 之类公网 DNS,就会多出 "223.5.5.5 via <该口网关>",
+# 全机到这个地址的流量都被钉在该口,不再跟主出口走
+RoutesToDNS=no
 
 [DHCPv6]
 UseHostname=no
@@ -270,6 +274,7 @@ RouteMetric=2000
 # 同千兆口:按 MAC 标识客户端,重刷或收尾清空 machine-id 后 IP 不变(MAC 来自厂商区,固定)
 ClientIdentifier=mac
 UseHostname=no
+RoutesToDNS=no
 
 [DHCPv6]
 UseHostname=no
