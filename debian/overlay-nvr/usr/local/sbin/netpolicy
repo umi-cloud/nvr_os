@@ -11,9 +11,11 @@
 #
 # 2. 上行口选择:默认出口靠 metric(end0 100、USB 2000,见 mk-rootfs-bookworm.sh),千兆口优先。
 #    千兆口接的若是摄像头内网(有 DHCP、无外网),所有外网流量和 DNS 都会卡死在它的网关上。
-#    两口都有默认路由时,经各口分别 ping 公网探测点:end0 连续 FAIL_N 次不通而 USB 口通,
+#    两口都有默认路由时,经各口分别访问公网探测点:end0 连续 FAIL_N 次不通而 USB 口通,
 #    就加一条 metric 更小的默认路由走 USB 口;end0 连续 OK_N 次恢复后撤掉。
-#    两口都不通(例如现场禁 ICMP)时不动,保持千兆口优先。
+#    两口都不通时不动,保持千兆口优先。
+#    探测用 HTTP(S) 而不是 ping:业务走的是 TCP,ping 两头都会误判 —— 现场禁 ICMP 但能上网时
+#    判成不通;放行 ICMP 却拦了 DNS/TCP 时判成通、不切换(UMI-020099 接的 192.168.68 网即如此)。
 #    摄像头在哪个口的网段就直接走哪个口(内核网段路由),与默认出口无关。
 #
 # 只处理 IPv4;IPv6 两口的 RA 路由 metric 在 .network 里已按同样的优先级设置。
@@ -21,7 +23,10 @@
 set -u
 
 INTERVAL=10
-PROBES="223.5.5.5 223.6.6.6 119.29.29.29"
+# 都用 IP 直连,不依赖 DNS。阿里 DoH 走 HTTPS 并校验证书(证书含 IP),被劫持到认证页/假页面时
+# 握手失败;DNSPod HTTPDNS 是明文 HTTP,另核对回包是 IP 列表
+HTTPS_PROBES="https://223.5.5.5/resolve?name=www.baidu.com&short=1 https://223.6.6.6/resolve?name=www.baidu.com&short=1"
+HTTP_PROBE="http://119.29.29.29/d?dn=www.qq.com"
 FAIL_N=3
 OK_N=2
 FAILOVER_METRIC=50
@@ -39,13 +44,14 @@ usb_if() {
 ipv4_of() { ip -4 -o addr show dev "$1" scope global 2>/dev/null | awk '{split($4, a, "/"); print a[1]; exit}'; }
 gw_of() { ip -4 route show table main default dev "$1" 2>/dev/null | grep -v "proto $PROTO" | awk '{print $3; exit}'; }
 
-# 经指定网口探测公网,任一探测点通即算通
+# 经指定网口探测公网,任一探测点通即算通。--interface 绑定网口,走该口自己的默认路由
 probe() {
-	local t
-	for t in $PROBES; do
-		ping -q -n -c 1 -W 2 -I "$1" "$t" >/dev/null 2>&1 && return 0
+	local u
+	for u in $HTTPS_PROBES; do
+		curl -s -o /dev/null --interface "$1" --connect-timeout 2 -m 3 "$u" && return 0
 	done
-	return 1
+	curl -s --interface "$1" --connect-timeout 2 -m 3 "$HTTP_PROBE" 2>/dev/null |
+		grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+'
 }
 
 declare -A last

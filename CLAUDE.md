@@ -208,8 +208,10 @@ mkfirmware 必须在宿主机执行:buildroot 的 host 工具容器里跑不了(
     networkd 会加 `223.5.5.5 via <该口网关>` 主机路由,全机到该地址的流量被钉在该口(UMI-020099 现场见过);
     resolved 本身按网口发包(2026-11-08 实测无主机路由时查询仍从 eth1 出)
   - `netpolicy.service`:每口一张路由表(end0 100、USB 口 101)+ `from <本口 IP>` 规则,回包从进来的
-    口出去。表里是本口全部路由 + 别的口/docker 的直连网段,别的口带网关的路由不抄(依赖内核 `IP_MULTIPLE_TABLES`,两份 config 片段都已开);两口都有默认路由时经各口 ping
-    公网,end0 连续 3 次不通而 USB 口通就加一条 metric 50、`proto netpolicy`(rt_protos.d 注册为 200)的默认路由走 USB 口,恢复后撤掉
+    口出去。表里是本口全部路由 + 别的口/docker 的直连网段,别的口带网关的路由不抄(依赖内核 `IP_MULTIPLE_TABLES`,两份 config 片段都已开);两口都有默认路由时经各口用 curl
+    访问公网(阿里 DoH HTTPS + DNSPod HTTPDNS,IP 直连),end0 连续 3 次不通而 USB 口通就加一条 metric 50、`proto netpolicy`(rt_protos.d 注册为 200)的默认路由走 USB 口,恢复后撤掉。
+    不用 ping:禁 ICMP 能上网的现场会误判不通,放行 ICMP 却拦 TCP/DNS 的网(UMI-020099 的 192.168.68)会误判通。
+    2026-11-08 实测:end0 拦 TCP 80/443 而放行 ICMP 时 42 秒切走、恢复 20 秒切回;两口禁 ICMP 不误切
   - `sysctl.d/60-multihomed-arp.conf`:`arp_ignore=1`、`arp_announce=2`,同网段时两口不再替对方应答 ARP
   - IPv6 RA 默认路由 metric 同样 end0 100、USB 口 2000;源地址路由与上行切换只做了 IPv4
   - 摄像头内网没有 DHCP(全静态 IP)时千兆口拿不到地址,要靠 nvr-edge 写 `05-` 配置,未做
