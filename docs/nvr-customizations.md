@@ -18,12 +18,13 @@
 ## 内核(kernel/)
 
 原厂基线 armbian `rk-6.1-rkr7.2`(c983fbbf8),6.1.172。2026-10-21 由 `rk-6.1-rkr6.1`(6.1.118)整树替换,
-我们的改动原样带过来,另删掉了 GPU OPP 掩码(见上游更新状态一节)。只动了 10 个文件:
+我们的改动原样带过来,另删掉了 GPU OPP 掩码(见上游更新状态一节)。只动了 11 个文件:
 
 | 文件 | 性质 | 说明 |
 |---|---|---|
 | `arch/arm64/boot/dts/rockchip/rk3566-nvr-ddr3-v1.0.dts` | 新增 | 无 SATA 板设备树,override 风格基于官方 box-demo dtsi |
 | `arch/arm64/boot/dts/rockchip/rk3566-nvr-ddr3-sata-v1.0.dts` | 新增 | SATA 板,include 上一份只维护差异 |
+| `arch/arm64/boot/dts/rockchip/rk3566-nvr-ddr3-sata-xml-v1.0.dts` | 新增 | xml 板(原理图 C032 V1.1),include SATA 板 dts 覆盖差异:IO 电源域、I2C 调压 vdd_cpu、GMAC1 M0、USB2/风扇/灯/RTC 中断 GPIO;2026-11-09 依原理图建档,真机未验 |
 | `arch/arm64/configs/nvr.config` | 新增 | defconfig 片段,与官方 `rk3566.config` 叠加使用;2026-10-21 起 device-mapper 核心内置(`BLK_DEV_DM`、`DM_UEVENT`,不开具体 target);2026-11-06 起开策略路由(`IP_MULTIPLE_TABLES`、`IPV6_MULTIPLE_TABLES`,供 netpolicy 双网口源地址路由) |
 | `arch/arm64/boot/dts/rockchip/rv1126b-nvr-sata-v1.0.dts` | 新增 | RV1126B NVR SATA 板(UMI-NVR-RV1126B-V1.0),独立 dts 不 include EVB dtsi;2026-10-21 建档,真机未验 |
 | `arch/arm64/configs/rv1126b-nvr.config` | 新增 | RV1126B 板级片段,叠加在官方 `rv1126b_defconfig` 上(USB 存储/UAS、RTL8152、PHY、LED、MPP、容器、策略路由) |
@@ -84,7 +85,8 @@ systemd-run 代执行挂盘与写网络配置),改之前先读该文件的注释
 |---|---|
 | `rk356x/BoardConfig-rk3566-nvr-ddr3-v1.0.mk` | 无 SATA 板 |
 | `rk356x/BoardConfig-rk3566-nvr-ddr3-sata-v1.0.mk` | SATA 板,`BoardConfig.mk` 默认指向它 |
-| `rk356x/parameter-nvr.txt` | 两块板共用的分区表 |
+| `rk356x/BoardConfig-rk3566-nvr-ddr3-sata-xml-v1.0.mk` | 新增,xml 板(C032),与 SATA 板仅 `RK_KERNEL_DTS` 不同(硬件差异全在 dts) |
+| `rk356x/parameter-nvr.txt` | rk3566 各板共用的分区表 |
 | `rv1126b/BoardConfig-rv1126b-evb1-v10.mk` | 新增,RV1126B EVB1 V10 官方标准配置,用于打通构建链 |
 | `rv1126b/BoardConfig-rv1126b-nvr-sata-v1.0.mk` | 新增,RV1126B 自研 SATA 板(双网口,SATA 走 JMS578 USB3 桥);2026-10-21 替代 Luckfox Aura 开发板板型 |
 | `rv1126b/parameter-nvr.txt` | 软链到 `rk356x/parameter-nvr.txt`,与 rk3566 共用分区表 |

@@ -42,7 +42,7 @@ docker build --network=host -t nvr-os-builder:20.04 docker/
 ./build.sh updateimg                 # 整机包 rockdev/update.img
 ```
 
-选板见 `./build.sh lunch`,现有四块:`rk3566-nvr-ddr3-v1.0`(无 SATA,单网口)、
-`rk3566-nvr-ddr3-sata-v1.0`(SATA,双网口,默认)、`rv1126b-evb1-v10`(RV1126B 官方 EVB
+选板见 `./build.sh lunch`,现有五块:`rk3566-nvr-ddr3-v1.0`(无 SATA,单网口)、
+`rk3566-nvr-ddr3-sata-v1.0`(SATA,双网口,默认)、`rk3566-nvr-ddr3-sata-xml-v1.0`(C032 板,与 SATA 板同类但电源域/CPU 供电/网口管脚等不同,真机未验)、`rv1126b-evb1-v10`(RV1126B 官方 EVB
 标准配置,仅打通构建链)与 `rv1126b-nvr-sata-v1.0`(RV1126B 自研 SATA 板,双网口,
 SATA 走 USB3-SATA 桥;依原理图建档,真机未验)。各板固件不通用,细节见 CLAUDE.md。

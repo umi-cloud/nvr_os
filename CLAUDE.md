@@ -193,7 +193,7 @@ mkfirmware 必须在宿主机执行:buildroot 的 host 工具容器里跑不了(
 - **主机名** `UMI-<SN 后 6 位>`(`hostname-from-sn.service` 每次开机幂等):两块板同名时路由器按主机名派同一 IP
 - **两个网口都走 DHCP,千兆 end0 优先**(`08-usb-eth.network` metric 2000,`10-lan.network` metric 100):
   两口同网段时内核只看 metric,相同会把 RTSP 和默认出口压到 100M 的 RTL8152 上(实测踩过)。
-  **USB 口按 `Driver=r8152` 匹配且文件名排在前面**(networkd 取字典序第一个匹配的 .network):
+  **USB 口按 `Driver=r8152 cdc_ether` 匹配且文件名排在前面**(xml 板的 SR9900 走 cdc_ether;networkd 取字典序第一个匹配的 .network):
   接口名不是稳定契约,USB 网卡现在叫 eth1 只是因为 udev 没为它生成基于路径的名字;换 USB 口
   或换版 systemd 都可能变成 `en` 开头,那样会被 `Name=en*` 抢走、拿到 metric 100 与千兆口并列。
   **千兆口只能按名字匹配**:udev 不给 stmmac 平台网卡上报 `ID_NET_DRIVER`(`ethtool -i` 报
@@ -288,9 +288,26 @@ mkfirmware 必须在宿主机执行:buildroot 的 host 工具容器里跑不了(
 - ⚠ 切板与构建要分两条命令:`build.sh` 启动时就 source 了板级配置,
   `./build.sh <BoardConfig>.mk uboot` 会用**切板前**的配置去编,编出来的是上一块板的固件
 - 区分逻辑:芯片级(`RK_UBOOT_DEFCONFIG`、rkbin loader)/ 板级(`RK_KERNEL_DIR` 选内核树 + `RK_KERNEL_DTS`,核心)/ 系统级(rootfs、分区表 parameter)
-- 现有板子(RK3566 两块 + RV1126B 两块,`rk356x/BoardConfig.mk` 默认项已改指 SATA 板):
+- 现有板子(RK3566 三块 + RV1126B 两块,`rk356x/BoardConfig.mk` 默认项已改指 SATA 板):
   - `BoardConfig-rk3566-nvr-ddr3-v1.0.mk`:NVR 无 SATA 板(硬件同为 V1.0,旧命名 v10 已统一为 v1.0),单网口(千兆 gmac1),8颗 8bit DDR3,**kernel** + DTS `rk3566-nvr-ddr3-v1.0`(override 风格,基于官方 box-demo dtsi,含电源域 1.8V/RGMII 时延等实板参数)+ defconfig 片段 `nvr.config`
   - `BoardConfig-rk3566-nvr-ddr3-sata-v1.0.mk`:NVR SATA 板(原理图 UMI-NVR-RK3566-V2.1,仓库根目录;V1.0 已删,与 V2.1 仅灯路不同),双网口(千兆 gmac1 + 板载 USB 百兆 RTL8152,见下文网口章节),DTS `rk3566-nvr-ddr3-sata-v1.0` include 无 SATA 板 dts 只维护差异:SATA 硬盘位(sata2/combphy2,combphy1 保留 USB3 host)、RK809-5 PMIC(box.dtsi 占位 regulator 删除后按原 label 重建,vdd_cpu 仍 PWM 调压)、HYM8563 RTC、RK809 codec 声卡;内核配置与无 SATA 板完全一致
+  - `BoardConfig-rk3566-nvr-ddr3-sata-xml-v1.0.mk`:xml 板型(原理图 C032 V1.1 26372,仓库根目录;2026-11-09 依原理图建档,**真机未验**)。
+    与 SATA 板同为 RK809-5、8 颗 K4B4G0846D、RTL8211F、SATA2、HYM8563(i2c1),loader/内核配置/分区表相同,
+    **USB 百兆口是 SR9900(0fe6:9900),不是 RTL8152**:选 CDC-ECM 配置,走内核 cdc_ether(`nvr.config` 开 `USB_USBNET`/`USB_NET_CDCETHER`),
+    networkd/.link/netpolicy/产测 usbeth 均按 `r8152 | cdc_ether` 识别;RJ45 不带灯
+    但硬件差异不少,DTS `rk3566-nvr-ddr3-sata-xml-v1.0` include SATA 板 dts 后逐项覆盖:
+    - **IO 电源域**:VCCIO5 1.8V(RGMII M0)、**VCCIO6 3.3V**(SATA 板是 1.8V,照抄会把 3.3V 供电的 IO 配成 1.8V,可能损坏;u-boot 也读这份 dtb)、VCCIO4 1.8V
+    - **vdd_cpu** 是 I2C0 上的 TCS4525 @0x1c(U2200 丝印 RK860-1/TCS4525 二选一,板上原厂安卓确认贴 TCS4525),不是 PWM 调压
+    - 千兆口走 **GMAC1 M0**(GPIO3_A2~C5),125M 由 CRU 内部提供(`clock_in_out = "output"`),时延 0x41/0x2e
+    - 对照依据:板上原厂安卓(xml 编译的 rk356x_box Android 11,userdebug 可 `adb root`)的 dtb,
+      `adb exec-out 'tar -cf - -C /proc/device-tree .'` 导出后 `dtc -I fs` 反编译
+    - USB2 口(J9908,OTG0)5V 使能是 GPIO0_A5(box dtsi 的 GPIO0_C6 在本板是耳机检测),常开
+    - 风扇 FAN_EN = GPIO3_D6,默认下拉不转,用 always-on 的 `vcc5v0_fan` 常开;风扇座 PWM 脚未接
+    - 系统灯 SYS_LED = GPIO0_C1 红绿双色,实板**低红高绿**(原理图推断相反),高有效接成 `work-led`:亮绿、灭红,产测 timer 为红绿交替
+    - 硬盘灯红绿双色:SATA_LINK(GPIO4_C6,`sata-link-led`,默认灭)实板点**绿**(原理图标红);另一色 = GPIO4_C4 复用 SATA2_ACT_LED(控制器驱动,无盘不亮,有盘极性待测)
+    - HYM8563 中断改 GPIO0_D3(内部上拉,外部上拉不贴);原理图标 NC 但量产贴片
+    - box dtsi 的 ir-led(GPIO4_C5)在本板接 PHY INTB,已删;红外接收头不贴
+    - 产测板型 `rk3566-nvr-sata-xml`:比 SATA 板多 `usb`(USB2 口)与 `tf` 两项,工装需多备 USB2 口 U 盘与 TF 卡
   - `rv1126b/BoardConfig-rv1126b-evb1-v10.mk`:RV1126B 官方 EVB1 V10 标准配置,DTS `rv1126b-evb1-v10`
     (官方树自带),内核 defconfig `rv1126b_defconfig`。**仅验证到能编出 uboot.img 与 boot.img**,
     rootfs/固件打包与真机启动都未做;`RK_CFG_BUILDROOT`/`RK_CFG_RECOVERY` 留空(buildroot 无 rv1126b 配置)

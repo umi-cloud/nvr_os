@@ -9,10 +9,11 @@ NPU_MODEL=$FACTORY_LIB/npu-check.rknn
 # 恢复出厂与整机重烧都不擦
 STAGE_ID=VENDOR_CUSTOM_ID_20
 
-# 板型:rk3566-nvr-sata / rk3566-nvr / rv1126b-nvr-sata / 空(未知)
+# 板型:rk3566-nvr-sata / rk3566-nvr-sata-xml / rk3566-nvr / rv1126b-nvr-sata / 空(未知)
 board() {
 	case "$(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null)" in
 	*rockchip,rk3566-nvr-ddr3-sata-v1.0*) echo rk3566-nvr-sata ;;
+	*rockchip,rk3566-nvr-ddr3-sata-xml-v1.0*) echo rk3566-nvr-sata-xml ;;
 	*rockchip,rk3566-nvr-ddr3-v1.0*) echo rk3566-nvr ;;
 	*rockchip,rv1126b-nvr-sata-v1.0*) echo rv1126b-nvr-sata ;;
 	esac
@@ -93,7 +94,10 @@ nic_check() {
 		case "$l" in *" - 1Gbps/"*) speed=1000 ;; *" - 100Mbps/"*) speed=100 ;; *" - 10Mbps/"*) speed=10 ;; esac
 		case "$l" in */Full) duplex=full ;; */Half) duplex=half ;; esac
 	fi
-	[ "$speed" = "$want" ] && [ "$duplex" = full ] ||
+	# CDC-ECM(cdc_ether,xml 板的 SR9900)协议只上报速率不上报双工,sysfs 恒为 half,不能据此判。
+	# 2026-11-09 实测 SR9900 双向同时收发 8.9+8.1MB/s,超过百兆半双工上限,实为全双工
+	[ "$(basename "$(readlink -f "$n/device/driver" 2>/dev/null)")" = cdc_ether ] && duplex=n/a
+	[ "$speed" = "$want" ] && { [ "$duplex" = full ] || [ "$duplex" = n/a ]; } ||
 		{ echo "$ifc link ${speed}M/${duplex}, need ${want}M/full"; return 1; }
 	for i in $(seq "$ETH_DHCP_WAIT_SEC"); do
 		ip -4 -o addr show dev "$ifc" | grep -q inet && break
@@ -106,7 +110,7 @@ nic_check() {
 	for i in $(seq "$ETH_PING_TRIES"); do
 		out=$(ping -c "$ETH_PING_COUNT" -i 0.2 -W 1 -I "$ifc" "$t" 2>&1)
 		echo "$out" >&2
-		echo "$out" | grep -q ' 0% packet loss' && { echo "$ifc ${want}M/full, ping $t 0% loss (try $i)"; return 0; }
+		echo "$out" | grep -q ' 0% packet loss' && { echo "$ifc ${want}M/${duplex}, ping $t 0% loss (try $i)"; return 0; }
 		loss=$(echo "$out" | grep -o '[0-9.]*% packet loss')
 		sleep 1
 	done

@@ -1,9 +1,11 @@
 #!/bin/bash
-# SATA 板的板载 USB 百兆网口(RTL8152)。接口名不是稳定契约,按驱动找(见 CLAUDE.md 网口章节)
+# 板载 USB 百兆网口:SATA 板 RTL8152(r8152),xml 板 SR9900(cdc_ether)。接口名不是稳定契约,按驱动找(见 CLAUDE.md 网口章节)
 . /usr/local/lib/factory-test/common.sh
 nic=
 for n in /sys/class/net/*; do
-	[ "$(basename "$(readlink -f "$n/device/driver" 2>/dev/null)")" = r8152 ] && nic=${n##*/} && break
+	case "$(basename "$(readlink -f "$n/device/driver" 2>/dev/null)")" in
+	r8152 | cdc_ether) nic=${n##*/}; break ;;
+	esac
 done
-[ -n "$nic" ] || { echo "no RTL8152 found"; exit 1; }
+[ -n "$nic" ] || { echo "no onboard USB NIC (r8152/cdc_ether) found"; exit 1; }
 nic_check "$nic" 100

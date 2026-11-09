@@ -221,14 +221,15 @@ EOF
 # (overlay-nvr/etc/systemd/resolved.conf.d)。原来静态 resolv.conf 固定阿里 DNS、不用 DHCP 下发的,
 # 两口接不同网络或现场禁公网 DNS 时解析不了。源地址路由与上行口切换见 netpolicy。
 # 两个口分两份配置,靠路由 metric 定优先级:gmac1(systemd 按设备树别名命名为 end0,曾是 end1)
-# 是千兆 RGMII 口,metric 100;USB 网口(r8152,无别名叫 eth1,RTL8152 只有 100M)metric 2000。
+# 是千兆 RGMII 口,metric 100;板载 USB 百兆网口 metric 2000:SATA 板是 RTL8152(驱动 r8152),
+# xml 板(C032)是 SR9900(CDC-ECM,驱动 cdc_ether),无别名,内核默认名 eth1/usb0。
 # 两口同网段时内核只看 metric,实测两者都 1024 会把摄像头 RTSP 和默认出口全压到 100M 的 USB 口上,
 # 千兆口空转。
 # **USB 口按驱动匹配,且文件名排在千兆口之前**(08- < 10-)。接口名不是稳定契约:
 # USB 网卡现在叫 eth1,只是因为 udev 没为它生成基于路径的名字而落到内核默认名;
 # 换个 USB 口或换版 systemd 都可能变成 en 开头,那样会被 Name=en* 抢走、拿到
 # metric 100 与千兆口并列,正是上面那个坑。networkd 取**字典序第一个**匹配的
-# .network,所以 08- 先把 r8152 认走,10-lan 只可能剩下千兆口。
+# .network,所以 08- 先把 r8152/cdc_ether 认走,10-lan 只可能剩下千兆口。
 # 千兆口只能按名字匹配:udev 不给 stmmac 平台网卡上报 ID_NET_DRIVER
 # (ethtool 报 st_gmac,udevadm info 里没有该属性),写 Driver= 会匹配不上 →
 # 网口拿不到任何配置、没有 DHCP。改这两行前先在板上核对 `networkctl status`。
@@ -264,7 +265,7 @@ RouteMetric=100
 EOF
 sudo tee $TARGET_ROOTFS_DIR/etc/systemd/network/08-usb-eth.network > /dev/null <<'EOF'
 [Match]
-Driver=r8152
+Driver=r8152 cdc_ether
 
 [Network]
 DHCP=yes

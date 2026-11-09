@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * NVR 板 SATA 版 xml 板型(原理图 C032 V1.1 26372,仓库根目录)— kernel 6.1
+ * 与 SATA 板(UMI-NVR-RK3566-V2.1)同为 RK809-5 + 8 颗 K4B4G0846D + RTL8211F + RTL8152B + SATA2,
+ * 但电源域、CPU 供电、千兆口管脚组、USB2/风扇/灯的 GPIO 都不同。include SATA 板 dts,本文件覆盖差异。
+ * 2026-11-09 依原理图建档,并对照板上原厂安卓 dtb(xml 编译的 rk356x_box Android 11)核对:
+ * IO 电源域、GMAC1 M0、OTG 5V、风扇、SATA 活动灯、灯 GPIO 与之一致;vdd_cpu、RGMII 时钟/时延照抄安卓。
+ * 本固件上板(2026-11-09)已确认:TCS4525 调压、IO 电源域、千兆口、HYM8563、灯极性;
+ * 风扇、SATA、USB2/USB3 口、TF 未接设备未测。USB 百兆口实为 SR9900(CDC-ECM),非 RTL8152
+ */
+
+#include "rk3566-nvr-ddr3-sata-v1.0.dts"
+
+/ {
+	model = "RK3566 NVR DDR3 SATA XML V1.0 Board";
+	compatible = "rockchip,rk3566-nvr-ddr3-sata-xml-v1.0", "rockchip,rk3566";
+
+	gpio-leds {
+		/* box dtsi 的 ir-led(GPIO4_C5)在本板接 RTL8211F 的 INTB/PMEB,不能当输出拉低 */
+		/delete-node/ ir-led;
+		/* SATA 板的 sata-led(GPIO3_D0)本板未接 */
+		/delete-node/ sata-led;
+
+		/*
+		 * 系统灯 D3 红绿双色,SYS_LED(GPIO0_C1)经两级 2N3904 驱动。2026-11-09 实板:
+		 * 低电平红、高电平绿(与原理图推断相反,与原厂安卓高有效一致)。
+		 * work-led 亮 = 绿(正常),灭 = 红(故障),产测 timer 闪烁即红绿交替。
+		 * GPIO 默认下拉,上电到内核接管前是红灯
+		 */
+		work-led {
+			gpios = <&gpio0 RK_PC1 GPIO_ACTIVE_HIGH>;
+		};
+
+		/*
+		 * 硬盘灯 D2:SATA_LINK(GPIO4_C6)高电平亮的实测是绿灯(原理图标红,颜色标反);
+		 * 另一色由 SATA2_ACT_LED 驱动。用途未定,默认灭,留给应用控制
+		 */
+		sata-link-led {
+			gpios = <&gpio4 RK_PC6 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+	};
+
+	/*
+	 * 风扇:FAN_EN(GPIO3_D6)高电平经 Q6/Q7 打开 5V_FAN;风扇座 PWM 脚未接,只能开关。
+	 * GPIO 默认下拉,不配则风扇永不转。先常开,要按温度启停再改 gpio-fan + thermal
+	 */
+	vcc5v0_fan: vcc5v0-fan {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc5v0_fan";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		enable-active-high;
+		gpio = <&gpio3 RK_PD6 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&fan_en>;
+		regulator-always-on;
+		regulator-boot-on;
+		vin-supply = <&vcc5v0_sys>;
+	};
+};
+
+/*
+ * IO 电源域按 C032 原理图(勿照抄 SATA 板,配成 1.8V 而实际供 3.3V 会损坏 IO;u-boot 也读这份 dtb):
+ * PMUIO2←VCC3V3_PMU、VCCIO1←VCCIO_ACODEC、VCCIO3←VCCIO_SD、VCCIO4←VCCIO_WL=VCC_1V8(R2206)、
+ * VCCIO5←VCC_1V8(R1807,RGMII M0)、VCCIO6←VCC3V3_SYS(R9238;1.8V 的 R1605 不贴)、VCCIO7←VCC_3V3。
+ * VCCIO2 由 FLASH_VOL_SEL 硬件选 1.8V(eMMC),不在此列
+ */
+&pmu_io_domains {
+	pmuio2-supply = <&vcc3v3_pmu>;
+	vccio1-supply = <&vccio_acodec>;
+	vccio3-supply = <&vccio_sd>;
+	vccio4-supply = <&vcc_1v8>;
+	vccio5-supply = <&vcc_1v8>;
+	vccio6-supply = <&vcc3v3_sys>;
+	vccio7-supply = <&vcc_3v3>;
+};
+
+/*
+ * CPU 供电:U2200 是 I2C0 上的 DC-DC(丝印 RK860-1/TCS4525 二选一),不是 SATA 板的 PWM 调压。
+ * 实板贴的是 TCS4525:2026-11-09 板上原厂安卓 i2c 0-001c 为 tcs452x、绑 fan53555 驱动,
+ * 以下参数与该安卓 dtb 一致(u-boot 已开 FAN53555)。VSEL 接 PMIC_SLEEP_H,休眠切 VSEL1
+ */
+/delete-node/ &vdd_cpu;
+
+&i2c0 {
+	vdd_cpu: tcs4525@1c {
+		compatible = "tcs,tcs452x";
+		reg = <0x1c>;
+		vin-supply = <&vcc5v0_sys>;
+		regulator-compatible = "fan53555-reg";
+		regulator-name = "vdd_cpu";
+		regulator-min-microvolt = <712500>;
+		regulator-max-microvolt = <1390000>;
+		regulator-init-microvolt = <900000>;
+		regulator-ramp-delay = <2300>;
+		fcs,suspend-voltage-selector = <1>;
+		regulator-boot-on;
+		regulator-always-on;
+		regulator-state-mem {
+			regulator-off-in-suspend;
+		};
+	};
+};
+
+/* 原 PWM 调压的 pwm0(GPIO0_B7)本板悬空 */
+&pwm0 {
+	status = "disabled";
+};
+
+/*
+ * 千兆口走 GMAC1 M0 管脚组(GPIO3_A2~C5,VCCIO5 1.8V),SATA 板是 M1。
+ * RXDLY/TXDLY 下拉(不开 PHY 内部延时),时延由 MAC 侧提供。
+ * 时钟与时延照抄板上原厂安卓 dtb(实板调过):125M 由 CRU 的 CLK_MAC1_2TOP 内部提供(output),
+ * 不用 box 的 PHY CLKOUT125 输入;tx/rx_delay = 0x41/0x2e
+ */
+&gmac1 {
+	clock_in_out = "output";
+	assigned-clocks = <&cru SCLK_GMAC1_RX_TX>, <&cru SCLK_GMAC1>;
+	assigned-clock-parents = <&cru SCLK_GMAC1_RGMII_SPEED>, <&cru CLK_MAC1_2TOP>;
+	assigned-clock-rates = <0>, <125000000>;
+	tx_delay = <0x41>;
+	rx_delay = <0x2e>;
+	pinctrl-0 = <&gmac1m0_miim
+		     &gmac1m0_tx_bus2
+		     &gmac1m0_rx_bus2
+		     &gmac1m0_rgmii_clk
+		     &gmac1m0_rgmii_bus
+		     &gmac1m0_clkinout>;
+};
+
+/*
+ * USB2 口(J9908,接 OTG0)的 5V 由 RY2121 供,使能是 USB_OTG_PWREN_H(GPIO0_A5);
+ * box dtsi 用的 GPIO0_C6 在本板是耳机检测 HP_DET_L。口是 A 座、只做 host,故常开。
+ * MaskRom/Loader 下 GPIO 回到默认下拉,刷机时 A-A 线不会向电脑反灌 5V
+ */
+&vcc5v0_otg {
+	gpio = <&gpio0 RK_PA5 GPIO_ACTIVE_HIGH>;
+	regulator-always-on;
+	regulator-boot-on;
+};
+
+&vcc5v0_otg_en {
+	rockchip,pins = <0 RK_PA5 RK_FUNC_GPIO &pcfg_pull_none>;
+};
+
+/*
+ * 硬盘灯 D2 的另一色(SATA_LINK 实测为绿,此路应为红)接 GPIO4_C4,复用为 SATA2_ACT_LED
+ * 由控制器直接驱动;无盘时不亮,有盘时的极性待接盘确认。
+ * SATA_IN(GPIO4_C3)接硬盘电源口 P4(GND 脚)做在位检测,插盘为低,暂未使用。
+ * 硬盘 12V/5V 直供;HDD_PWR(GPIO0_C0)只是 SoC 页上的悬空标号
+ */
+&sata2 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&sata2_pins>;
+};
+
+/*
+ * HYM8563 量产贴片(原理图虽标 NC/HYM8563TS),同 SATA 板挂 i2c1 @0x51,VCC_RTC 由
+ * VCC3V3_SYS 与 B2 经 D2200 二选一供电。中断改接 RTCIC_INT_L = GPIO0_D3(SATA 板是 GPIO0_B5);
+ * INT 为开漏且外部上拉 R2203 不贴,用 SoC 内部上拉
+ */
+&hym8563 {
+	interrupts = <RK_PD3 IRQ_TYPE_LEVEL_LOW>;
+};
+
+&rtcic_int {
+	rockchip,pins = <0 RK_PD3 RK_FUNC_GPIO &pcfg_pull_up>;
+};
+
+/* USB 百兆口是 SR9900(0fe6:9900),SATA 板为 RTL8152 写的网口灯节点不适用,RJ45 也不带灯 */
+/delete-node/ &usb_eth;
+
+&pinctrl {
+	fan {
+		fan_en: fan-en {
+			rockchip,pins = <3 RK_PD6 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+};
