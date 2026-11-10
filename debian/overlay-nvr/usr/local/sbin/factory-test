@@ -43,8 +43,8 @@ items_for() {
 	case "$1" in
 	# SATA 板没有 TF 卡槽(2026-10-20 确认)
 	rk3566-nvr-sata) echo board ddr emmc eth usbeth sata usb3 rtc npu venc thermal watchdog hdmi ;;
-	# xml 板(C032):比 SATA 板多 USB2 口(J9908,接 OTG0)与 TF 卡槽
-	rk3566-nvr-sata-xml) echo board ddr emmc eth usbeth sata usb3 usb tf rtc npu venc thermal watchdog hdmi ;;
+	# xml 板(C032):比 SATA 板多 USB2 口(J9908,接 OTG0);TF 卡槽不产测(2026-11-10 定)
+	rk3566-nvr-sata-xml) echo board ddr emmc eth usbeth sata usb3 usb rtc npu venc thermal watchdog hdmi ;;
 	rk3566-nvr) echo board ddr emmc eth usb3 tf npu venc thermal watchdog hdmi ;;
 	# RV1126B SATA 板:无 HDMI、无 TF;USB3 只有硬盘桥这一路(并入 sata 项),前面板 USB-A 是 USB2 → usb 项
 	rv1126b-nvr-sata) echo board ddr emmc eth usbeth sata usb rtc npu venc thermal watchdog ;;

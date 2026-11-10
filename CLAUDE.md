@@ -307,7 +307,7 @@ mkfirmware 必须在宿主机执行:buildroot 的 host 工具容器里跑不了(
     - 硬盘灯红绿双色:SATA_LINK(GPIO4_C6,`sata-link-led`,默认灭)实板点**绿**(原理图标红);另一色 = GPIO4_C4 复用 SATA2_ACT_LED(控制器驱动,无盘不亮,有盘极性待测)
     - HYM8563 中断改 GPIO0_D3(内部上拉,外部上拉不贴);原理图标 NC 但量产贴片
     - box dtsi 的 ir-led(GPIO4_C5)在本板接 PHY INTB,已删;红外接收头不贴
-    - 产测板型 `rk3566-nvr-sata-xml`:比 SATA 板多 `usb`(USB2 口)与 `tf` 两项,工装需多备 USB2 口 U 盘与 TF 卡
+    - 产测板型 `rk3566-nvr-sata-xml`:比 SATA 板多 `usb`(USB2 口)一项,工装需多备一个 USB2 口 U 盘;TF 卡槽不产测
   - `rv1126b/BoardConfig-rv1126b-evb1-v10.mk`:RV1126B 官方 EVB1 V10 标准配置,DTS `rv1126b-evb1-v10`
     (官方树自带),内核 defconfig `rv1126b_defconfig`。**仅验证到能编出 uboot.img 与 boot.img**,
     rootfs/固件打包与真机启动都未做;`RK_CFG_BUILDROOT`/`RK_CFG_RECOVERY` 留空(buildroot 无 rv1126b 配置)
