@@ -109,7 +109,7 @@ DHCP=yes
 |---|---|---|
 | sidecar | `$NVR_SIDECAR_BIN` → 双槽 `sidecar/current/sidecar` → PATH `nvr-sidecar` | `internal/app/app.go:286` |
 | go2rtc | 双槽 `go2rtc/current/go2rtc` → PATH → 已有外部进程 | `internal/app/go2rtc_runtime.go:136` |
-| ffmpeg / ffprobe | 双槽 → `/usr/local/nvr/plugins/<bin>` → `/usr/lib/ffmpeg/<ver>/bin/` → PATH | `internal/camera/ffmpeg.go:154` |
+| ffmpeg / ffprobe | 双槽 → `ffmpeg.path` 配置的绝对目录 → `/usr/local/nvr/plugins/ffmpeg`(仅 ffmpeg) → PATH | `internal/camera/ffmpeg.go` `FFmpegResolver` |
 | nvr-edge | **见第 4 节** | — |
 
 > **命名不一致(勿踩)**:sidecar 在双槽内文件名为 `sidecar`,在 PATH 上为 `nvr-sidecar`。其余组件双槽内外同名。
