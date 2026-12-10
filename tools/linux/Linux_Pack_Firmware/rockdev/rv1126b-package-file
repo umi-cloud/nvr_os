@@ -1,11 +1,13 @@
 # NAME		Relative path
-# RV1126B 打包清单: 分区表与 rk3566 共用 parameter-nvr.txt,内容同 rk356x-nvr-package-file 去掉 recovery
-# (buildroot 无 rv1126b 配置,recovery 编不出;userdata/vcache 由 rootfs 首次开机格式化)
+# RV1126B A/B 打包清单: 双槽出厂写同一份 boot.img/rootfs.img,无 recovery
+# (security 为 OP-TEE 裸分区,userdata/vcache 由 rootfs 首次开机格式化)
 package-file	package-file
 bootloader	Image/MiniLoaderAll.bin
 parameter	Image/parameter.txt
 uboot		Image/uboot.img
 misc		Image/misc.img
-boot		Image/boot.img
-rootfs		Image/rootfs.img
+boot_a		Image/boot.img
+boot_b		Image/boot.img
+system_a	Image/rootfs.img
+system_b	Image/rootfs.img
 backup		RESERVED

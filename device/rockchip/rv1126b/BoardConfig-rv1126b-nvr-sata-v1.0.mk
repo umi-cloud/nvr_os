@@ -11,7 +11,7 @@ export RK_TARGET_PRODUCT=rv1126b
 export RK_JOBS=12
 
 # ---- U-Boot ----
-export RK_UBOOT_DEFCONFIG=rv1126b
+export RK_UBOOT_DEFCONFIG=rv1126b-ab
 # Uboot image format type: fit(flattened image tree)
 export RK_UBOOT_FORMAT_TYPE=fit
 

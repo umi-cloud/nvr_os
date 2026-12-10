@@ -82,14 +82,15 @@ sudo rm -f $TARGET_ROOTFS_DIR/usr/lib/systemd/system/resize-disk.service \
 # overlay 为 dragon 板(bullseye)共用,其 NetworkManager 配置在本板无用 —— 网络改由
 # systemd-networkd 接管;残留配置目录会误导现场排查,一并移除(勿删 overlay 内的原件)
 sudo rm -rf $TARGET_ROOTFS_DIR/etc/NetworkManager
-# NVR 应用层: nvr-edge 出厂基线 + 引导器 + systemd unit(见 docs/nvr-edge-integration.md)
+# NVR 应用层: nvr-edge 出厂基线 + 引导器 + systemd unit(见 nvr-contracts/docs/nvr-os/nvr-edge-integration.md)
 # 只内置 nvr-edge 一个组件,sidecar/ffmpeg/ffprobe/go2rtc 与引擎 .so、模型均远程下发
 if [ -x overlay-nvr/usr/local/lib/nvr/nvr-edge ]; then
 	sudo cp -rpf overlay-nvr/* $TARGET_ROOTFS_DIR/
 	# cp -p 连属主一起保留,装进镜像就成了构建机的 UID 1000(builder/song)。
 	# 设备上 1000 可能是别的用户甚至不存在,系统文件必须归 root。
 	sudo chown -R root:root $TARGET_ROOTFS_DIR/usr/local $TARGET_ROOTFS_DIR/etc/nvr \
-		$TARGET_ROOTFS_DIR/usr/lib/systemd/system $TARGET_ROOTFS_DIR/etc/systemd $TARGET_ROOTFS_DIR/etc/udev
+		$TARGET_ROOTFS_DIR/usr/lib/systemd/system $TARGET_ROOTFS_DIR/etc/systemd \
+		$TARGET_ROOTFS_DIR/etc/udev $TARGET_ROOTFS_DIR/etc/dbus-1 $TARGET_ROOTFS_DIR/etc/rauc
 	# cp -p 原样保留权限,源文件漏了可执行位就会装出一个 203/EXEC 起不来的服务
 	# (vsync 启动脚本踩过:真机手动 chmod 过,恰好掩盖了镜像里的 644)
 	for f in $TARGET_ROOTFS_DIR/usr/local/bin/* $TARGET_ROOTFS_DIR/usr/local/sbin/*; do
@@ -99,7 +100,7 @@ if [ -x overlay-nvr/usr/local/lib/nvr/nvr-edge ]; then
 		}
 	done
 else
-	# 基线二进制不入 git(见 docs/nvr-edge-integration.md 第 6 节),克隆后必须先同步。
+	# 基线二进制不入 git(见 nvr-contracts/docs/nvr-os/nvr-edge-integration.md 第 6 节),克隆后必须先同步。
 	# 这里不能只告警跳过:那样会静默产出一个没有 nvr 应用层的镜像,烧进设备才发现
 	echo -e "\033[31m overlay-nvr 无 nvr-edge 基线;先执行 ./sync-nvr-edge.sh \033[0m" >&2
 	exit 1
@@ -117,16 +118,37 @@ else
 	echo -e "\033[33m 未找到交叉编译器或 external/rktoolkit,跳过 vendor_storage \033[0m"
 fi
 
-# 产测 NPU 自检(factory-test/npu-check.c)与测试模型。头文件和模型取自 external/rknpu2
+# OP-TEE 硬件密封工具(来源 nvr-edge/tools/nvr-tee-seal/main.c),运行期 dlopen librk_tee_service.so
+if [ -d ../external/security/bin/optee_v2 ]; then
+	if [ -z "$CROSS_GCC" ] || [ ! -f tools/nvr-tee-seal.c ]; then
+		echo -e "\033[31m 已启用 OP-TEE 但缺少交叉编译器或 tools/nvr-tee-seal.c,中止构建避免静默退回明文存储 \033[0m" >&2
+		exit 1
+	fi
+	$CROSS_GCC -O2 -Wall -Wextra -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wl,-z,relro,-z,now -o /tmp/nvr-tee-seal.$$ tools/nvr-tee-seal.c -ldl
+	sudo install -m 755 /tmp/nvr-tee-seal.$$ $TARGET_ROOTFS_DIR/usr/bin/nvr-tee-seal
+	rm -f /tmp/nvr-tee-seal.$$
+	echo -e "\033[36m nvr-tee-seal 工具已编入 \033[0m"
+fi
+
+# A/B 切槽工具(读写 misc 2K 处 AvbABData,同时作为 RAUC bootloader=custom 后端)
+if [ -n "$CROSS_GCC" ] && [ -f tools/bootctl.c ]; then
+	$CROSS_GCC -O2 -Wall -Wextra -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wl,-z,relro,-z,now \
+		-o /tmp/bootctl.$$ tools/bootctl.c
+	sudo install -m 755 /tmp/bootctl.$$ $TARGET_ROOTFS_DIR/usr/local/sbin/bootctl
+	rm -f /tmp/bootctl.$$
+	echo -e "\033[36m bootctl 工具已编入 \033[0m"
+fi
+
+# 产测 NPU 自检(factory-ctl/npu-check.c)与测试模型。头文件和模型取自 external/rknpu2
 # (不入库);缺了只告警,镜像照出,但产测的 npu 项会判失败,产测固件必须带上
 RKNPU2=../external/rknpu2
 NPU_MODEL=$RKNPU2/examples/rknn_common_test/model/RK356X/mobilenet_v1.rknn
 if [ -n "$CROSS_GCC" ] && [ -f $NPU_MODEL ]; then
-	$CROSS_GCC -O2 -o /tmp/npu-check.$$ factory-test/npu-check.c \
+	$CROSS_GCC -O2 -o /tmp/npu-check.$$ factory-ctl/npu-check.c \
 		-I $RKNPU2/runtime/RK356X/Linux/librknn_api/include \
 		-L packages/$ARCH/rknpu2/rknpu2-rk356x-v2.5.0 -lrknnrt
-	sudo install -D -m 755 /tmp/npu-check.$$ $TARGET_ROOTFS_DIR/usr/local/lib/factory-test/npu-check
-	sudo install -m 644 $NPU_MODEL $TARGET_ROOTFS_DIR/usr/local/lib/factory-test/npu-check.rknn
+	sudo install -D -m 755 /tmp/npu-check.$$ $TARGET_ROOTFS_DIR/usr/local/lib/factory-ctl/npu-check
+	sudo install -m 644 $NPU_MODEL $TARGET_ROOTFS_DIR/usr/local/lib/factory-ctl/npu-check.rknn
 	rm -f /tmp/npu-check.$$
 	echo -e "\033[36m 产测 npu-check 已编入 \033[0m"
 else
@@ -136,7 +158,7 @@ fi
 # RV1126B 目录,文件取自 /data/backup/sdk-inspect/rknpu2x/usr/share/model/RV1126B/,手工放到这里
 NPU_MODEL_RV1126B=$RKNPU2/examples/rknn_mobilenet_demo/model/RV1126B/mobilenet_v1.rknn
 if [ -f $NPU_MODEL_RV1126B ]; then
-	sudo install -D -m 644 $NPU_MODEL_RV1126B $TARGET_ROOTFS_DIR/usr/local/lib/factory-test/npu-check-rv1126b.rknn
+	sudo install -D -m 644 $NPU_MODEL_RV1126B $TARGET_ROOTFS_DIR/usr/local/lib/factory-ctl/npu-check-rv1126b.rknn
 	echo -e "\033[36m RV1126B 版 NPU 测试模型已装入 \033[0m"
 else
 	echo -e "\033[31m 未找到 RV1126B 版 NPU 模型,rv1126b 板产测 npu 项将判失败 \033[0m"
@@ -174,9 +196,16 @@ sudo cp -pf packages/$ARCH/mpp/librockchip-mpp1_*.deb \
 	packages/$ARCH/gst-rkmpp/gstreamer1.0-rockchip1_*.deb \
 	packages/$ARCH/gst-plugins-bad1.0/gstreamer1.0-plugins-bad_1.22*.deb \
 	packages/$ARCH/gst-plugins-bad1.0/libgstreamer-plugins-bad1.0-0_1.22*.deb \
+	packages/$ARCH/opencv/*.deb \
 	$TARGET_ROOTFS_DIR/packages/
 # NPU runtime v2.5.0(airockchip/rknn-toolkit2,配 6.1 内核 rknpu 驱动 0.9.8;2026-10-21 由 2.3.2 升级,SATA 板实测无驱动版本警告)
 sudo cp -rpf packages/$ARCH/rknpu2/rknpu2-rk356x-v2.5.0 $TARGET_ROOTFS_DIR/packages/rknpu2
+# OP-TEE 用户态(tee-supplicant + libteec + 内置 TA),配合 security 裸分区提供安全存储
+if [ -d ../external/security/bin/optee_v2 ]; then
+	sudo mkdir -p $TARGET_ROOTFS_DIR/packages/optee/lib $TARGET_ROOTFS_DIR/packages/optee/ta
+	sudo cp -a ../external/security/bin/optee_v2/lib/arm64/* $TARGET_ROOTFS_DIR/packages/optee/lib/
+	sudo cp -a ../external/security/bin/optee_v2/ta/*.ta $TARGET_ROOTFS_DIR/packages/optee/ta/ 2>/dev/null || true
+fi
 
 # apt 源:packages/apt-mirror-bookworm 有内容则全走本地快照(严格钉版、离线可复现);
 # 否则在线构建并在结束后自动把本次下载的全部 deb 捕获入镜像目录
@@ -334,6 +363,7 @@ ${APT_INSTALL} systemd-sysv systemd-timesyncd systemd-resolved udev dbus kmod su
 	docker.io \
 	iputils-ping curl wget openssh-server \
 	parted dosfstools e2fsprogs xz-utils \
+	rauc rauc-service \
 	smartmontools \
 	htop usbutils vim-tiny less \
 	libdrm2 \
@@ -370,9 +400,27 @@ dpkg-deb --fsys-tarfile /packages/gstreamer1.0-plugins-bad_1.22*.deb | tar -x -C
 dpkg-deb --fsys-tarfile /packages/libgstreamer-plugins-bad1.0-0_1.22*.deb | tar -x -C / \
 	--wildcards "./usr/lib/aarch64-linux-gnu/libgstcodecparsers-1.0.so.0*"
 
+# OpenCV 4.6 core + imgproc:nvr-edge sidecar 内的推理引擎动态链接它(.so.406),由固件提供。
+# libopencv-core406 硬依赖 libglx0 → libglx-mesa0,装包会拖入 mesa + llvm15 共 100M+;
+# 引擎用不到 OpenGL,只是 core 的 NEEDED 里有 libGLX.so.0。故 opencv 两包与 libglx0 只抽 .so
+# (deb 在 packages/arm64/opencv/),其余依赖(tbb、blas/lapack 走 alternatives、glvnd)正常装包
+${APT_INSTALL} libtbb12 libblas3 liblapack3 libglvnd0
+for deb in /packages/libopencv-core406_*.deb /packages/libopencv-imgproc406_*.deb /packages/libglx0_*.deb; do
+	dpkg-deb --fsys-tarfile $deb | tar -x -C / --wildcards "./usr/lib/aarch64-linux-gnu/lib*.so.*"
+done
+ldconfig
+
 # NPU: rknn_server + librknnrt(v2.5.0)
 install -m755 /packages/rknpu2/rknn_server /packages/rknpu2/start_rknn.sh /packages/rknpu2/restart_rknn.sh /usr/bin/
 install -m644 /packages/rknpu2/librknnrt.so /usr/lib/
+# OP-TEE: tee-supplicant + libteec + libckteec + librk_tee_service + TA(使用 security 裸分区,禁止格式化挂载)
+if [ -f /packages/optee/lib/tee-supplicant ]; then
+	install -m755 /packages/optee/lib/tee-supplicant /usr/bin/
+	cp -a /packages/optee/lib/libteec.so* /packages/optee/lib/libckteec.so* /packages/optee/lib/librk_tee_service.so /usr/lib/aarch64-linux-gnu/
+	mkdir -p /lib/optee_armtz /data/tee
+	chmod 700 /data/tee
+	cp -a /packages/optee/ta/*.ta /lib/optee_armtz/ 2>/dev/null || true
+fi
 ldconfig
 
 # rknn_server 服务(默认启用:rknn-toolkit2 python 连板调试/模型部署即插即用)
@@ -416,6 +464,8 @@ fi
 
 mkdir -p /userdata /vcache
 systemctl enable rknn-server.service
+systemctl enable tee-supplicant.service 2>/dev/null || true
+systemctl enable rauc.service 2>/dev/null || true
 
 # smartctl 供 nvr-edge 读盘健康;smartd 后台守护默认关闭
 # (无 SATA 板无 SMART 设备,起来即失败;SATA 板需要后台监控时现场 enable)
@@ -462,9 +512,9 @@ if [ -f /lib/systemd/system/hostname-from-sn.service ]; then
 	systemctl enable hostname-from-sn.service
 fi
 
-# 产测:开机读厂商区阶段标记,未出厂的板子跑产测、不启动业务(见 /usr/local/sbin/factory-test)
-if [ -f /lib/systemd/system/factory-test.service ]; then
-	systemctl enable factory-stage.service factory-test.service
+# 产测:开机读厂商区阶段标记,未出厂的板子跑产测、不启动业务(见 /usr/local/sbin/factory-ctl)
+if [ -f /lib/systemd/system/factory-ctl.service ]; then
+	systemctl enable factory-stage.service factory-ctl.service
 fi
 
 # 串口控制台:内核 cmdline 是 console=tty1 console=ttyFIQ0,但 Debian 只自动启用
@@ -553,6 +603,34 @@ NVR_AGENT_BASELINE="$AGENT_VER"
 NVR_AGENT_COMMIT="$AGENT_COMMIT"
 NVR_AGENT_SHA256="$AGENT_SHA"
 EOF
+fi
+
+# 板型精确标识(/etc/nvr/board、/etc/os-release UMI_BOARD= 与 /etc/rauc/system.conf):
+# 与 nvr-edge / nvr-platform firmware_versions.board 对齐(见 ota-edge-platform-v3.1.md §6)
+BOARD_CONF=../device/rockchip/.BoardConfig.mk
+BOARD_DTS=$(sed -n 's/^export RK_KERNEL_DTS=//p' "$BOARD_CONF" 2>/dev/null | tr -d '"\r' | head -1)
+UMI_BOARD=""
+case "$BOARD_DTS" in
+	rk3566-nvr-ddr3-sata-v1.0) UMI_BOARD="rk3566-sata" ;;
+	rk3566-nvr-ddr3-sata-xml-v1.0) UMI_BOARD="rk3566-xml" ;;
+	rv1126b-nvr-sata-v1.0) UMI_BOARD="rv1126b-sata" ;;
+esac
+if [ -n "$UMI_BOARD" ]; then
+	sudo mkdir -p $TARGET_ROOTFS_DIR/etc/nvr $TARGET_ROOTFS_DIR/etc/rauc
+	printf '%s\n' "$UMI_BOARD" | sudo tee $TARGET_ROOTFS_DIR/etc/nvr/board > /dev/null
+	sudo chmod 644 $TARGET_ROOTFS_DIR/etc/nvr/board
+	sudo sed -i '/^UMI_BOARD=/d' $TARGET_ROOTFS_DIR/etc/os-release
+	printf 'UMI_BOARD="%s"\n' "$UMI_BOARD" | sudo tee -a $TARGET_ROOTFS_DIR/etc/os-release > /dev/null
+	if [ -f $TARGET_ROOTFS_DIR/etc/rauc/system.conf.in ]; then
+		sudo sed "s/@BOARD@/$UMI_BOARD/g" $TARGET_ROOTFS_DIR/etc/rauc/system.conf.in \
+			| sudo tee $TARGET_ROOTFS_DIR/etc/rauc/system.conf > /dev/null
+		sudo chmod 644 $TARGET_ROOTFS_DIR/etc/rauc/system.conf
+	fi
+	# 若尚未放入专用 OTA 验签公钥链,暂以出厂根 CA 占位保证 rauc.service 正常启动
+	if [ ! -f $TARGET_ROOTFS_DIR/etc/nvr/ota-keyring.pem ] && [ -f $TARGET_ROOTFS_DIR/etc/nvr/ca-chain.pem ]; then
+		sudo cp -p $TARGET_ROOTFS_DIR/etc/nvr/ca-chain.pem $TARGET_ROOTFS_DIR/etc/nvr/ota-keyring.pem
+	fi
+	echo -e "\033[36m 已写入板型标识: UMI_BOARD=$UMI_BOARD (compatible=umi-$UMI_BOARD) \033[0m"
 fi
 
 sudo rm -f $TARGET_ROOTFS_DIR/usr/bin/qemu-aarch64-static

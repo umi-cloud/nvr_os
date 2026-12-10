@@ -71,6 +71,25 @@ dirty=$(git status --porcelain)
 	fi
 } >"$out/README.txt"
 (cd "$out" && sha256sum -- *.img *.bin parameter.txt >SHA256SUMS)
+
+# 可选出 RAUC .raucb 固件升级包与 manifest.json(提供 OTA_VERSION + RAUC_CERT + RAUC_KEY 时启用)
+if [ -n "${OTA_VERSION:-}" ] && [ -n "${RAUC_CERT:-}" ] && [ -n "${RAUC_KEY:-}" ]; then
+	ota_board=""
+	case "$dts" in
+	rk3566-nvr-ddr3-sata-v1.0) ota_board="rk3566-sata" ;;
+	rk3566-nvr-ddr3-sata-xml-v1.0) ota_board="rk3566-xml" ;;
+	rv1126b-nvr-sata-v1.0) ota_board="rv1126b-sata" ;;
+	esac
+	if [ -n "$ota_board" ]; then
+		ota_args=(--board "$ota_board" --version "$OTA_VERSION"
+			--boot "$out/boot.img" --rootfs rockdev/rootfs.img --out-dir "$out/ota"
+			--rauc-cert "$RAUC_CERT" --rauc-key "$RAUC_KEY"
+			--pipeline "${OTA_PIPELINE:-nvr-os-release}")
+		[ -n "${OTA_SIGN_KEY:-}" ] && ota_args+=(--sign-key "$OTA_SIGN_KEY" --key-id "${OTA_KEY_ID:-release-v3-primary}")
+		step ./tools/ota/mk-ota-bundle.sh "${ota_args[@]}"
+	fi
+fi
+
 (cd "rockdev/$board" && zip -9 -qr "$board-$ts.zip" "$board-$ts" -x "*/build.log")
 
 echo "完成: $out/"
