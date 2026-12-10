@@ -1,0 +1,677 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * IPC 板 RV1126B V1.0(硬件资料 /data/Board/UMI-IPC-RV1126B/hardware/V1.0,2026-12-09 建档):
+ * LPDDR3、eMMC、RK801 PMIC、SoC 内置百兆 PHY(FEPHY)、GC4693 4MP 摄像头模组(CSI0 四线)、
+ * IRCUT(MS3111S)、两路四相步进电机(ULN2803)、SoC codec 喇叭/双 MIC、TF 卡、MIPI-DSI 屏座。
+ *
+ * V1.0 只有 PCB 文件,网表从 PCB 焊盘反推,与 V2.0 原理图逐管脚比对:SoC 走线两版一致,差别是
+ * V1.0 有 RTC 晶振、补光板四路灯由板上 MOSFET 低边驱动、屏座背光直接接 SoC 管脚(V2.0 加了恒流驱动)。
+ * 电源树与 PMIC 节点同 RV1126B NVR 板(同一参考设计:CPU PWM 调压 + RK801)。
+ *
+ * 板外连接器:
+ *   J9  补光/光敏小板:LDR(GPIO5_D6 输入)、LED_R/LED_G、IRL(红外灯)、WL(白光灯),5V 供电
+ *   J12 电池/电源小板:KEY0/KEY1、CHG_EN、VBAT_S/VOUT_S(电压检测,见 pinctrl 注释)
+ *   J5/J6 水平/垂直步进电机,J3 IRCUT,J1 喇叭,J7/J13 MIC0/MIC1,J10 USB2,J11 网口,J4 调试串口
+ *
+ * 未配:WiFi/BT(SDIO、UART2 引脚有网络名但未接器件)、USB3 与 EHCI host 口(未出线)、
+ * RTC(见 &rtc)。摄像头链路与屏的节点写好但关闭,见各节点注释。
+ *
+ * ⚠ 未上真机:GPIO 极性、PMIC 电压、sensor 地址均待实板核对。
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/input/input.h>
+#include "rv1126b.dtsi"
+
+/ {
+	model = "RV1126B IPC V1.0 Board";
+	compatible = "rockchip,rv1126b-ipc-v1.0", "rockchip,rv1126b";
+
+	chosen {
+		/* 与 NVR 板同一 rootfs:net_cls/net_prio 只有 cgroup v1 才有,切回 v1 层级 */
+		bootargs = "earlycon=uart8250,mmio32,0x20810000 console=ttyFIQ0 rw root=PARTUUID=614e0000-0000 rootfstype=ext4 rootwait snd_soc_core.prealloc_buffer_size_kbytes=16 coherent_pool=32K systemd.unified_cgroup_hierarchy=0";
+	};
+
+	/* SoC codec:SAI2 内连,ADC0(MIC0,J7)、ADC1(MIC1,J13)录音,DSM 右声道经 TCS7191A 推喇叭(J1) */
+	acodec_sound: acodec-sound {
+		compatible = "rockchip,multicodecs-card";
+		rockchip,card-name = "rockchip,rv1126b-acodec";
+		rockchip,format = "i2s";
+		rockchip,mclk-rate-map = <8000 32768000>,
+					 <12000 49152000>,
+					 <11025 45158400>;
+		rockchip,cpu = <&sai2>;
+		rockchip,codec = <&audio_codec_pmu>, <&audio_codec>, <&acdcdig_dsm>;
+	};
+
+	/*
+	 * J12 小板两个按键:经 1K 接 GPIO,100K 上拉 VCC_3V3,按下接地。用途待定,先报 PROG1/PROG2
+	 * 供 evtest 验证
+	 */
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&key_pins>;
+
+		key0 {
+			label = "key0";
+			linux,code = <KEY_PROG1>;
+			gpios = <&gpio5 RK_PD1 GPIO_ACTIVE_LOW>;
+			debounce-interval = <20>;
+		};
+
+		key1 {
+			label = "key1";
+			linux,code = <KEY_PROG2>;
+			gpios = <&gpio5 RK_PD0 GPIO_ACTIVE_LOW>;
+			debounce-interval = <20>;
+		};
+	};
+
+	/*
+	 * work-led:板上 LED2300(黄),阳极经 R2318 4.7K 接 VCC_3V3、阴极接 WORK_PWM_LED(GPIO5_D7),
+	 * 拉低点亮。同一脚经 R9/R10 分压驱动 Q9200 低边开关 J9 的 LED_R,两灯互补:GPIO 高时板上灯灭、
+	 * 小板红灯亮。名字与 NVR 板一致,产测按 /sys/class/leds/work-led 驱动它。
+	 * 其余三路是 J9 小板的低边开关(V1.0 为 Q1/Q2/Q3 N-MOS,栅极经 1K/下拉电阻接 GPIO),高电平导通
+	 */
+	gpio-leds {
+		compatible = "gpio-leds";
+		pinctrl-names = "default";
+		pinctrl-0 = <&led_pins>;
+
+		work-led {
+			label = "work-led";
+			gpios = <&gpio5 RK_PD7 GPIO_ACTIVE_LOW>;
+			linux,default-trigger = "default-on";
+		};
+
+		status-led {
+			label = "status-led";
+			gpios = <&gpio5 RK_PD5 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		ir-led {
+			label = "ir-led";
+			gpios = <&gpio5 RK_PC6 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+
+		white-led {
+			label = "white-led";
+			gpios = <&gpio5 RK_PC7 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+	};
+
+	/* 板子 5V 直接输入(经 SS24 防反),无 12V 级 */
+	vcc5v0_sys: vcc5v0-sys {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc5v0_sys";
+		regulator-always-on;
+		regulator-boot-on;
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+	};
+
+	/* CPU 独立降压 TMI3112H,PWM_CPU(GPIO0_C4,pwm0 通道 0)调反馈;电路与参数同 NVR 板(照官方 EVB1 V12) */
+	vdd_cpu: vdd-cpu {
+		compatible = "pwm-regulator";
+		pwms = <&pwm0_8ch_0 0 25000 1>;
+		regulator-name = "vdd_cpu";
+		regulator-init-microvolt = <950000>;
+		regulator-min-microvolt = <750000>;
+		regulator-max-microvolt = <1100000>;
+		regulator-always-on;
+		regulator-boot-on;
+		pwm-supply = <&vcc5v0_sys>;
+	};
+
+	/* TF 卡电源:WPM3407 P-MOS 从 VCC_3V3 取电,栅极 100K 上拉、SDMMC0_PWREN(GPIO0_B0)拉低打开 */
+	vcc_sd: vcc-sd {
+		compatible = "regulator-fixed";
+		gpio = <&gpio0 RK_PB0 GPIO_ACTIVE_LOW>;
+		regulator-name = "vcc_sd";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		enable-active-low;
+		/* 旧版 u-boot GPIO 驱动要它才会把 SDMMC0_PWREN 设对(同官方 EVB) */
+		regulator-boot-on;
+		vin-supply = <&vcc_3v3>;
+	};
+
+	/*
+	 * IRCUT:MS3111S H 桥,IN1 = GPIO5_D2(IRCUT_A1)、IN2 = GPIO5_D3(IRCUT_B1),输出到 J3。
+	 * rk_ircut 是挂在 sensor 下的 v4l2 子设备,随摄像头链路一起开(内核片段要加 VIDEO_RK_IRCUT);
+	 * 在那之前两个 GPIO 由用户态直接控制
+	 */
+	cam_ircut0: cam-ircut {
+		compatible = "rockchip,ircut";
+		ircut-open-gpios = <&gpio5 RK_PD2 GPIO_ACTIVE_HIGH>;
+		ircut-close-gpios = <&gpio5 RK_PD3 GPIO_ACTIVE_HIGH>;
+		rockchip,camera-module-index = <0>;
+		rockchip,camera-module-facing = "back";
+		status = "disabled";
+	};
+
+	/* sensor 模拟 2.8V:RT9193-28,EN 接 VCC5V0_SYS 常开 */
+	avdd2v8_cam: avdd2v8-cam {
+		compatible = "regulator-fixed";
+		regulator-name = "avdd2v8_cam";
+		regulator-always-on;
+		regulator-boot-on;
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		vin-supply = <&vcc5v0_sys>;
+	};
+};
+
+&cpu0 {
+	cpu-supply = <&vdd_cpu>;
+};
+
+/* eMMC:VCCIO_FLASH 经 R1317 0R 接 VCC_1V8,HS200 可用(同 NVR 板) */
+&emmc {
+	bus-width = <8>;
+	cap-mmc-highspeed;
+	non-removable;
+	mmc-hs200-1_8v;
+	rockchip,default-sample-phase = <90>;
+	no-sdio;
+	no-sd;
+	status = "okay";
+};
+
+&fiq_debugger {
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart0m2_xfer_pins>;
+	status = "okay";
+};
+
+/* 调试口 J4 的 UART0_TX/RX_DBG 在 GPIO0_B3/B4(uart0 的 m2 组);SoC 默认 m0 组在 GPIO2_A0/A1 */
+&uart0 {
+	pinctrl-0 = <&uart0m2_xfer_pins>;
+};
+
+/*
+ * 网口:SoC 内置百兆 PHY(FEPHY),TX/RX 差分经 H1601G 网络变压器到 J11(4 针,不带灯)。
+ * 照官方 EVB1 的 RMII 内置 PHY 写法,但**不配 fephym1_pins**:FEPHY 灯的 M1 组占 GPIO5_D4/D5,
+ * 本板 GPIO5_D5 是补光板 LED_G;M0 组(GPIO3_B4/B5)也未出线
+ */
+&gmac {
+	phy-mode = "rmii";
+	clock_in_out = "input";
+	phy-handle = <&rmii_phy>;
+	status = "okay";
+};
+
+&mdio {
+	rmii_phy: ethernet-phy@2 {
+		compatible = "ethernet-phy-id0680.8101", "ethernet-phy-ieee802.3-c22";
+		reg = <2>;
+		rockchip,macphy = <&macphy>;
+		clocks = <&cru CLK_MACPHY>, <&cru PCLK_MACPHY>;
+		clock-names = "clk", "pclk";
+		clock-frequency = <24000000>;
+		resets = <&cru SRST_RESETN_MACPHY>;
+		nvmem-cells = <&macphy_txamp>, <&macphy_adc_offset>;
+		nvmem-cell-names = "txamp", "adc_offset";
+		phy-is-integrated;
+	};
+};
+
+/*
+ * RK801 PMIC(I2C0 地址 0x27,PMIC_INT GPIO0_C0,PWR_CTRL GPIO0_C1),与 NVR 板同一电路:
+ * DCDC1 VDD_NPU / DCDC2 VCC3V3_SYS / DCDC3 VCC_DDR(兼作 sensor DVDD12,经 R5 0R)/
+ * DCDC4 VDD_LOGIC / LDO1 VCC_LDO1(板上未使用)/ LDO2 VCC_1V8 / SWITCH VCC_3V3
+ */
+&i2c0 {
+	status = "okay";
+
+	rk801: rk801@27 {
+		compatible = "rockchip,rk801";
+		status = "okay";
+		reg = <0x27>;
+		interrupt-parent = <&gpio0>;
+		interrupts = <RK_PC0 IRQ_TYPE_LEVEL_LOW>;
+		pwrctrl-gpios = <&gpio0 RK_PC1 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-names = "default", "pmic-reset";
+		pinctrl-0 = <&pmic_int>;
+		pinctrl-1 = <&soc_pwrctrl_reset>;
+		rockchip,system-power-controller;
+		wakeup-source;
+
+		vcc1-supply = <&vcc5v0_sys>;
+		vcc2-supply = <&vcc5v0_sys>;
+		vcc3-supply = <&vcc5v0_sys>;
+		vcc4-supply = <&vcc5v0_sys>;
+		vcc5-supply = <&vcc3v3_sys>;
+		vcc6-supply = <&vcc3v3_sys>;
+		vcc7-supply = <&vcc3v3_sys>;
+
+		regulators {
+			vdd_npu: DCDC_REG1 {
+				regulator-name = "vdd_npu";
+				regulator-min-microvolt = <500000>;
+				regulator-max-microvolt = <1500000>;
+				regulator-initial-mode = <0x1>;
+				regulator-boot-on;
+				regulator-always-on;
+				regulator-state-mem {
+					regulator-mode = <0x2>;
+					regulator-off-in-suspend;
+					regulator-suspend-microvolt = <950000>;
+				};
+			};
+
+			vcc3v3_sys: DCDC_REG2 {
+				regulator-name = "vcc3v3_sys";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-initial-mode = <0x1>;
+				regulator-boot-on;
+				regulator-always-on;
+				regulator-state-mem {
+					regulator-mode = <0x2>;
+					regulator-on-in-suspend;
+					regulator-suspend-microvolt = <3300000>;
+				};
+			};
+
+			vcc_ddr: DCDC_REG3 {
+				regulator-name = "vcc_ddr";
+				regulator-boot-on;
+				regulator-always-on;
+				regulator-state-mem {
+					regulator-mode = <0x2>;
+					regulator-on-in-suspend;
+				};
+			};
+
+			vdd_logic: DCDC_REG4 {
+				regulator-name = "vdd_logic";
+				regulator-min-microvolt = <500000>;
+				regulator-max-microvolt = <1500000>;
+				regulator-initial-mode = <0x1>;
+				regulator-boot-on;
+				regulator-always-on;
+				regulator-state-mem {
+					regulator-mode = <0x2>;
+					regulator-off-in-suspend;
+					regulator-suspend-microvolt = <900000>;
+				};
+			};
+
+			/* VCC_LDO1 无负载,保持 PMIC 默认电压 */
+			vcc_ldo1: LDO_REG1 {
+				regulator-name = "vcc_ldo1";
+				regulator-boot-on;
+				regulator-always-on;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+				};
+			};
+
+			vcc_1v8: LDO_REG2 {
+				regulator-name = "vcc_1v8";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+				regulator-boot-on;
+				regulator-always-on;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+					regulator-suspend-microvolt = <1800000>;
+				};
+			};
+
+			vcc_3v3: SWITCH_REG {
+				regulator-name = "vcc_3v3";
+				regulator-boot-on;
+				regulator-always-on;
+				regulator-state-mem {
+					regulator-off-in-suspend;
+					regulator-suspend-microvolt = <3300000>;
+				};
+			};
+		};
+	};
+};
+
+/*
+ * 摄像头:GC4693 模组(U1,SHSAE-4M-3057),CSI0 四线,I2C3 M1 组(GPIO4_A4/A5),
+ * MCLK 为 CAM_CLK0_OUT(GPIO4_B1)经 R1654,XSHUTDOWN 接 GPIO4_A2(低电平关断),无 PWDN 脚;
+ * 供电 AVDD28 = RT9193-28、DVDD12 = VCC_DDR、DOVDD = VCC_1V8。I2C_ID_SEL 经 R7 接地。
+ * ⚠ 内核没有 GC4693 驱动、rootfs 没有 RV1126B 的 rkaiq 与本模组 IQ 文件,链路节点全部关闭;
+ * 驱动到位后把 sensor 及 csi2_dphy0 → mipi0_csi2 → rkcif → rkisp → rkvpss 各节点改 okay。
+ * sensor 地址 0x29 是 GC46xx 系列 ID_SEL 接地时的默认值,以驱动和 i2cdetect 为准
+ */
+&i2c3 {
+	clock-frequency = <400000>;
+	pinctrl-0 = <&i2c3m1_pins>;
+	status = "disabled";
+
+	gc4693: gc4693@29 {
+		compatible = "galaxycore,gc4693";
+		reg = <0x29>;
+		clocks = <&cru CLK_MIPI0_OUT2IO>;
+		clock-names = "xvclk";
+		avdd-supply = <&avdd2v8_cam>;
+		dovdd-supply = <&vcc_1v8>;
+		dvdd-supply = <&vcc_ddr>;
+		pwdn-gpios = <&gpio4 RK_PA2 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_clk0_pins>;
+		rockchip,camera-module-index = <0>;
+		rockchip,camera-module-facing = "back";
+		rockchip,camera-module-name = "SHSAE-4M-3057";
+		rockchip,camera-module-lens-name = "default";
+		ir-cut = <&cam_ircut0>;
+		status = "disabled";
+
+		port {
+			gc4693_out: endpoint {
+				remote-endpoint = <&csi_dphy_input0>;
+				data-lanes = <1 2 3 4>;
+			};
+		};
+	};
+};
+
+&csi2_dphy0 {
+	status = "disabled";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			csi_dphy_input0: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&gc4693_out>;
+				data-lanes = <1 2 3 4>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			csidphy0_out: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&mipi0_csi2_input>;
+			};
+		};
+	};
+};
+
+&mipi0_csi2 {
+	status = "disabled";
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			mipi0_csi2_input: endpoint@1 {
+				reg = <1>;
+				remote-endpoint = <&csidphy0_out>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			mipi0_csi2_output: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&cif_mipi_in0>;
+			};
+		};
+	};
+};
+
+&rkcif_mipi_lvds {
+	status = "disabled";
+
+	port {
+		cif_mipi_in0: endpoint {
+			remote-endpoint = <&mipi0_csi2_output>;
+		};
+	};
+};
+
+&rkcif_mipi_lvds_sditf {
+	status = "disabled";
+
+	port {
+		mipi_lvds_sditf: endpoint {
+			remote-endpoint = <&isp_vir0>;
+		};
+	};
+};
+
+&rkisp_vir0 {
+	status = "disabled";
+
+	port {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		isp_vir0: endpoint@0 {
+			reg = <0>;
+			remote-endpoint = <&mipi_lvds_sditf>;
+		};
+	};
+};
+
+&rkvpss {
+	dvbm = <&rkdvbm>;
+};
+
+/*
+ * 屏:J8 24 针 MIPI-DSI 四线。V1.0 的 J8 VDD(20~22 脚)接 VCC5V0_SYS,17 脚 LED_A 直接接
+ * LCD_BL_PWM(GPIO5_A2,可复用 pwm0m2_ch5),19 脚 LED_K 直接接 LCD_PWREN_H(GPIO5_A3),
+ * 18 脚复位经 R8 接 LCD_RST(GPIO5_A5);背光没有升压/恒流驱动,GPIO 带不动常规屏背光(V2.0 已改)。
+ * 屏型号与初始化序列未定,DSI 与面板节点待定型后再加
+ */
+
+&pinctrl {
+	keys {
+		key_pins: key-pins {
+			rockchip,pins =
+				<5 RK_PD0 RK_FUNC_GPIO &pcfg_pull_none>,
+				<5 RK_PD1 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+
+	leds {
+		led_pins: led-pins {
+			rockchip,pins =
+				<5 RK_PC6 RK_FUNC_GPIO &pcfg_pull_none>,
+				<5 RK_PC7 RK_FUNC_GPIO &pcfg_pull_none>,
+				<5 RK_PD5 RK_FUNC_GPIO &pcfg_pull_none>,
+				<5 RK_PD7 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+
+	pmic {
+		pmic_int: pmic-int {
+			rockchip,pins = <0 RK_PC0 RK_FUNC_GPIO &pcfg_pull_up>;
+		};
+
+		soc_pwrctrl_reset: soc-pwrctrl-reset {
+			rockchip,pins = <0 RK_PC1 RK_FUNC_GPIO &pcfg_output_high>;
+		};
+	};
+
+	/*
+	 * 以下只登记、不被引用(用户态经 libgpiod 控制),默认都是 GPIO 功能:
+	 *   LDR          GPIO5_D6  补光板光敏数字输出
+	 *   MOTOR1_D1~4  GPIO6_A0~A3  水平电机(J5)四相,经 ULN2803 反相,高电平该相导通
+	 *   MOTOR2_D1~4  GPIO6_A4~A7  垂直电机(J6)
+	 *   CHG_EN       GPIO5_B5  经 100R 到 J12,100K 下拉
+	 *   VBAT_S       GPIO5_B4  ⚠ J12 电池电压经 100K/62K 分压后接到普通 GPIO,本脚无 ADC 功能,
+	 *   VOUT_S       GPIO5_B2  ⚠ 同上(100K/36K),只能读高低电平;要测电压须改接 SARADC
+	 */
+};
+
+/* CPU 调压 PWM(通道 0 的 pinctrl 在 SoC dtsi 里已指向 pwm0m0_ch0_pins = GPIO0_C4) */
+&pwm0_8ch_0 {
+	status = "okay";
+};
+
+/*
+ * RTC 不开:V1.0 贴了 32.768k 晶振(Y1101),但 RTC_AVDD 经 R1124 接的 VBAT_RTC 没有任何电源
+ * (无纽扣电池座),RTC 域无电;V2.0 连晶振也去掉了。时间靠 NTP
+ */
+
+/*
+ * SARADC0:IN0 留给 R3 位(100R/NC,按键位,未贴则 10K 上拉为高)、IN1 CDS 未接、
+ * IN2 板型 ID(10K/10K 分压 0.9V)、IN7 启动模式。不挂 adc-keys
+ */
+&saradc0 {
+	vref-supply = <&vcc_1v8>;
+	status = "okay";
+};
+
+/* TF 卡:VCCIO_SD 经 R1 0R 固定接 VCC_3V3(SDMMC0_VOL_CTRL 未接),不支持 1.8V UHS 模式;检测脚 GPIO0_A5 */
+&sdmmc0 {
+	max-frequency = <50000000>;
+	no-sdio;
+	no-mmc;
+	bus-width = <4>;
+	cap-mmc-highspeed;
+	cap-sd-highspeed;
+	disable-wp;
+	vmmc-supply = <&vcc_sd>;
+	vqmmc-supply = <&vcc_3v3>;
+	status = "okay";
+};
+
+/* 音频 */
+&sai2 {
+	status = "okay";
+	/delete-property/ pinctrl-names;
+	/delete-property/ pinctrl-0;
+};
+
+&audio_codec_pmu {
+	status = "okay";
+};
+
+&audio_codec {
+	status = "okay";
+};
+
+/* DSM 只用右声道(DSM_AUD_RN/RP = GPIO7_B0/B1)接功放;左声道脚未出线,不复用。功放使能 SPK_CTRL = GPIO0_A0 */
+&acdcdig_dsm {
+	pinctrl-0 = <&dsm_aud_rn_pins &dsm_aud_rp_pins>;
+	pa-ctl-gpios = <&gpio0 RK_PA0 GPIO_ACTIVE_HIGH>;
+	status = "okay";
+};
+
+/* 以下为 SoC 内部的编解码、NPU、RGA 与温控,同 NVR 板 */
+&jpegd {
+	status = "okay";
+};
+
+&jpeg_mmu {
+	status = "okay";
+};
+
+/* 先只开 VOP 让 rockchip-drm 注册(nvr-edge 解码帧从它分 DMA32 缓冲) */
+&display_subsystem {
+	status = "okay";
+};
+
+&vop {
+	status = "okay";
+};
+
+&vop_mmu {
+	status = "okay";
+};
+
+&mpp_srv {
+	status = "okay";
+};
+
+&rga2_core0 {
+	status = "okay";
+};
+
+&rga2_core0_mmu {
+	status = "okay";
+};
+
+&rknpu {
+	rknpu-supply = <&vdd_npu>;
+	status = "okay";
+};
+
+&rknpu_mmu {
+	status = "okay";
+};
+
+&rkvdec {
+	status = "okay";
+};
+
+&rkvdec_mmu {
+	status = "okay";
+};
+
+&rkvenc {
+	status = "okay";
+};
+
+&rkvenc_mmu {
+	status = "okay";
+};
+
+&tsadc {
+	status = "okay";
+};
+
+/*
+ * USB:只有 DRD 的 USB2 对出线到 J10(4 针,带 VCC5V0_SYS 输出),USB3 与 host 口未接。
+ * VBUSDET 由 VCC5V0_SYS 经 10K/15K 分压常为高,无 ID 脚,按 J10 对外供电固定 host
+ */
+&usb2phy {
+	status = "okay";
+};
+
+&usb2phy_otg {
+	status = "okay";
+};
+
+&usb_drd_dwc3 {
+	dr_mode = "host";
+	maximum-speed = "high-speed";
+	phys = <&usb2phy_otg>;
+	phy-names = "usb2-phy";
+	snps,dis_u2_susphy_quirk;
+	status = "okay";
+};
+
+/* 硬件看门狗:systemd RuntimeWatchdogSec 与产测 watchdog 项要用 */
+&wdt {
+	status = "okay";
+};
+
+/* OP-TEE:配 BL32 v1.08 与 security 裸分区供安全存储使用 */
+&optee {
+	status = "okay";
+};

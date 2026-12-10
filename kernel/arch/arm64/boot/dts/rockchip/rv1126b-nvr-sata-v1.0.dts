@@ -32,8 +32,9 @@
 
 	chosen {
 		/* net_cls/net_prio 只有 cgroup v1 才有,按 cgroup 分流的脚本依赖它们;
-		 * systemd 默认走 v2 统一层级,这里切回 v1 层级 */
-		bootargs = "earlycon=uart8250,mmio32,0x20810000 console=ttyFIQ0 rw root=PARTUUID=614e0000-0000 rootfstype=ext4 rootwait coherent_pool=32K systemd.unified_cgroup_hierarchy=0";
+		 * systemd 默认走 v2 统一层级,这里切回 v1 层级。
+		 * 不写死 root=:启用 A/B 时由 u-boot ab_update_root_uuid() 按当前槽注入 system_a/system_b 的 PARTUUID */
+		bootargs = "earlycon=uart8250,mmio32,0x20810000 console=ttyFIQ0 rw rootfstype=ext4 rootwait coherent_pool=32K systemd.unified_cgroup_hierarchy=0";
 	};
 
 	/*
@@ -364,6 +365,25 @@
 	status = "okay";
 };
 
+/* jpegd 没有 IOMMU 时只能直接访问物理地址,system heap 分出的非连续缓冲会被越界写 */
+&jpeg_mmu {
+	status = "okay";
+};
+
+/* 显示:先只开 VOP 让 rockchip-drm 注册(nvr-edge 解码帧从它分 DMA32 缓冲,没有它解码起不来);
+ * MIPI DSI(J5000)与屏节点待屏型号确定后再加 */
+&display_subsystem {
+	status = "okay";
+};
+
+&vop {
+	status = "okay";
+};
+
+&vop_mmu {
+	status = "okay";
+};
+
 &mpp_srv {
 	status = "okay";
 };
@@ -445,5 +465,10 @@
 /* 硬件看门狗:SoC dtsi 默认 disabled,不开则 systemd RuntimeWatchdogSec 无 /dev/watchdog0 可喂,
  * 卡死后不会复位,产测 watchdog 项也会失败(2026-10-29 上板发现) */
 &wdt {
+	status = "okay";
+};
+
+/* OP-TEE:配 BL32 v1.08 与 security 裸分区供安全存储使用 */
+&optee {
 	status = "okay";
 };
