@@ -1,8 +1,8 @@
-# factory-test 公共函数,由主程序与各测试项 source。
+# factory-ctl 公共函数,由主程序与各测试项 source。
 # 测试项约定:stdout 只输出一行结论(测量值或失败原因,英文),过程细节写 stderr;退出码 0 = 通过。
 
-FACTORY_LIB=/usr/local/lib/factory-test
-FACTORY_RUN=/run/factory-test
+FACTORY_LIB=/usr/local/lib/factory-ctl
+FACTORY_RUN=/run/factory-ctl
 NPU_BIN=$FACTORY_LIB/npu-check
 NPU_MODEL=$FACTORY_LIB/npu-check.rknn
 # 阶段标记存厂商区自定义 ID 0x20,与 SN(VENDOR_SN_ID)/MAC(VENDOR_LAN_MAC_ID)并列,

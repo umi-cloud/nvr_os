@@ -1,0 +1,2 @@
+# Rockchip tee-supplicant 按 /dev/block/by-name/security 读写 OP-TEE 安全存储裸分区
+SUBSYSTEM=="block", ENV{PARTNAME}=="security", SYMLINK+="block/by-name/security"

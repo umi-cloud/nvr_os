@@ -3,7 +3,7 @@
 # (vdd_cpu 是 PWM 调压,调压回路不良时升不上去或直接崩)。
 # 75C 起内核温控会合法地压低 scaling_max_freq,所以对比的是它而不是 cpuinfo_max_freq,
 # 被压低时在结论里注明,否则高温环境下会误判
-. /usr/local/lib/factory-test/common.sh
+. /usr/local/lib/factory-ctl/common.sh
 temp=$(max_temp_c)
 [ "$temp" -lt "$THERMAL_MAX_C" ] || { echo "temp ${temp}C >= ${THERMAL_MAX_C}C"; exit 1; }
 p=/sys/devices/system/cpu/cpufreq/policy0

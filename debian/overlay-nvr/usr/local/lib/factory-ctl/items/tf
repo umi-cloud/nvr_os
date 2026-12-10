@@ -1,6 +1,6 @@
 #!/bin/bash
 # TF 卡槽:识别 + 读取
-. /usr/local/lib/factory-test/common.sh
+. /usr/local/lib/factory-ctl/common.sh
 for b in /sys/block/mmcblk*; do
 	[ "$(cat "$b/device/type" 2>/dev/null)" = SD ] || continue
 	dev=${b##*/}

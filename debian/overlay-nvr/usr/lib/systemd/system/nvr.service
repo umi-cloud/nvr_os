@@ -1,8 +1,8 @@
 [Unit]
 Description=NVR Edge Service
-After=network-online.target
-Wants=network-online.target
-# work-dir 在 userdata 分区,必须等它挂载(首启由 format-data-parts.service 格式化)
+After=network-online.target tee-supplicant.service
+Wants=network-online.target tee-supplicant.service
+# work-dir 在 userdata 分区,必须等它挂载(首启由 systemd-makefs 格式化)
 RequiresMountsFor=/userdata
 
 [Service]
@@ -32,9 +32,10 @@ SyslogIdentifier=nvr
 
 # CAP_SYS_RAWIO: smartctl 经 SAT/ATA 透传 ioctl(SG_IO) 读外接盘 SMART,
 # 缺它只能打开设备([SAT] 可识别)但读不到属性 → 退出码 2、无 SMART 数据。
+# CAP_SYS_TIME: nvr-edge 冷启动 RTC 掉电(< 2026-01-01)时粗校时(settimeofday)。
 # NoNewPrivileges=yes 下须放 AmbientCapabilities 才能真正授予进程。
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_SYS_RAWIO
-AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_SYS_RAWIO
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_SYS_RAWIO CAP_SYS_TIME
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_SYS_RAWIO CAP_SYS_TIME
 NoNewPrivileges=yes
 
 LimitNOFILE=65536

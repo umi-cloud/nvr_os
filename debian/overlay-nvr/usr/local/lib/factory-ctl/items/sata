@@ -2,7 +2,7 @@
 # SATA 硬盘位:识别到硬盘 + 顺序读速率。只读不写,工装盘可反复使用。
 # rk3566 是原生 SATA(ata 链路);rv1126b 无原生 SATA,硬盘挂在 JMS578 USB3-SATA 桥后面,
 # 是整板唯一的 5Gbps USB 设备(前面板 USB-A 只有 USB2),按 USB 协商速率找,顺带验证了 USB3 链路
-. /usr/local/lib/factory-test/common.sh
+. /usr/local/lib/factory-ctl/common.sh
 dev=; link=
 case "$(board)" in
 rv1126b-nvr-sata)

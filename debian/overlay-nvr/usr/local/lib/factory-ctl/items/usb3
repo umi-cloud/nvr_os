@@ -1,6 +1,6 @@
 #!/bin/bash
 # USB3:工装 U 盘必须枚举在 SuperSpeed(插 USB2 盘或 USB3 差分线不良都只会跑在 480M)+ 顺序读
-. /usr/local/lib/factory-test/common.sh
+. /usr/local/lib/factory-ctl/common.sh
 best=; bestspd=0
 for b in /sys/block/sd*; do
 	[ -e "$b" ] || continue

@@ -1,7 +1,7 @@
 #!/bin/bash
 # USB2 口(rv1126b 板前面板两个 USB-A 挂在 PL2586 hub 下,只有 USB2):工装 U 盘必须以 480Mbps
 # 枚举 + 顺序读。两个口在软件里分不开,产线两口都插盘;这里只要求至少找到一个 USB2 盘
-. /usr/local/lib/factory-test/common.sh
+. /usr/local/lib/factory-ctl/common.sh
 best=; bestmbps=0
 for b in /sys/block/sd*; do
 	[ -e "$b" ] || continue

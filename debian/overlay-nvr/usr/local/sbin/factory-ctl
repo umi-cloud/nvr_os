@@ -8,10 +8,10 @@
 #   shipped      → 正常启动(nvr-edge/vsync)
 #   空但已写 SN  → 产测上线前就写过号的开发板,按 shipped 处理
 # 产测期间 getty@tty1、nvr、vsync 不启动(各自 drop-in 的 ConditionPathExists)。
-# 结果显示在 tty1(HDMI)与工作灯上,明细落 /run/factory-test;也可经 ssh 调用,见 usage()。
+# 结果显示在 tty1(HDMI)与工作灯上,明细落 /run/factory-ctl;也可经 ssh 调用,见 usage()。
 # 运行时输出一律英文:tty1 的 fbcon 只有西文字形。
 set -u
-. /usr/local/lib/factory-test/common.sh
+. /usr/local/lib/factory-ctl/common.sh
 
 ITEMS=$FACTORY_LIB/items
 ACTIVE=$FACTORY_RUN/active      # 产测模式标记,由 cmd_boot 创建
@@ -19,20 +19,24 @@ RESULTS=$FACTORY_RUN/results.jsonl
 SUMMARY=$FACTORY_RUN/summary.json
 SCREEN=$FACTORY_RUN/screen      # 屏幕列表数据源,每行 item|status|seconds|message
 AG=$FACTORY_RUN/aging           # 老化各路负载的轮数、失败标记与最后一轮输出
-AGING_RESULT=/userdata/.factory-test-aging.json   # /run 重启即清空,老化结论另存;finish 时删除
+AGING_RESULT=/userdata/.factory-ctl-aging.json   # /run 重启即清空,老化结论另存;finish 时删除
 # 老化失败记录:老化架没有显示器,失败板断电后换工位接显示器看原因,所以失败细节存 userdata,
 # 下次开机直接显示、不再重跑老化(重跑会冲掉现场)。stage set 或 finish 时删除
-AGING_FAIL=/userdata/.factory-test-aging-fail
+AGING_FAIL=/userdata/.factory-ctl-aging-fail
 TTY=/dev/tty1
 LED=/sys/class/leds/work-led
 
 usage() {
 	cat >&2 <<'EOF'
-usage: factory-test <command>
+usage: factory-ctl <command>
   test [item...]                     run test items (default: all for this board), stage unchanged
   result                             latest results: JSON lines, then summary
   provision <SN> <MAC1> <MAC2>       write SN/MAC after a full PASS in this boot, stage -> pcba-pass
-  finish [--no-poweroff|--reboot]    from aging-pass: clean up, stage -> shipped, then power off
+  csr [SN]                           init OP-TEE slot-a keys and output CSR JSON for factory signing
+  cert-install <cert> [ca] [SN]      install signed device cert (and optional CA chain) into slot-a
+  cert-verify [SN]                   verify active device cert against OP-TEE key and /etc/nvr/ca-chain.pem
+  cert-sign <SN> [MAC1] [MAC2]       init CSR, sign via FACTORY_PKI_URL + FACTORY_TOKEN, install & verify
+  finish [--no-poweroff|--reboot]    from aging-pass: verify cert, clean up, stage -> shipped
   stage [set pcba|pcba-pass|aging-pass|shipped]   show or change stage (repair: set pcba)
   boot | auto                        called by systemd at boot
 EOF
@@ -180,7 +184,7 @@ run_items() {
 	fi
 	write_summary FAIL $full "$failed"
 	led fail
-	draw 41 "FAIL  $fails/$total failed   board=$b" "send to repair; details: factory-test result"
+	draw 41 "FAIL  $fails/$total failed   board=$b" "send to repair; details: factory-ctl result"
 	return 1
 }
 
@@ -300,7 +304,7 @@ aging_fail_show() {
 	cp $AGING_FAIL.screen $SCREEN 2>/dev/null || : > $SCREEN
 	led fail
 	draw 41 "AGING FAILED: $(head -1 $AGING_FAIL)   SN=$(sn_get)" \
-		"send to repair; to re-run aging after repair: factory-test stage set pcba-pass"
+		"send to repair; to re-run aging after repair: factory-ctl stage set pcba-pass"
 	scr '\n'
 	tail -n +2 $AGING_FAIL | while IFS= read -r l; do
 		scr '  \033[1;31m%.110s\033[0;40;97m\n' "$l"
@@ -310,7 +314,7 @@ aging_fail_show() {
 
 aging_run() {
 	local dur=$((AGING_MINUTES * 60)) t0 el=0 temp max=0 fail= pids= p sn i clock
-	local h264=/tmp/factory-test-aging.h264
+	local h264=/tmp/factory-ctl-aging.h264
 	sn=$(sn_get)
 	rm -rf $AG
 	mkdir -p $AG
@@ -449,29 +453,190 @@ cmd_auto() {
 		;;
 	*)
 		led fail
-		draw 41 "UNKNOWN FACTORY STAGE: $(stage_get)" "fix with: factory-test stage set pcba|pcba-pass|aging-pass|shipped"
+		draw 41 "UNKNOWN FACTORY STAGE: $(stage_get)" "fix with: factory-ctl stage set pcba|pcba-pass|aging-pass|shipped"
 		;;
 	esac
 	return 0 # 测试失败也算服务正常结束,结论在 summary.json
 }
 
+# ---------- PKI 产线发证与出厂校验(对齐 security-pki-v3.md §1.3.1) ----------
+
+NVR_WORK_DIR=/userdata/nvr
+ROOT_CA_CHAIN=/etc/nvr/ca-chain.pem
+FACTORY_TOKEN_FILE=/userdata/.factory-ctl-token
+
+nvr_edge_bin() {
+	if [ -x /userdata/nvr/bin/nvr-edge ]; then
+		echo /userdata/nvr/bin/nvr-edge
+	elif [ -x /usr/local/lib/nvr/nvr-edge ]; then
+		echo /usr/local/lib/nvr/nvr-edge
+	else
+		echo "nvr-edge binary not found" >&2
+		return 1
+	fi
+}
+
+# 读取产测发证令牌:优先环境变量/factory.conf,其次临时文件 /userdata/.factory-ctl-token
+factory_token_get() {
+	if [ -n "${FACTORY_TOKEN:-}" ]; then
+		printf '%s' "$FACTORY_TOKEN"
+	elif [ -f "$FACTORY_TOKEN_FILE" ]; then
+		tr -d '\r\n' < "$FACTORY_TOKEN_FILE"
+	fi
+}
+
+cmd_csr() {
+	local bin sn
+	bin=$(nvr_edge_bin) || return 1
+	sn=${1:-$(sn_get)}
+	[ -n "$sn" ] || { echo "missing device SN (pass SN or provision first)" >&2; return 1; }
+	"$bin" cert init --work-dir "$NVR_WORK_DIR" --device-sn "$sn" --slot slot-a
+}
+
+cmd_cert_install() {
+	local bin cert_file ca_file sn
+	[ $# -ge 1 ] && [ $# -le 3 ] || { echo "usage: factory-ctl cert-install <cert.pem> [ca-chain.pem] [SN]" >&2; return 2; }
+	bin=$(nvr_edge_bin) || return 1
+	cert_file=$1
+	ca_file=${2:-}
+	sn=${3:-$(sn_get)}
+	[ -n "$sn" ] || { echo "missing device SN" >&2; return 1; }
+	if [ -n "$ca_file" ]; then
+		"$bin" cert install --work-dir "$NVR_WORK_DIR" --device-sn "$sn" --slot slot-a --cert "$cert_file" --ca-chain "$ca_file" || return 1
+	else
+		"$bin" cert install --work-dir "$NVR_WORK_DIR" --device-sn "$sn" --slot slot-a --cert "$cert_file" || return 1
+	fi
+	sync
+}
+
+cmd_cert_verify() {
+	local bin sn
+	bin=$(nvr_edge_bin) || return 1
+	sn=${1:-$(sn_get)}
+	[ -n "$sn" ] || { echo "missing device SN" >&2; return 1; }
+	[ -f "$ROOT_CA_CHAIN" ] || { echo "missing root CA chain: $ROOT_CA_CHAIN" >&2; return 1; }
+	"$bin" cert verify --work-dir "$NVR_WORK_DIR" --device-sn "$sn" --root-ca "$ROOT_CA_CHAIN"
+}
+
+# 主板直连产测网模式:盒内生密 → POST FACTORY_PKI_URL → 灌入证书 → 校验
+cmd_cert_sign() {
+	local sn m1 m2 tok url tmp
+	[ $# -ge 1 ] || { echo "usage: factory-ctl cert-sign <SN> [MAC1] [MAC2]" >&2; return 2; }
+	sn=$1; m1=${2:-}; m2=${3:-}
+	url=${FACTORY_PKI_URL:-}
+	tok=$(factory_token_get)
+	[ -n "$url" ] || { echo "FACTORY_PKI_URL is not configured" >&2; return 1; }
+	[ -n "$tok" ] || { echo "FACTORY_TOKEN is not configured" >&2; return 1; }
+
+	tmp=$(mktemp -d /tmp/factory-cert.XXXXXX) || return 1
+	(
+		trap 'rm -rf "$tmp"' EXIT INT TERM
+		chmod 700 "$tmp"
+		csr_json=$tmp/csr.json
+		req_json=$tmp/req.json
+		resp_json=$tmp/resp.json
+		cert_pem=$tmp/device.crt
+		ca_pem=$tmp/ca-chain.pem
+
+		cmd_csr "$sn" > "$csr_json" || exit 1
+
+		# 纯 perl-base 拼装 FactorySignRequest JSON(向 CSR JSON 对象追加 enroll_token 与 mac_addresses)
+		TOK="$tok" M1="$m1" M2="$m2" perl -0777 -e '
+			my $s = do { local $/; <> };
+			sub esc {
+				my ($v) = @_;
+				$v =~ s/\\/\\\\/g;
+				$v =~ s/"/\\"/g;
+				$v =~ s/\n/\\n/g;
+				$v =~ s/\r/\\r/g;
+				$v =~ s/\t/\\t/g;
+				$v =~ s/([\x00-\x1f])/sprintf("\\u%04x", ord($1))/ge;
+				return $v;
+			}
+			my @macs = grep { length($_) } ($ENV{M1}, $ENV{M2});
+			my $extra = qq(,"enroll_token":") . esc($ENV{TOK}) . qq(");
+			if (@macs) {
+				$extra .= qq(,"mac_addresses":[) . join(",", map { qq(") . esc($_) . qq(") } @macs) . qq(]);
+			}
+			$s =~ s/\}\s*$/$extra\n}\n/s or die "invalid CSR JSON\n";
+			print $s;
+		' "$csr_json" > "$req_json" || exit 1
+
+		curl_ca=()
+		[ -n "${FACTORY_PKI_CA:-}" ] && [ -f "$FACTORY_PKI_CA" ] && curl_ca=(--cacert "$FACTORY_PKI_CA")
+		if ! curl -fsS --connect-timeout 10 --max-time 30 "${curl_ca[@]}" \
+			-H "Content-Type: application/json" \
+			-X POST --data-binary @"$req_json" "$url" -o "$resp_json"; then
+			echo "PKI factory sign HTTP request failed" >&2
+			exit 1
+		fi
+
+		# 从 IssuedCertificate JSON 提取 certificate_pem 与 ca_chain_pem(单次正则回调防转义顺序错乱)
+		CERT_OUT="$cert_pem" CA_OUT="$ca_pem" perl -0777 -e '
+			my $s = do { local $/; <> };
+			my %map = (q(")=>q("), q(\\)=>q(\\), q(/)=>q(/), b=>"\b", f=>"\f", n=>"\n", r=>"\r", t=>"\t");
+			sub grab {
+				my ($k) = @_;
+				$s =~ /"\Q$k\E"\s*:\s*"((?:[^"\\]|\\.)*)"/s or return "";
+				my $v = $1;
+				$v =~ s/\\(["\\\/bfnrt]|u([0-9a-fA-F]{4}))/defined($2) ? chr(hex($2)) : $map{$1}/ge;
+				return $v;
+			}
+			my $c = grab("certificate_pem");
+			length($c) or die "missing certificate_pem in response\n";
+			open my $fh1, ">", $ENV{CERT_OUT} or die $!; print $fh1 $c; close $fh1;
+			my $ca = grab("ca_chain_pem");
+			if (length($ca)) {
+				open my $fh2, ">", $ENV{CA_OUT} or die $!; print $fh2 $ca; close $fh2;
+			}
+		' "$resp_json" || exit 1
+
+		if [ -s "$ca_pem" ]; then
+			cmd_cert_install "$cert_pem" "$ca_pem" "$sn" || exit 1
+		else
+			cmd_cert_install "$cert_pem" "" "$sn" || exit 1
+		fi
+	) || return 1
+	cmd_cert_verify "$sn" >/dev/null || return 1
+}
+
 cmd_provision() {
-	[ $# = 3 ] || { echo "usage: factory-test provision <SN> <MAC1> <MAC2>" >&2; return 2; }
+	[ $# = 3 ] || { echo "usage: factory-ctl provision <SN> <MAC1> <MAC2>" >&2; return 2; }
 	[ "$(cat $FACTORY_RUN/mode 2>/dev/null)" = pcba ] || { echo "not in PCBA test stage" >&2; return 1; }
 	grep -q '"result":"PASS"' "$SUMMARY" 2>/dev/null && grep -q '"full":true' "$SUMMARY" ||
 		{ echo "no full PASS in this boot (all items, none skipped); refusing to provision" >&2; return 1; }
 	/usr/local/sbin/provision "$@" || return 1
-	stage_set pcba-pass || return 1
-	draw 42 "PASS   SN=$1" "provisioned - power off and move to aging"
-	echo "provisioned, stage -> pcba-pass"
+	if [ -n "${FACTORY_PKI_URL:-}" ]; then
+		if ! cmd_cert_sign "$1" "$2" "$3"; then
+			draw 41 "CERT FAIL   SN=$1" "PKI sign failed - check network/token and scan SN again"
+			echo "CERT FAIL" >&2
+			return 1
+		fi
+		stage_set pcba-pass || return 1
+		draw 42 "PASS   SN=$1   CERT OK" "provisioned & certified - power off and move to aging"
+		echo "provisioned + CERT OK, stage -> pcba-pass"
+	else
+		stage_set pcba-pass || return 1
+		draw 42 "PASS   SN=$1" "provisioned - power off and move to aging"
+		echo "provisioned, stage -> pcba-pass"
+	fi
 }
 
 cmd_finish() {
-	local st
+	local st sn
 	st=$(stage_get)
 	[ "$st" = aging-pass ] || { echo "stage is ${st:-<empty>}, finish requires aging-pass" >&2; return 1; }
-	# 清现场:先清后改阶段,中途断电重跑 finish 即可;反过来会带着测试残留出厂
-	rm -f /userdata/.factory-test-* /root/.bash_history
+	# 强制证书门禁(security-pki-v3.md §1.3.1):置 shipped 前核验当前槽证书、OP-TEE 私钥、CA 链与 SN 一致
+	if [ "${FACTORY_CERT_REQUIRED:-1}" = 1 ]; then
+		sn=$(sn_get)
+		if ! cmd_cert_verify "$sn" >/dev/null; then
+			echo "CERT VERIFY FAILED for SN=${sn:-<empty>}; refusing to finish" >&2
+			return 1
+		fi
+	fi
+	# 清现场(含临时 factory_token,严禁删 /userdata/nvr/certs/ 与 OP-TEE 安全存储):
+	# 先清后改阶段,中途断电重跑 finish 即可;反过来会带着测试残留出厂
+	rm -f /userdata/.factory-ctl-* /etc/nvr/factory-token /root/.bash_history
 	journalctl --rotate >/dev/null 2>&1
 	journalctl --vacuum-time=1s >/dev/null 2>&1
 	# 每台设备唯一的身份,下次开机重新生成(与镜像构建期的处理一致,见 mk-rootfs-bookworm.sh)
@@ -505,6 +670,10 @@ auto) cmd_auto ;;
 test) shift; run_items "$@" ;;
 result) cat "$RESULTS" "$SUMMARY" 2>/dev/null ;;
 provision) shift; cmd_provision "$@" ;;
+csr) shift; cmd_csr "$@" ;;
+cert-install) shift; cmd_cert_install "$@" ;;
+cert-verify) shift; cmd_cert_verify "$@" ;;
+cert-sign) shift; cmd_cert_sign "$@" ;;
 finish) shift; cmd_finish "$@" ;;
 stage) shift; cmd_stage "$@" ;;
 *) usage ;;

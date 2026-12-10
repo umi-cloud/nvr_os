@@ -1,0 +1,17 @@
+[Unit]
+Description=OP-TEE Supplicant
+DefaultDependencies=no
+After=local-fs.target systemd-udevd.service systemd-udev-trigger.service dev-block-by\x2dname-security.device
+Wants=systemd-udev-trigger.service
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/dev/teepriv0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/tee-supplicant
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=sysinit.target

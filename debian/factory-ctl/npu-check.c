@@ -1,5 +1,5 @@
 /*
- * factory-test NPU 自检:固定输入连续推理 N 次,要求每次输出逐字节一致且非全零。
+ * factory-ctl NPU 自检:固定输入连续推理 N 次,要求每次输出逐字节一致且非全零。
  * 用法: npu-check <model.rknn> [loops]
  * 结论一行写 stdout(成功为测量值,失败为原因),退出码 0 = 通过。
  *

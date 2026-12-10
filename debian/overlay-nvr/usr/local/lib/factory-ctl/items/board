@@ -1,7 +1,7 @@
 #!/bin/bash
 # 固件与板型匹配:SATA 板固件烧到无 SATA 板会丢全部 regulator(网口不通),反之丢 SATA/RTC。
 # 判据是 dtb 的 compatible 与 PMIC 节点是否存在,两者必须对得上(见 nvr-os CLAUDE.md 板级配置)
-. /usr/local/lib/factory-test/common.sh
+. /usr/local/lib/factory-ctl/common.sh
 b=$(board)
 # /proc/device-tree 是符号链接,find 必须带末尾斜杠才会进去
 pmic=$(find /proc/device-tree/ -type d -name 'pmic@*' 2>/dev/null | wc -l)      # RK809(rk3566 SATA 板)

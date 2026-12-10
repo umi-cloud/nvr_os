@@ -2,7 +2,7 @@
 # RTC:rtc0 必须是有纽扣电池备电的那颗(rk3566 SATA 板是外挂 HYM8563,RK809 内置那颗无备电,
 # 断电一夜即丢;rv1126b 板是 SoC 内置 RTC,CR1220 直接供 RTC_AVDD),能写入、读回一致、在走时。
 # 掉电保持这里测不出(要断电很久),靠老化后开机核对时间
-. /usr/local/lib/factory-test/common.sh
+. /usr/local/lib/factory-ctl/common.sh
 r=/sys/class/rtc/rtc0
 [ -d $r ] || { echo "no rtc0"; exit 1; }
 name=$(cut -d' ' -f1 $r/name)

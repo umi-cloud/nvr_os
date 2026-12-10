@@ -2,7 +2,7 @@
 # 把 nvr-edge 的出厂基线装进 overlay-nvr,并在装入前执行门禁。
 #
 # 镜像只内置 nvr-edge 一个组件,sidecar/ffmpeg/ffprobe/go2rtc 与引擎 .so、模型
-# 全部由平台远程下发(见 docs/nvr-edge-integration.md)。本脚本不编译,只校验与安装。
+# 全部由平台远程下发(见 nvr-contracts/docs/nvr-os/nvr-edge-integration.md)。本脚本不编译,只校验与安装。
 #
 # 输入是 nvr-edge 的 `make baseline` 产物 out/baseline/{nvr-edge,VERSION}:那条路径
 # 保证基线来自某个已提交版本、内嵌前端、用仓库内的正式云控配置(规范见集成约定第 6 节)。

@@ -1,6 +1,6 @@
 #!/bin/bash
 # 板载 USB 百兆网口:SATA 板 RTL8152(r8152),xml 板 SR9900(cdc_ether)。接口名不是稳定契约,按驱动找(见 CLAUDE.md 网口章节)
-. /usr/local/lib/factory-test/common.sh
+. /usr/local/lib/factory-ctl/common.sh
 nic=
 for n in /sys/class/net/*; do
 	case "$(basename "$(readlink -f "$n/device/driver" 2>/dev/null)")" in

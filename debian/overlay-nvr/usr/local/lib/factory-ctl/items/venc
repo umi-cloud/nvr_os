@@ -1,8 +1,8 @@
 #!/bin/bash
 # 视频编解码:MPP 硬编 H.264 测试码流,再硬解回去。
 # mpp_log_level=2:mpp 默认逐帧写 syslog,只留错误
-. /usr/local/lib/factory-test/common.sh
-f=/tmp/factory-test-venc.h264
+. /usr/local/lib/factory-ctl/common.sh
+f=/tmp/factory-ctl-venc.h264
 trap 'rm -f "$f"' EXIT
 export mpp_log_level=2
 mpi_enc_test -w 1280 -h 720 -t 7 -n 60 -o "$f" >&2 || { echo "hw encode failed"; exit 1; }
