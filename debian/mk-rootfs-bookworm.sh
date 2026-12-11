@@ -367,7 +367,7 @@ ${APT_INSTALL} systemd-sysv systemd-timesyncd systemd-resolved udev dbus kmod su
 	docker.io \
 	iputils-ping curl wget openssh-server \
 	parted dosfstools e2fsprogs xz-utils \
-	rauc rauc-service \
+	rauc rauc-service squashfs-tools \
 	smartmontools \
 	htop usbutils vim-tiny less \
 	libdrm2
