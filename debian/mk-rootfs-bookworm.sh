@@ -631,6 +631,18 @@ if [ -n "$UMI_BOARD" ]; then
 	echo -e "\033[36m 已写入板型标识: UMI_BOARD=$UMI_BOARD (compatible=umi-$UMI_BOARD) \033[0m"
 fi
 
+# 出厂固件版本号(UMI_FW_VERSION):供首次刷机未 OTA 前上报,替代内核编译时间串
+# 优先级: 环境变量 UMI_FW_VERSION → 精确匹配的 Git tag v[0-9]* → 兜底 3.0.0-alpha.1
+FW_VER="${UMI_FW_VERSION:-}"
+if [ -z "$FW_VER" ]; then
+	FW_VER=$(git -C .. describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)
+fi
+FW_VER="${FW_VER#v}"
+[ -n "$FW_VER" ] || FW_VER="3.0.0-alpha.1"
+sudo sed -i '/^UMI_FW_VERSION=/d' $TARGET_ROOTFS_DIR/etc/os-release
+printf 'UMI_FW_VERSION="%s"\n' "$FW_VER" | sudo tee -a $TARGET_ROOTFS_DIR/etc/os-release > /dev/null
+echo -e "\033[36m 已写入出厂固件版本: UMI_FW_VERSION=$FW_VER \033[0m"
+
 sudo rm -f $TARGET_ROOTFS_DIR/usr/bin/qemu-aarch64-static
 
 echo -e "\033[32m bookworm rootfs 完成: $TARGET_ROOTFS_DIR (glibc $GLIBC_VER) \033[0m"
