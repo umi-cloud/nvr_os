@@ -603,24 +603,24 @@ NVR_AGENT_SHA256="$AGENT_SHA"
 EOF
 fi
 
-# 板型精确标识(/etc/nvr/board、/etc/os-release UMI_BOARD= 与 /etc/rauc/system.conf):
+# 板型精确标识(/etc/nvr/board、/etc/os-release BOARD= 与 /etc/rauc/system.conf):
 # 与 nvr-edge / nvr-platform firmware_versions.board 对齐(见 ota-edge-platform-v3.1.md §6)
 BOARD_CONF=../device/rockchip/.BoardConfig.mk
 BOARD_DTS=$(sed -n 's/^export RK_KERNEL_DTS=//p' "$BOARD_CONF" 2>/dev/null | tr -d '"\r' | head -1)
-UMI_BOARD=""
+BOARD_ID=""
 case "$BOARD_DTS" in
-	rk3566-nvr-ddr3-sata-v1.0) UMI_BOARD="rk3566-sata" ;;
-	rk3566-nvr-ddr3-sata-xml-v1.0) UMI_BOARD="rk3566-xml" ;;
-	rv1126b-nvr-sata-v1.0) UMI_BOARD="rv1126b-sata" ;;
+	rk3566-nvr-ddr3-sata-v1.0) BOARD_ID="rk3566-sata" ;;
+	rk3566-nvr-ddr3-sata-xml-v1.0) BOARD_ID="rk3566-xml" ;;
+	rv1126b-nvr-sata-v1.0) BOARD_ID="rv1126b-sata" ;;
 esac
-if [ -n "$UMI_BOARD" ]; then
+if [ -n "$BOARD_ID" ]; then
 	sudo mkdir -p $TARGET_ROOTFS_DIR/etc/nvr $TARGET_ROOTFS_DIR/etc/rauc
-	printf '%s\n' "$UMI_BOARD" | sudo tee $TARGET_ROOTFS_DIR/etc/nvr/board > /dev/null
+	printf '%s\n' "$BOARD_ID" | sudo tee $TARGET_ROOTFS_DIR/etc/nvr/board > /dev/null
 	sudo chmod 644 $TARGET_ROOTFS_DIR/etc/nvr/board
-	sudo sed -i '/^UMI_BOARD=/d' $TARGET_ROOTFS_DIR/etc/os-release
-	printf 'UMI_BOARD="%s"\n' "$UMI_BOARD" | sudo tee -a $TARGET_ROOTFS_DIR/etc/os-release > /dev/null
+	sudo sed -i '/^UMI_BOARD=/d; /^BOARD=/d' $TARGET_ROOTFS_DIR/etc/os-release
+	printf 'BOARD="%s"\n' "$BOARD_ID" | sudo tee -a $TARGET_ROOTFS_DIR/etc/os-release > /dev/null
 	if [ -f $TARGET_ROOTFS_DIR/etc/rauc/system.conf.in ]; then
-		sudo sed "s/@BOARD@/$UMI_BOARD/g" $TARGET_ROOTFS_DIR/etc/rauc/system.conf.in \
+		sudo sed "s/@BOARD@/$BOARD_ID/g" $TARGET_ROOTFS_DIR/etc/rauc/system.conf.in \
 			| sudo tee $TARGET_ROOTFS_DIR/etc/rauc/system.conf > /dev/null
 		sudo chmod 644 $TARGET_ROOTFS_DIR/etc/rauc/system.conf
 	fi
@@ -628,20 +628,20 @@ if [ -n "$UMI_BOARD" ]; then
 	if [ ! -f $TARGET_ROOTFS_DIR/etc/nvr/ota-keyring.pem ] && [ -f $TARGET_ROOTFS_DIR/etc/nvr/ca-chain.pem ]; then
 		sudo cp -p $TARGET_ROOTFS_DIR/etc/nvr/ca-chain.pem $TARGET_ROOTFS_DIR/etc/nvr/ota-keyring.pem
 	fi
-	echo -e "\033[36m 已写入板型标识: UMI_BOARD=$UMI_BOARD (compatible=umi-$UMI_BOARD) \033[0m"
+	echo -e "\033[36m 已写入板型标识: BOARD=$BOARD_ID (compatible=umi-$BOARD_ID) \033[0m"
 fi
 
-# 出厂固件版本号(UMI_FW_VERSION):供首次刷机未 OTA 前上报,替代内核编译时间串
-# 优先级: 环境变量 UMI_FW_VERSION → 精确匹配的 Git tag v[0-9]* → 兜底 3.0.0-alpha.1
-FW_VER="${UMI_FW_VERSION:-}"
+# 出厂固件版本号(FW_VERSION):供首次刷机未 OTA 前上报,替代内核编译时间串
+# 优先级: 环境变量 FW_VERSION → 精确匹配的 Git tag v[0-9]* → 兜底 3.0.0-alpha.1
+FW_VER="${FW_VERSION:-}"
 if [ -z "$FW_VER" ]; then
 	FW_VER=$(git -C .. describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)
 fi
 FW_VER="${FW_VER#v}"
 [ -n "$FW_VER" ] || FW_VER="3.0.0-alpha.1"
-sudo sed -i '/^UMI_FW_VERSION=/d' $TARGET_ROOTFS_DIR/etc/os-release
-printf 'UMI_FW_VERSION="%s"\n' "$FW_VER" | sudo tee -a $TARGET_ROOTFS_DIR/etc/os-release > /dev/null
-echo -e "\033[36m 已写入出厂固件版本: UMI_FW_VERSION=$FW_VER \033[0m"
+sudo sed -i '/^UMI_FW_VERSION=/d; /^FW_VERSION=/d' $TARGET_ROOTFS_DIR/etc/os-release
+printf 'FW_VERSION="%s"\n' "$FW_VER" | sudo tee -a $TARGET_ROOTFS_DIR/etc/os-release > /dev/null
+echo -e "\033[36m 已写入出厂固件版本: FW_VERSION=$FW_VER \033[0m"
 
 sudo rm -f $TARGET_ROOTFS_DIR/usr/bin/qemu-aarch64-static
 
