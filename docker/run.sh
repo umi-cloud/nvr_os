@@ -16,6 +16,9 @@ fi
 TTY_FLAG=""
 [ -t 0 ] && TTY_FLAG="-it"
 
+ENV_FLAGS=()
+[ -n "${FW_VERSION:-}" ] && ENV_FLAGS+=(-e FW_VERSION)
+
 # --privileged: debian rootfs 构建需要 chroot + binfmt + mount
 # --network=host: 规避 bridge 网络下 buildkit/DNS 问题,rootfs 构建需在线装包
 # --security-opt no-new-privileges=false: 宿主 daemon.json 全局禁 setuid 提权,
@@ -23,6 +26,7 @@ TTY_FLAG=""
 exec docker run --rm $TTY_FLAG --privileged \
     --network=host \
     --security-opt no-new-privileges=false \
+    "${ENV_FLAGS[@]}" \
     -v "$SDK_DIR":/sdk \
     -w /sdk \
     -u builder \

@@ -9,7 +9,7 @@
 #     --out-dir rockdev/ota/ \
 #     [--rauc-cert cert.pem --rauc-key key.pem] \
 #     [--bundle-format plain|verity] \
-#     [--sign-key ed25519.pem --key-id release-v3-primary] \
+#     [--sign-key ed25519.pem --key-id r1] \
 #     [--pipeline local]
 set -euo pipefail
 
@@ -44,6 +44,10 @@ plain|verity) ;;
 *) echo "无效 --bundle-format: '$BUNDLE_FORMAT' (仅支持 plain / verity)" >&2; exit 2 ;;
 esac
 [ -n "$VERSION" ] || { echo "缺少 --version" >&2; exit 2; }
+if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[1-9])?$ ]]; then
+	echo "无效 --version: '$VERSION' (须匹配 X.Y.Z 或 X.Y.Z-(alpha|beta|rc).N，不含 v 前缀或非标后缀)" >&2
+	exit 2
+fi
 [ -f "$BOOT_IMG" ] || { echo "找不到 --boot: $BOOT_IMG" >&2; exit 2; }
 [ -f "$ROOTFS_IMG" ] || { echo "找不到 --rootfs: $ROOTFS_IMG" >&2; exit 2; }
 [ -n "$OUT_DIR" ] || { echo "缺少 --out-dir" >&2; exit 2; }

@@ -24,6 +24,21 @@ mkdir -p rockdev
 exec 9>rockdev/.release.lock
 flock -n 9 || { echo "另一个 release.sh 正在构建,稍后再试" >&2; exit 1; }
 
+# 统一固件版本号来源: FW_VERSION → 精确匹配的 v[0-9]* Git tag(去前导 v) → 兼容旧 OTA_VERSION
+FW_VERSION="${FW_VERSION:-}"
+if [ -z "$FW_VERSION" ]; then
+	tag_ver=$(git describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)
+	FW_VERSION="${tag_ver#v}"
+fi
+[ -n "$FW_VERSION" ] || FW_VERSION="${OTA_VERSION:-}"
+if [ -n "$FW_VERSION" ]; then
+	if ! [[ "$FW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[1-9])?$ ]]; then
+		echo "无效 FW_VERSION: '$FW_VERSION' (须匹配 X.Y.Z 或 X.Y.Z-(alpha|beta|rc).N，不含 v 前缀或非标后缀)" >&2
+		exit 2
+	fi
+	export FW_VERSION
+fi
+
 ts=$(date +%Y%m%d-%H%M)
 out=rockdev/$board/$board-$ts
 mkdir -p "$out"
@@ -56,6 +71,7 @@ dirty=$(git status --porcelain)
 	echo "板型      $board($conf)"
 	echo "芯片      $product"
 	echo "DTS       $dts"
+	echo "固件版本  ${FW_VERSION:-3.0.0-alpha.1(默认兜底)}"
 	echo "内核      $(cat kernel/include/config/kernel.release)"
 	echo "loader    $(basename "$(readlink -f rockdev/MiniLoaderAll.bin)")"
 	echo "分区表    $(readlink -f rockdev/parameter.txt | sed "s#^$TOP/##")"
@@ -72,8 +88,8 @@ dirty=$(git status --porcelain)
 } >"$out/README.txt"
 (cd "$out" && sha256sum -- *.img *.bin parameter.txt >SHA256SUMS)
 
-# 可选出 RAUC .raucb 固件升级包与 manifest.json(提供 OTA_VERSION + RAUC_CERT + RAUC_KEY 时启用)
-if [ -n "${OTA_VERSION:-}" ] && [ -n "${RAUC_CERT:-}" ] && [ -n "${RAUC_KEY:-}" ]; then
+# 可选出 RAUC .raucb 固件升级包与 manifest.json(提供 FW_VERSION + RAUC_CERT + RAUC_KEY 时启用)
+if [ -n "${FW_VERSION:-}" ] && [ -n "${RAUC_CERT:-}" ] && [ -n "${RAUC_KEY:-}" ]; then
 	ota_board=""
 	case "$dts" in
 	rk3566-nvr-ddr3-sata-v1.0) ota_board="rk3566-sata" ;;
@@ -81,11 +97,11 @@ if [ -n "${OTA_VERSION:-}" ] && [ -n "${RAUC_CERT:-}" ] && [ -n "${RAUC_KEY:-}" 
 	rv1126b-nvr-sata-v1.0) ota_board="rv1126b-sata" ;;
 	esac
 	if [ -n "$ota_board" ]; then
-		ota_args=(--board "$ota_board" --version "$OTA_VERSION"
+		ota_args=(--board "$ota_board" --version "$FW_VERSION"
 			--boot "$out/boot.img" --rootfs rockdev/rootfs.img --out-dir "$out/ota"
 			--rauc-cert "$RAUC_CERT" --rauc-key "$RAUC_KEY"
 			--pipeline "${OTA_PIPELINE:-nvr-os-release}")
-		[ -n "${OTA_SIGN_KEY:-}" ] && ota_args+=(--sign-key "$OTA_SIGN_KEY" --key-id "${OTA_KEY_ID:-release-v3-primary}")
+		[ -n "${OTA_SIGN_KEY:-}" ] && ota_args+=(--sign-key "$OTA_SIGN_KEY" --key-id "${OTA_KEY_ID:-r1}")
 		step ./tools/ota/mk-ota-bundle.sh "${ota_args[@]}"
 	fi
 fi
