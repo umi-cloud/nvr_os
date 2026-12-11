@@ -186,18 +186,22 @@ sudo find $TARGET_ROOTFS_DIR/usr/lib/firmware -mindepth 1 -maxdepth 1 \
 # /system 为 WiFi/BT 厂商固件目录,整体移除
 sudo rm -rf $TARGET_ROOTFS_DIR/system
 
-# Rockchip 组件包(仅 headless 需要的子集)
+# Rockchip 组件包(仅 headless 需要的子集;GStreamer 已裁,nvr-edge 走 ffmpeg/mpp)
+TARGET_PRODUCT=$(sed -n 's/^export RK_TARGET_PRODUCT=//p' ../device/rockchip/.BoardConfig.mk 2>/dev/null | tr -d '"\r' | head -1)
+INSTALL_MALI=1
+[ "$TARGET_PRODUCT" = "rv1126b" ] && INSTALL_MALI=0
+
 sudo mkdir -p $TARGET_ROOTFS_DIR/packages
 sudo cp -pf packages/$ARCH/mpp/librockchip-mpp1_*.deb \
 	packages/$ARCH/mpp/librockchip-vpu0_*.deb \
 	packages/$ARCH/mpp/rockchip-mpp-demos_*.deb \
 	packages/$ARCH/rga/librga2_*.deb \
-	packages/$ARCH/libmali/libmali-bifrost-g52-g24p0-x11-wayland-gbm_*.deb \
-	packages/$ARCH/gst-rkmpp/gstreamer1.0-rockchip1_*.deb \
-	packages/$ARCH/gst-plugins-bad1.0/gstreamer1.0-plugins-bad_1.22*.deb \
-	packages/$ARCH/gst-plugins-bad1.0/libgstreamer-plugins-bad1.0-0_1.22*.deb \
 	packages/$ARCH/opencv/*.deb \
 	$TARGET_ROOTFS_DIR/packages/
+if [ "$INSTALL_MALI" = "1" ]; then
+	sudo cp -pf packages/$ARCH/libmali/libmali-bifrost-g52-g24p0-x11-wayland-gbm_*.deb \
+		$TARGET_ROOTFS_DIR/packages/
+fi
 # NPU runtime v2.5.0(airockchip/rknn-toolkit2,配 6.1 内核 rknpu 驱动 0.9.8;2026-10-21 由 2.3.2 升级,SATA 板实测无驱动版本警告)
 sudo cp -rpf packages/$ARCH/rknpu2/rknpu2-rk356x-v2.5.0 $TARGET_ROOTFS_DIR/packages/rknpu2
 # OP-TEE 用户态(tee-supplicant + libteec + 内置 TA),配合 security 裸分区提供安全存储
@@ -356,7 +360,7 @@ apt-get update
 apt-get $APT_OPTS upgrade
 
 # 基础系统 + 网络 + ssh + 存储/调试工具(headless,本板无 WiFi/BT)
-${APT_INSTALL} systemd-sysv systemd-timesyncd systemd-resolved udev dbus kmod sudo locales \
+${APT_INSTALL} systemd-sysv systemd-timesyncd systemd-resolved udev dbus kmod sudo \
 	ca-certificates bash-completion \
 	ethtool \
 	iptables \
@@ -366,9 +370,11 @@ ${APT_INSTALL} systemd-sysv systemd-timesyncd systemd-resolved udev dbus kmod su
 	rauc rauc-service \
 	smartmontools \
 	htop usbutils vim-tiny less \
-	libdrm2 \
-	libwayland-client0 libwayland-server0 libx11-6 libx11-xcb1 libxcb1 libxcb-dri2-0 libxcb-dri3-0 libxcb-present0 libxcb-xfixes0 \
-	gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+	libdrm2
+# 仅带 Mali GPU 的芯片(rk356x)装 Wayland/XCB 依赖与 libmali;rv1126b 无 Mali 跳过
+if ls /packages/libmali-bifrost-g52-*.deb >/dev/null 2>&1; then
+	${APT_INSTALL} libwayland-client0 libwayland-server0 libx11-xcb1 libxcb1 libxcb-dri2-0 libxcb-dri3-0 libxcb-present0 libxcb-xfixes0
+fi
 # systemd-resolved 的 postinst 把 /etc/resolv.conf 换成指向 /run 的软链,chroot 里没有 resolved,
 # 后续联网装包会解析失败;构建期先换回宿主那份,出厂软链在最后写(见"设备端 DNS")
 if [ -L /etc/resolv.conf ] && [ -f /etc/.resolv.conf.systemd-resolved.bak ]; then
@@ -376,35 +382,27 @@ if [ -L /etc/resolv.conf ] && [ -f /etc/.resolv.conf.systemd-resolved.bak ]; the
 	mv /etc/.resolv.conf.systemd-resolved.bak /etc/resolv.conf
 fi
 
-# locale / 时区
-sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen
-locale-gen
-# LC_TIME 单独设 C.UTF-8:en_US 的时间格式是 12 小时制(date 输出 03:56 PM),
-# 排查日志时要和 journal 的 24 小时制来回换算。C.UTF-8 是 glibc 内置、
-# 无需 locale-gen,给出 24 小时制且格式稳定,便于脚本解析。
-update-locale LANG=en_US.UTF-8 LC_TIME=C.UTF-8
+# locale / 时区:统一用 glibc 内置 C.UTF-8(24 小时制且稳定,免装 ~20MB locales/libc-l10n)
+printf 'LANG=C.UTF-8\n' > /etc/default/locale
 ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
 echo Asia/Shanghai > /etc/timezone
 
+# Docker 无损瘦身:保留 docker CLI / dockerd / containerd / runc / shim-v2,
+# 移除 Docker 20.10+ 不用的旧版 v1 shim 与 containerd 底层调试 CLI ctr(省 ~29.5MB)
+rm -f /usr/bin/ctr /usr/bin/containerd-shim /usr/bin/containerd-shim-runc-v1
+
 # Rockchip 加速组件(bullseye 构建的 deb 在更新的 glibc 上直接可用)
 dpkg -i --force-confdef --force-confold /packages/librockchip-mpp1_*.deb /packages/librockchip-vpu0_*.deb \
-	/packages/rockchip-mpp-demos_*.deb /packages/librga2_*.deb \
-	/packages/libmali-bifrost-g52-g24p0-x11-wayland-gbm_*.deb \
-	/packages/gstreamer1.0-rockchip1_*.deb
-# plugins-bad 只抽需要的插件(h264/h265parse、kmssink):
-# 装元包会经 gl/gtk/flite 依赖链拖入 LLVM+GTK 等 ~300M,NVR 用不到
-# deb 已随仓库落在 packages/arm64/gst-plugins-bad1.0/,离线可复现
-dpkg-deb --fsys-tarfile /packages/gstreamer1.0-plugins-bad_1.22*.deb | tar -x -C / \
-	./usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstvideoparsersbad.so \
-	./usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstkms.so
-dpkg-deb --fsys-tarfile /packages/libgstreamer-plugins-bad1.0-0_1.22*.deb | tar -x -C / \
-	--wildcards "./usr/lib/aarch64-linux-gnu/libgstcodecparsers-1.0.so.0*"
+	/packages/rockchip-mpp-demos_*.deb /packages/librga2_*.deb
+if ls /packages/libmali-bifrost-g52-*.deb >/dev/null 2>&1; then
+	dpkg -i --force-confdef --force-confold /packages/libmali-bifrost-g52-*.deb
+fi
 
 # OpenCV 4.6 core + imgproc:nvr-edge sidecar 内的推理引擎动态链接它(.so.406),由固件提供。
 # libopencv-core406 硬依赖 libglx0 → libglx-mesa0,装包会拖入 mesa + llvm15 共 100M+;
-# 引擎用不到 OpenGL,只是 core 的 NEEDED 里有 libGLX.so.0。故 opencv 两包与 libglx0 只抽 .so
-# (deb 在 packages/arm64/opencv/),其余依赖(tbb、blas/lapack 走 alternatives、glvnd)正常装包
-${APT_INSTALL} libtbb12 libblas3 liblapack3 libglvnd0
+# 引擎用不到 OpenGL,只是 core 的 NEEDED 里有 libGLX.so.0(后者 NEEDED libX11.so.6)。
+# 故 opencv 两包与 libglx0 只抽 .so,其余依赖(tbb、blas/lapack、glvnd、libx11-6)正常装包
+${APT_INSTALL} libtbb12 libblas3 liblapack3 libglvnd0 libx11-6
 for deb in /packages/libopencv-core406_*.deb /packages/libopencv-imgproc406_*.deb /packages/libglx0_*.deb; do
 	dpkg-deb --fsys-tarfile $deb | tar -x -C / --wildcards "./usr/lib/aarch64-linux-gnu/lib*.so.*"
 done
