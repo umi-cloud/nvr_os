@@ -51,7 +51,7 @@ items_for() {
 	rk3566-nvr-sata-xml) echo board ddr emmc eth usbeth sata usb3 usb rtc npu venc thermal watchdog hdmi ;;
 	rk3566-nvr) echo board ddr emmc eth usb3 tf npu venc thermal watchdog hdmi ;;
 	# RV1126B SATA 板:无 HDMI、无 TF;USB3 只有硬盘桥这一路(并入 sata 项),前面板 USB-A 是 USB2 → usb 项
-	rv1126b-nvr-sata) echo board ddr emmc eth usbeth sata usb rtc npu venc thermal watchdog ;;
+	rv1126b-nvr-sata) echo board ddr emmc tee eth usbeth sata usb rtc npu venc thermal watchdog ;;
 	esac
 }
 
@@ -445,7 +445,12 @@ cmd_auto() {
 		draw 42 "FINISHING   SN=$(sn_get)" \
 			"factory flow complete - rebooting into normal mode   $(tr -d '{}"' < $AGING_RESULT 2>/dev/null | tr ',' ' ')"
 		sleep 3
-		cmd_finish --reboot || { led fail; draw 41 "FINISH FAILED   SN=$(sn_get)" "see journal - send to repair"; }
+		if ! cmd_finish --reboot 2>"$FACTORY_RUN/finish.err"; then
+			cat "$FACTORY_RUN/finish.err" >&2
+			led fail
+			draw 41 "FINISH FAILED   SN=$(sn_get)" \
+				"$(head -1 "$FACTORY_RUN/finish.err" | tr -cd '[:print:]' | cut -c1-80) - send to repair"
+		fi
 		;;
 	novendor)
 		led fail
@@ -518,6 +523,21 @@ cmd_cert_verify() {
 	"$bin" cert verify --work-dir "$NVR_WORK_DIR" --device-sn "$sn" --root-ca "$ROOT_CA_CHAIN"
 }
 
+# 冷启动时钟兜底:新板 RTC 可能是 2000/2017 年,直接调 HTTPS 会报证书未生效。
+# 年份 < 2026 时先等 NTP 最多 10 秒,仍未对时则从目标服务器 HTTP Date 头单向向前粗校时
+ensure_clock_sane() {
+	local url=$1 i hdr
+	[ "$(date -u +%Y)" -ge 2026 ] && return 0
+	for i in $(seq 10); do
+		[ "$(date -u +%Y)" -ge 2026 ] && return 0
+		sleep 1
+	done
+	hdr=$(curl -fsSIk --connect-timeout 5 --max-time 10 "$url" 2>/dev/null | sed -n 's/^[Dd]ate:[[:space:]]*//p' | head -1 | tr -d '\r')
+	if [ -n "$hdr" ]; then
+		date -u -s "$hdr" >/dev/null 2>&1 || true
+	fi
+}
+
 # 主板直连产测网模式:盒内生密 → POST FACTORY_PKI_URL → 灌入证书 → 校验
 cmd_cert_sign() {
 	local sn m1 m2 tok url tmp
@@ -527,6 +547,7 @@ cmd_cert_sign() {
 	tok=$(factory_token_get)
 	[ -n "$url" ] || { echo "FACTORY_PKI_URL is not configured" >&2; return 1; }
 	[ -n "$tok" ] || { echo "FACTORY_TOKEN is not configured" >&2; return 1; }
+	ensure_clock_sane "$url"
 
 	tmp=$(mktemp -d /tmp/factory-cert.XXXXXX) || return 1
 	(

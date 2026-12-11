@@ -1,0 +1,16 @@
+#!/bin/bash
+# OP-TEE: 校验 /dev/tee0、security 裸分区软链、tee-supplicant 活跃及 nvr-tee-seal 加解封闭环
+. /usr/local/lib/factory-ctl/common.sh
+[ -c /dev/tee0 ] || { echo "/dev/tee0 missing"; exit 1; }
+[ -b /dev/block/by-name/security ] || { echo "security partition missing"; exit 1; }
+systemctl is-active --quiet tee-supplicant.service || { echo "tee-supplicant not active"; exit 1; }
+[ -x /usr/bin/nvr-tee-seal ] || { echo "/usr/bin/nvr-tee-seal missing"; exit 1; }
+
+payload="factory-tee-check-0123456789abcdef"
+tmp=$(mktemp /tmp/factory-tee.XXXXXX) || { echo "mktemp failed"; exit 1; }
+trap 'rm -f "$tmp"' EXIT
+printf '%s' "$payload" | /usr/bin/nvr-tee-seal seal > "$tmp" 2>/dev/null || { echo "nvr-tee-seal seal failed"; exit 1; }
+[ -s "$tmp" ] || { echo "sealed output empty"; exit 1; }
+got=$(/usr/bin/nvr-tee-seal unseal < "$tmp" 2>/dev/null) || { echo "nvr-tee-seal unseal failed"; exit 1; }
+[ "$got" = "$payload" ] || { echo "unseal payload mismatch"; exit 1; }
+echo "OP-TEE + nvr-tee-seal ok"
