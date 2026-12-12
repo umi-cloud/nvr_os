@@ -7,7 +7,7 @@ statusfile=/userdata/ota/rauc.status
 bootloader-custom-backend=/usr/local/sbin/bootctl
 
 [keyring]
-path=/etc/nvr/ota-keyring.pem
+path=/etc/ssl/local/ota-keyring.pem
 
 [slot.rootfs.0]
 device=/dev/disk/by-partlabel/system_a

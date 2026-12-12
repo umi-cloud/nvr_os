@@ -89,6 +89,7 @@ if [ -x overlay-nvr/usr/local/lib/nvr/nvr-edge ]; then
 	# cp -p 连属主一起保留,装进镜像就成了构建机的 UID 1000(builder/song)。
 	# 设备上 1000 可能是别的用户甚至不存在,系统文件必须归 root。
 	sudo chown -R root:root $TARGET_ROOTFS_DIR/usr/local $TARGET_ROOTFS_DIR/etc/nvr \
+		$TARGET_ROOTFS_DIR/etc/ssl/local \
 		$TARGET_ROOTFS_DIR/usr/lib/systemd/system $TARGET_ROOTFS_DIR/etc/systemd \
 		$TARGET_ROOTFS_DIR/etc/udev $TARGET_ROOTFS_DIR/etc/dbus-1 $TARGET_ROOTFS_DIR/etc/rauc
 	# cp -p 原样保留权限,源文件漏了可执行位就会装出一个 203/EXEC 起不来的服务
@@ -625,8 +626,8 @@ if [ -n "$BOARD_ID" ]; then
 		sudo chmod 644 $TARGET_ROOTFS_DIR/etc/rauc/system.conf
 	fi
 	# 若尚未放入专用 OTA 验签公钥链,暂以出厂根 CA 占位保证 rauc.service 正常启动
-	if [ ! -f $TARGET_ROOTFS_DIR/etc/nvr/ota-keyring.pem ] && [ -f $TARGET_ROOTFS_DIR/etc/nvr/ca-chain.pem ]; then
-		sudo cp -p $TARGET_ROOTFS_DIR/etc/nvr/ca-chain.pem $TARGET_ROOTFS_DIR/etc/nvr/ota-keyring.pem
+	if [ ! -f $TARGET_ROOTFS_DIR/etc/ssl/local/ota-keyring.pem ] && [ -f $TARGET_ROOTFS_DIR/etc/ssl/local/root-ca.pem ]; then
+		sudo cp -p $TARGET_ROOTFS_DIR/etc/ssl/local/root-ca.pem $TARGET_ROOTFS_DIR/etc/ssl/local/ota-keyring.pem
 	fi
 	echo -e "\033[36m 已写入板型标识: BOARD=$BOARD_ID (compatible=umi-$BOARD_ID) \033[0m"
 fi

@@ -34,7 +34,7 @@ usage: factory-ctl <command>
   provision <SN> <MAC1> <MAC2>       write SN/MAC after a full PASS in this boot, stage -> pcba-pass
   csr [SN]                           init OP-TEE slot-a keys and output CSR JSON for factory signing
   cert-install <cert> [ca] [SN]      install signed device cert (and optional CA chain) into slot-a
-  cert-verify [SN]                   verify active device cert against OP-TEE key and /etc/nvr/ca-chain.pem
+  cert-verify [SN]                   verify active device cert against OP-TEE key and /etc/ssl/local/root-ca.pem
   cert-sign <SN> [MAC1] [MAC2]       init CSR, sign via FACTORY_PKI_URL + FACTORY_TOKEN, install & verify
   finish [--no-poweroff|--reboot]    from aging-pass: verify cert, clean up, stage -> shipped
   stage [set pcba|pcba-pass|aging-pass|shipped]   show or change stage (repair: set pcba)
@@ -467,7 +467,7 @@ cmd_auto() {
 # ---------- PKI 产线发证与出厂校验(对齐 security-pki-v3.md §1.3.1) ----------
 
 NVR_WORK_DIR=/userdata/nvr
-ROOT_CA_CHAIN=/etc/nvr/ca-chain.pem
+ROOT_CA_CHAIN=/etc/ssl/local/root-ca.pem
 FACTORY_TOKEN_FILE=/userdata/.factory-ctl-token
 
 nvr_edge_bin() {
