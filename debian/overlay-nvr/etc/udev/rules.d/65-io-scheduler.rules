@@ -1,4 +1,4 @@
 # 磁盘 I/O 调度器调优：避免 BFQ 在闪存和顺序写录像上引入额外 CPU 开销
-# eMMC(mmcblk*) 优先设为 none(不支持则退回 mq-deadline)，SATA/USB3 块设备(sd*) 设为 mq-deadline
-ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="mmcblk[0-9]*", RUN+="/bin/sh -c 'f=/sys%p/queue/scheduler; [ -w \"$f\" ] || exit 0; grep -qw none \"$f\" && echo none > \"$f\" || { grep -qw mq-deadline \"$f\" && echo mq-deadline > \"$f\"; } || true'"
-ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="sd[a-z]*", RUN+="/bin/sh -c 'f=/sys%p/queue/scheduler; [ -w \"$f\" ] && grep -qw mq-deadline \"$f\" && echo mq-deadline > \"$f\" || true'"
+# eMMC(mmcblk*) 设为 none，SATA/USB3 块设备(sd*) 设为 mq-deadline
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="mmcblk[0-9]*", TEST=="queue/scheduler", ATTR{queue/scheduler}="none"
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="sd[a-z]*", TEST=="queue/scheduler", ATTR{queue/scheduler}="mq-deadline"
