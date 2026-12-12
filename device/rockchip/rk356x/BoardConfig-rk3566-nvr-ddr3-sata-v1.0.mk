@@ -42,7 +42,7 @@ export RK_ROOTFS_IMG=rockdev/rootfs.${RK_ROOTFS_TYPE}
 export RK_CFG_BUILDROOT=rockchip_rk3566
 
 # ---- 分区与打包 ----
-# A/B 双槽: boot_a/b 128M / system_a/b 3G / security 4M / userdata 10G / vcache:grow
+# A/B 双槽: boot_a/b 128M / system_a/b 2G / security 4M / userdata 10G / vcache:grow
 export RK_PARAMETER=parameter-nvr-ab.txt
 # A/B 打包清单(双槽出厂写同一份 boot.img/rootfs.img,无 recovery/oem/userdata)
 export RK_PACKAGE_FILE=rk356x-nvr-ab-package-file
