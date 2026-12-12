@@ -13,6 +13,14 @@
 	compatible = "rockchip,rk3566-nvr-ddr3-sata-v1.0", "rockchip,rk3566";
 
 	/*
+	 * A/B 双槽由 u-boot (CONFIG_ANDROID_AB) 按当前活动槽动态注入 root=PARTUUID=...，
+	 * 此处覆盖无 SATA 板的硬编码 root=，否则 u-boot ab_update_root_uuid() 会跳过注入
+	 */
+	chosen {
+		bootargs = "earlycon=uart8250,mmio32,0xfe660000 console=ttyFIQ0 video=HDMI-A-1:1920x1080@60e rootfstype=ext4 rw rootwait systemd.unified_cgroup_hierarchy=0";
+	};
+
+	/*
 	 * 工作灯 WORKING_LEDEN_H_GPIO0_C3 由 box-demo dtsi 的 work-led 覆盖,高电平亮 LED2001。
 	 * V2.1 新增 SATA 灯 LED2/LED3:GPIO3_D0 经 240R 接阳极,阴极接硬盘口 DAS(18 脚)。
 	 * GPIO 拉高只是使能,亮灭由硬盘读写时拉低 DAS 决定;不插盘或 GPIO 不拉高都不亮

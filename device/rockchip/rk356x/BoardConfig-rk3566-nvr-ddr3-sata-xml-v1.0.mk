@@ -12,7 +12,8 @@ export RK_TARGET_PRODUCT=rk356x
 export RK_JOBS=12
 
 # ---- U-Boot ----
-export RK_UBOOT_DEFCONFIG=rk3566
+# A/B 双槽(CONFIG_ANDROID_AB):通过 misc 2K 偏移处 AvbABData 切槽与自动回滚
+export RK_UBOOT_DEFCONFIG=rk3566-ab
 # Uboot image format type: fit(flattened image tree)
 export RK_UBOOT_FORMAT_TYPE=fit
 
@@ -30,8 +31,9 @@ export RK_BOOT_IMG=boot.img
 export RK_KERNEL_FIT_ITS=boot.its
 
 # ---- Recovery ----
-export RK_CFG_RECOVERY=rockchip_rk356x_recovery
-export RK_RECOVERY_FIT_ITS=boot4recovery.its
+# A/B 双槽(RAUC)替代 recovery,不编译也不打包 recovery.img
+# export RK_CFG_RECOVERY=rockchip_rk356x_recovery
+# export RK_RECOVERY_FIT_ITS=boot4recovery.its
 
 # ---- rootfs ----
 export RK_ROOTFS_TYPE=ext4
@@ -41,10 +43,10 @@ export RK_ROOTFS_IMG=rockdev/rootfs.${RK_ROOTFS_TYPE}
 export RK_CFG_BUILDROOT=rockchip_rk3566
 
 # ---- 分区与打包 ----
-# boot 128M / recovery 64M / rootfs 5G / userdata 10G / vcache:grow(按 parameter-nvr.txt 核算)
-export RK_PARAMETER=parameter-nvr.txt
-# update.img 打包清单(无 oem/userdata)
-export RK_PACKAGE_FILE=rk356x-nvr-package-file
+# A/B 双槽: boot_a/b 128M / system_a/b 3G / security 4M / userdata 10G / vcache:grow
+export RK_PARAMETER=parameter-nvr-ab.txt
+# A/B 打包清单(双槽出厂写同一份 boot.img/rootfs.img,无 recovery/oem/userdata)
+export RK_PACKAGE_FILE=rk356x-nvr-ab-package-file
 # 空白 misc:首次开机不进 recovery,userdata/vcache 由 rootfs 的
 # format-data-parts.service 静默格式化(故不设 RK_OEM_*/RK_USERDATA_*,不生成这两个镜像)
 export RK_MISC=blank-misc.img

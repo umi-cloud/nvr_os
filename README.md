@@ -97,7 +97,7 @@ OTA_KEY_ID=r1 \
 | BoardConfig 板型名 | DTS | `board` 标识（`/etc/nvr/board`） | 芯片与硬件概要 | 验证状态 |
 |---|---|---|---|---|
 | `rv1126b-nvr-sata-v1.0` | `rv1126b-nvr-sata-v1.0` | `rv1126b-sata` | RV1126B，4 GB LPDDR3（924 MHz + `lp3_odt_ohm=240`），双网口，JMS578 USB3-SATA，OP-TEE + A/B RAUC | **已真机验证**（含 3 GB 满载压测、OP-TEE 密封、RAUC A/B OTA 升级与云端一键回滚） |
-| `rk3566-nvr-ddr3-sata-v1.0` | `rk3566-nvr-ddr3-sata-v1.0` | `rk3566-sata` | RK3566，DDR3 780 MHz（CK 压摆率 31），双网口（GMAC1 + RTL8152），原生 SATA2，RK809-5 + HYM8563 | 已真机验证（单槽；A/B OTA 待切） |
-| `rk3566-nvr-ddr3-sata-xml-v1.0` | `rk3566-nvr-ddr3-sata-xml-v1.0` | `rk3566-xml` | RK3566 C032 板，VCCIO6 3.3V、I2C TCS4525 CPU 调压、GMAC1 M0 + SR9900 USB 网口 | 依原理图建档，真机待验 |
+| `rk3566-nvr-ddr3-sata-v1.0` | `rk3566-nvr-ddr3-sata-v1.0` | `rk3566-sata` | RK3566，DDR3 780 MHz（CK 压摆率 31），双网口（GMAC1 + RTL8152），原生 SATA2，RK809-5 + HYM8563，OP-TEE + A/B RAUC | 已切 A/B + RAUC（待真机复验） |
+| `rk3566-nvr-ddr3-sata-xml-v1.0` | `rk3566-nvr-ddr3-sata-xml-v1.0` | `rk3566-xml` | RK3566 C032 板，VCCIO6 3.3V、I2C TCS4525 CPU 调压、GMAC1 M0 + SR9900 USB 网口，OP-TEE + A/B RAUC | 已切 A/B + RAUC（OTA 真机验证中） |
 | `rk3566-nvr-ddr3-v1.0` | `rk3566-nvr-ddr3-v1.0` | — | RK3566 无 SATA 板，单千兆网口，无 PMIC / RTC | 已真机验证 |
 | `rv1126b-evb1-v10` | `rv1126b-evb1-v10` | — | RV1126B 官方 EVB 标准配置 | 仅打通构建链 |
