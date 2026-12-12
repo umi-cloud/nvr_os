@@ -36,13 +36,11 @@ SyslogIdentifier=vsync
 NoNewPrivileges=yes
 LimitNOFILE=8192
 
-# 低优先级与 CPU 软限流:满载压测发现 vsync 每 30-60s 突发占单核 38-99%,
-# 压平周期毛刺以优先保障 nvr-edge 与 sidecar。Debian 12 systemd 252 在 cgroup v1
-# (systemd.unified_cgroup_hierarchy=0)下会自动把 CPUWeight=20 映射为 cpu.shares=204
-# (且无 CPUShares 弃用告警),CPUQuota=35% 映射为 cpu.cfs_quota_us=35000/100000
+# 相对低优先级(不设 CPUQuota 硬上限):该 cgroup 同时承载非容器态 PCDN 业务子进程,
+# 设硬上限会在空闲期压低吞吐;仅靠 Nice/CPUWeight/IO 优先级实现空闲跑满、满载争抢时让路给 nvr-edge 与 sidecar。
+# Debian 12 systemd 252 在 cgroup v1(systemd.unified_cgroup_hierarchy=0)下会自动把 CPUWeight=20 映射为 cpu.shares=204
 Nice=10
 CPUWeight=20
-CPUQuota=35%
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
 
