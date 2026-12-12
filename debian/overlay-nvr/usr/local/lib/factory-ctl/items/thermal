@@ -4,14 +4,19 @@
 # 75C 起内核温控会合法地压低 scaling_max_freq,所以对比的是它而不是 cpuinfo_max_freq,
 # 被压低时在结论里注明,否则高温环境下会误判
 . /usr/local/lib/factory-ctl/common.sh
-temp=$(max_temp_c)
+temp=$(max_temp_c) || { echo "thermal sensor unreadable"; exit 1; }
 [ "$temp" -lt "$THERMAL_MAX_C" ] || { echo "temp ${temp}C >= ${THERMAL_MAX_C}C"; exit 1; }
 p=/sys/devices/system/cpu/cpufreq/policy0
-gov=$(cat $p/scaling_governor)
-trap 'echo "$gov" > $p/scaling_governor' EXIT
-echo performance > $p/scaling_governor
+gov=$(cat "$p/scaling_governor" 2>/dev/null) || { echo "cpufreq policy0 unreadable"; exit 1; }
+[ -n "$gov" ] || { echo "cpufreq scaling_governor empty"; exit 1; }
+trap 'echo "$gov" > "$p/scaling_governor" 2>/dev/null || true' EXIT
+echo performance > "$p/scaling_governor" || { echo "failed to set performance governor"; exit 1; }
 sleep 1
-cur=$(cat $p/scaling_cur_freq); cap=$(cat $p/scaling_max_freq); top=$(cat $p/cpuinfo_max_freq)
+cur=$(cat "$p/scaling_cur_freq" 2>/dev/null)
+cap=$(cat "$p/scaling_max_freq" 2>/dev/null)
+top=$(cat "$p/cpuinfo_max_freq" 2>/dev/null)
+[[ "$cur" =~ ^[1-9][0-9]*$ ]] && [[ "$cap" =~ ^[1-9][0-9]*$ ]] && [[ "$top" =~ ^[1-9][0-9]*$ ]] ||
+	{ echo "invalid cpufreq values (cur=${cur:-?} cap=${cap:-?} top=${top:-?})"; exit 1; }
 [ "$cur" = "$cap" ] || { echo "CPU at $((cur / 1000))MHz, allowed $((cap / 1000))MHz"; exit 1; }
 note=; [ "$cap" -lt "$top" ] && note=" (thermally capped, max $((top / 1000))MHz)"
 echo "${temp}C, CPU $((cur / 1000))MHz$note"

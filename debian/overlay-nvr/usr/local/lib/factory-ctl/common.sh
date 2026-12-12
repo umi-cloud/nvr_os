@@ -65,13 +65,29 @@ stage_set() {
 
 sn_get() { vendor_read VENDOR_SN_ID | grep -aoE '[0-9A-Za-z]+' | head -1; }
 
-# 所有 thermal zone 的最高温度(摄氏度)
+# 读厂商区第一个 MAC(千兆口 MAC1),规范为小写冒号分隔;未写过或非法时输出为空
+primary_mac_get() {
+	local hex m1
+	hex=$(vendor_storage -r VENDOR_LAN_MAC_ID -t hex 2>/dev/null | grep -aE '^ *0000-000f:' | sed 's/^ *0000-000f: *//' | tr -d ' \r')
+	[ "${#hex}" -ge 12 ] || return 0
+	m1=$(printf '%s' "$hex" | cut -c1-12 | tr 'A-F' 'a-f' | sed 's/../&:/g; s/:$//')
+	case "$m1" in ?[13579bdf]:*) return 0 ;; esac
+	printf '%s\n' "$m1"
+}
+
+# 所有 thermal zone 的最高温度(摄氏度);未读到任何有效传感器时返回 1
 max_temp_c() {
-	local z t max=0
+	local z t max= found=0
 	for z in /sys/class/thermal/thermal_zone*/temp; do
-		t=$(cat "$z")
-		[ "$t" -gt "$max" ] && max=$t
+		[ -r "$z" ] || continue
+		t=$(cat "$z" 2>/dev/null) || continue
+		[[ "$t" =~ ^-?[0-9]+$ ]] || continue
+		if [ "$found" = 0 ] || [ "$t" -gt "$max" ]; then
+			max=$t
+			found=1
+		fi
 	done
+	[ "$found" = 1 ] || return 1
 	echo $((max / 1000))
 }
 

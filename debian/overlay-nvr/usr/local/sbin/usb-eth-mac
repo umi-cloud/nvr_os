@@ -3,6 +3,7 @@
 # 不在运行中改 MAC(r8152 运行中改 MAC 曾间歇性 Tx timeout 卡死)。
 # 本脚本只写文件,写入后从下一次开机生效;provision 写完 vendor 区会立即调用它。
 # 无 vendor MAC 时不生成(USB 口保持随机 MAC),已一致时不动。
+set -e
 VS=/usr/local/sbin/vendor_storage
 LINK=/etc/systemd/network/20-usb-eth.link
 hex=$($VS -r VENDOR_LAN_MAC_ID -t hex 2>/dev/null | grep -aE '^ *0000-000f:' | sed 's/^ *0000-000f: *//' | tr -d ' \r')
@@ -11,7 +12,8 @@ m2=$(echo "$hex" | cut -c13-24 | sed 's/../&:/g; s/:$//')
 case "$m2" in ?[13579bdf]:*) exit 0 ;; esac   # 组播位置 1 视为写坏
 want=$(printf '[Match]\nDriver=r8152 cdc_ether\n\n[Link]\nMACAddress=%s\nNamePolicy=keep kernel database onboard slot path\n' "$m2")
 # 整份比对:旧固件生成的文件只匹配 r8152,升级后要重写
-[ -f "$LINK" ] && [ "$(cat "$LINK")" = "$want" ] && exit 0
+if [ -f "$LINK" ] && [ "$(cat "$LINK")" = "$want" ]; then exit 0; fi
 printf '%s\n' "$want" > "$LINK.tmp"
-mv "$LINK.tmp" "$LINK"; sync
+mv "$LINK.tmp" "$LINK"
+sync
 echo "已生成 $LINK(MAC $m2),下次开机生效"

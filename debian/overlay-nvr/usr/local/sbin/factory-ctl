@@ -32,7 +32,7 @@ usage: factory-ctl <command>
   test [item...]                     run test items (default: all for this board), stage unchanged
   result                             latest results: JSON lines, then summary
   provision <SN> <MAC1> <MAC2>       write SN/MAC after a full PASS in this boot, stage -> pcba-pass
-  csr [SN]                           init OP-TEE slot-a keys and output CSR JSON for factory signing
+  csr [SN] [MAC1]                    init OP-TEE slot-a keys and output CSR JSON for factory signing
   cert-install <cert> [ca] [SN]      install signed device cert (and optional CA chain) into slot-a
   cert-verify [SN]                   verify active device cert against OP-TEE key and /etc/ssl/local/root-ca.pem
   cert-sign <SN> [MAC1] [MAC2]       init CSR, sign via FACTORY_PKI_URL + FACTORY_TOKEN, install & verify
@@ -46,9 +46,9 @@ EOF
 items_for() {
 	case "$1" in
 	# SATA 板没有 TF 卡槽(2026-10-20 确认)
-	rk3566-nvr-sata) echo board ddr emmc eth usbeth sata usb3 rtc npu venc thermal watchdog hdmi ;;
+	rk3566-nvr-sata) echo board ddr emmc tee eth usbeth sata usb3 rtc npu venc thermal watchdog hdmi ;;
 	# xml 板(C032):比 SATA 板多 USB2 口(J9908,接 OTG0);TF 卡槽不产测(2026-11-10 定)
-	rk3566-nvr-sata-xml) echo board ddr emmc eth usbeth sata usb3 usb rtc npu venc thermal watchdog hdmi ;;
+	rk3566-nvr-sata-xml) echo board ddr emmc tee eth usbeth sata usb3 usb rtc npu venc thermal watchdog hdmi ;;
 	rk3566-nvr) echo board ddr emmc eth usb3 tf npu venc thermal watchdog hdmi ;;
 	# RV1126B SATA 板:无 HDMI、无 TF;USB3 只有硬盘桥这一路(并入 sata 项),前面板 USB-A 是 USB2 → usb 项
 	rv1126b-nvr-sata) echo board ddr emmc tee eth usbeth sata usb rtc npu venc thermal watchdog ;;
@@ -262,7 +262,7 @@ scan_provision() {
 		for m; do
 			if [ -z "$m1" ]; then m1=$m
 			elif [ -z "$m2" ]; then m2=$m
-			else err="TOO MANY MACS - SCAN SN AGAIN"; note="too many MACs - scan SN to start over"; m1=; m2=; break; fi
+			else err="TOO MANY MACS - SCAN SN AGAIN"; note="too many MACs - scan SN to start over"; sn=; m1=; m2=; break; fi
 		done
 		[ -n "$sn" ] && [ -n "$m1" ] && [ -n "$m2" ] || continue
 		# 失败原因既进 journal 也上屏:产线操作员看不到 journal
@@ -313,8 +313,15 @@ aging_fail_show() {
 }
 
 aging_run() {
-	local dur=$((AGING_MINUTES * 60)) t0 el=0 temp max=0 fail= pids= p sn i clock
+	local dur=$((AGING_MINUTES * 60)) t0 el=0 temp max=0 fail= pids= p sn i r clock
+	local -A load_pid=()
 	local h264=/tmp/factory-ctl-aging.h264
+	if ! mountpoint -q /userdata; then
+		led fail
+		draw 41 "USERDATA NOT MOUNTED" "/userdata mount failed - send to repair"
+		echo "/userdata is not mounted" >&2
+		return 1
+	fi
 	sn=$(sn_get)
 	rm -rf $AG
 	mkdir -p $AG
@@ -322,25 +329,36 @@ aging_run() {
 	led aging
 	for i in 1 2 3; do
 		aging_load ddr$i memtester 256M 1 &
+		load_pid[ddr$i]=$!
 		pids="$pids $!"
 	done
 	aging_load npu "$NPU_BIN" "$NPU_MODEL" 50 &
+	load_pid[npu]=$!
 	pids="$pids $!"
 	# mpp 默认逐帧写 syslog,120 分钟老化会把 64M 的 journal 冲满(2026-10-20 实测 58.7M,老化结论
 	# 那几行也被挤掉);mpi_enc_test 的 -v q 管不到 mpp 库自己的日志,要用 mpp_log_level=2(只留错误)
 	aging_load venc env mpp_log_level=2 mpi_enc_test -w 1920 -h 1080 -t 7 -n 300 -o $h264 &
+	load_pid[venc]=$!
 	pids="$pids $!"
 	t0=$(cut -d. -f1 /proc/uptime)
 	while :; do
 		el=$(($(cut -d. -f1 /proc/uptime) - t0))
-		temp=$(max_temp_c)
-		[ "$temp" -gt $max ] && max=$temp
-		[ "$temp" -lt "$AGING_THERMAL_MAX_C" ] || fail="thermal ${temp}C >= ${AGING_THERMAL_MAX_C}C"
+		if ! temp=$(max_temp_c); then
+			fail=${fail:-"thermal sensor unreadable"}
+			temp=0
+		else
+			[ "$temp" -gt $max ] && max=$temp
+			[ "$temp" -lt "$AGING_THERMAL_MAX_C" ] || fail=${fail:-"thermal ${temp}C >= ${AGING_THERMAL_MAX_C}C"}
+		fi
 		: > $SCREEN
 		for i in ddr1 ddr2 ddr3 npu venc; do
 			# memtester 出错后仍跑完整轮(256M 约 18 分钟)才返回非零,错误先出现在本轮输出里
 			if [ ! -f $AG/$i.fail ] && [ "${i#ddr}" != "$i" ] && grep -aq FAILURE $AG/$i.last 2>/dev/null; then
 				echo "FAILURE in round $(($(cat $AG/$i.rounds 2>/dev/null || echo 0) + 1))" > $AG/$i.fail
+			fi
+			# 巡检负载子进程存活:意外退出未写 .fail(如被 OOM killer 杀掉)也立即判失败
+			if [ ! -f $AG/$i.fail ] && ! kill -0 "${load_pid[$i]}" 2>/dev/null; then
+				echo "load process exited unexpectedly (rounds=$(cat $AG/$i.rounds 2>/dev/null || echo 0))" > $AG/$i.fail
 			fi
 			if [ -f $AG/$i.fail ]; then
 				fail=${fail:-"$i $(cat $AG/$i.fail)"}
@@ -349,7 +367,7 @@ aging_run() {
 				echo "$i|RUN||$(cat $AG/$i.rounds 2>/dev/null || echo 0) rounds" >> $SCREEN
 			fi
 		done
-		echo "thermal|$([ "$temp" -lt "$AGING_THERMAL_MAX_C" ] && echo OK || echo FAIL)||now ${temp}C, max ${max}C, limit ${AGING_THERMAL_MAX_C}C" >> $SCREEN
+		echo "thermal|$([ "$fail" != "thermal sensor unreadable" ] && [ "$temp" -lt "$AGING_THERMAL_MAX_C" ] && echo OK || echo FAIL)||now ${temp}C, max ${max}C, limit ${AGING_THERMAL_MAX_C}C" >> $SCREEN
 		[ -n "$fail" ] || [ $el -ge $dur ] && break
 		draw 44 "AGING  $(printf '%02d:%02d / %02d:00' $((el / 60)) $((el % 60)) $AGING_MINUTES)   SN=$sn" \
 			"do not power off - aging restarts from zero after power loss"
@@ -362,9 +380,17 @@ aging_run() {
 	done
 	wait 2>/dev/null
 	rm -f $h264
-	# 到点被停掉的那一轮没有退出码,它已报出的内存错误只在输出里,判 PASS 前再查一次
+	# 停载后判 PASS 前复查:全部 .fail 文件、memtester 尾轮输出,以及 5 路均完成至少 1 轮
+	[ -n "$fail" ] || for i in ddr1 ddr2 ddr3 npu venc; do
+		[ -f $AG/$i.fail ] && { fail="$i $(cat $AG/$i.fail)"; break; }
+	done
 	[ -n "$fail" ] || for i in ddr1 ddr2 ddr3; do
 		grep -aq FAILURE $AG/$i.last 2>/dev/null && { fail="$i memtester FAILURE in last round"; break; }
+	done
+	[ -n "$fail" ] || for i in ddr1 ddr2 ddr3 npu venc; do
+		r=$(cat $AG/$i.rounds 2>/dev/null || echo 0)
+		[[ "$r" =~ ^[0-9]+$ ]] || r=0
+		[ "$r" -ge 1 ] || { fail="$i completed 0 rounds"; break; }
 	done
 	clock=$(printf '%02d:%02d' $((el / 60)) $((el % 60)))
 	if [ -n "$fail" ]; then
@@ -436,7 +462,14 @@ cmd_auto() {
 		run_items && scan_provision "PASS  $n/$n   board=$(board)"
 		;;
 	aging)
-		if [ -f $AGING_FAIL ]; then aging_fail_show; else aging_run; fi
+		if ! mountpoint -q /userdata; then
+			led fail
+			draw 41 "USERDATA NOT MOUNTED" "/userdata mount failed - send to repair"
+		elif [ -f $AGING_FAIL ]; then
+			aging_fail_show
+		else
+			aging_run
+		fi
 		;;
 	finish)
 		# 组装后上电:不快检、不扫码,直接收尾(2026-10-21 产线定)
@@ -491,36 +524,43 @@ factory_token_get() {
 }
 
 cmd_csr() {
-	local bin sn
+	local bin sn mac1 extra=()
 	bin=$(nvr_edge_bin) || return 1
 	sn=${1:-$(sn_get)}
+	mac1=${2:-$(primary_mac_get)}
 	[ -n "$sn" ] || { echo "missing device SN (pass SN or provision first)" >&2; return 1; }
-	"$bin" cert init --work-dir "$NVR_WORK_DIR" --device-sn "$sn" --slot slot-a
+	# --reuse 支持网络丢响应后重扫复用已有 slot-a 密钥,避免换公钥触发平台 409
+	extra+=(--reuse)
+	[ "${FACTORY_TEE_REQUIRED:-1}" = 1 ] && extra+=(--require-tee)
+	[ -n "$mac1" ] && extra+=(--primary-mac "$mac1")
+	"$bin" cert init --work-dir "$NVR_WORK_DIR" --device-sn "$sn" --slot slot-a "${extra[@]}"
 }
 
 cmd_cert_install() {
-	local bin cert_file ca_file sn
+	local bin cert_file ca_file sn extra=()
 	[ $# -ge 1 ] && [ $# -le 3 ] || { echo "usage: factory-ctl cert-install <cert.pem> [ca-chain.pem] [SN]" >&2; return 2; }
 	bin=$(nvr_edge_bin) || return 1
 	cert_file=$1
 	ca_file=${2:-}
 	sn=${3:-$(sn_get)}
 	[ -n "$sn" ] || { echo "missing device SN" >&2; return 1; }
+	[ "${FACTORY_TEE_REQUIRED:-1}" = 1 ] && extra+=(--require-tee)
 	if [ -n "$ca_file" ]; then
-		"$bin" cert install --work-dir "$NVR_WORK_DIR" --device-sn "$sn" --slot slot-a --cert "$cert_file" --ca-chain "$ca_file" || return 1
+		"$bin" cert install --work-dir "$NVR_WORK_DIR" --device-sn "$sn" --slot slot-a --cert "$cert_file" --ca-chain "$ca_file" "${extra[@]}" || return 1
 	else
-		"$bin" cert install --work-dir "$NVR_WORK_DIR" --device-sn "$sn" --slot slot-a --cert "$cert_file" || return 1
+		"$bin" cert install --work-dir "$NVR_WORK_DIR" --device-sn "$sn" --slot slot-a --cert "$cert_file" "${extra[@]}" || return 1
 	fi
 	sync
 }
 
 cmd_cert_verify() {
-	local bin sn
+	local bin sn extra=()
 	bin=$(nvr_edge_bin) || return 1
 	sn=${1:-$(sn_get)}
 	[ -n "$sn" ] || { echo "missing device SN" >&2; return 1; }
 	[ -f "$ROOT_CA_CHAIN" ] || { echo "missing root CA chain: $ROOT_CA_CHAIN" >&2; return 1; }
-	"$bin" cert verify --work-dir "$NVR_WORK_DIR" --device-sn "$sn" --root-ca "$ROOT_CA_CHAIN"
+	[ "${FACTORY_TEE_REQUIRED:-1}" = 1 ] && extra+=(--require-tee)
+	"$bin" cert verify --work-dir "$NVR_WORK_DIR" --device-sn "$sn" --root-ca "$ROOT_CA_CHAIN" "${extra[@]}"
 }
 
 # 冷启动时钟兜底:新板 RTC 可能是 2000/2017 年,直接调 HTTPS 会报证书未生效。
@@ -559,7 +599,7 @@ cmd_cert_sign() {
 		cert_pem=$tmp/device.crt
 		ca_pem=$tmp/ca-chain.pem
 
-		cmd_csr "$sn" > "$csr_json" || exit 1
+		cmd_csr "$sn" "$m1" > "$csr_json" || exit 1
 
 		# 纯 perl-base 拼装 FactorySignRequest JSON(向 CSR JSON 对象追加 enroll_token 与 mac_addresses)
 		TOK="$tok" M1="$m1" M2="$m2" perl -0777 -e '
@@ -623,28 +663,46 @@ cmd_cert_sign() {
 
 cmd_provision() {
 	[ $# = 3 ] || { echo "usage: factory-ctl provision <SN> <MAC1> <MAC2>" >&2; return 2; }
-	[ "$(cat $FACTORY_RUN/mode 2>/dev/null)" = pcba ] || { echo "not in PCBA test stage" >&2; return 1; }
-	grep -q '"result":"PASS"' "$SUMMARY" 2>/dev/null && grep -q '"full":true' "$SUMMARY" ||
-		{ echo "no full PASS in this boot (all items, none skipped); refusing to provision" >&2; return 1; }
-	/usr/local/sbin/provision "$@" || return 1
-	if [ -n "${FACTORY_PKI_URL:-}" ]; then
-		if ! cmd_cert_sign "$1" "$2" "$3"; then
-			draw 41 "CERT FAIL   SN=$1" "PKI sign failed - check network/token and scan SN again"
-			echo "CERT FAIL" >&2
-			return 1
+	mkdir -p "$FACTORY_RUN"
+	(
+		flock -n 9 || { echo "provision already in progress" >&2; exit 1; }
+		local cur_st
+		[ "$(cat $FACTORY_RUN/mode 2>/dev/null)" = pcba ] || { echo "not in PCBA test stage" >&2; exit 1; }
+		cur_st=$(stage_get)
+		case "$cur_st" in
+		pcba-pass|aging-pass|shipped)
+			echo "already provisioned (stage=$cur_st); refusing to overwrite" >&2
+			exit 1 ;;
+		esac
+		grep -q '"result":"PASS"' "$SUMMARY" 2>/dev/null && grep -q '"full":true' "$SUMMARY" ||
+			{ echo "no full PASS in this boot (all items, none skipped); refusing to provision" >&2; exit 1; }
+		# 首次写 SN 前先落 stage=pcba 并回读确认,防止写号/直签中途断电后因"空阶段+有SN"逃逸产测
+		if [ -z "$cur_st" ]; then
+			stage_set pcba || exit 1
 		fi
-		stage_set pcba-pass || return 1
-		draw 42 "PASS   SN=$1   CERT OK" "provisioned & certified - power off and move to aging"
-		echo "provisioned + CERT OK, stage -> pcba-pass"
-	else
-		stage_set pcba-pass || return 1
-		draw 42 "PASS   SN=$1" "provisioned - power off and move to aging"
-		echo "provisioned, stage -> pcba-pass"
-	fi
+		/usr/local/sbin/provision "$@" || exit 1
+		if [ -n "${FACTORY_PKI_URL:-}" ]; then
+			if ! cmd_cert_sign "$1" "$2" "$3"; then
+				draw 41 "CERT FAIL   SN=$1" "PKI sign failed - check network/token and scan SN again"
+				echo "CERT FAIL" >&2
+				exit 1
+			fi
+			stage_set pcba-pass || exit 1
+			write_summary PROVISIONED false ""
+			draw 42 "PASS   SN=$1   CERT OK" "provisioned & certified - power off and move to aging"
+			echo "provisioned + CERT OK, stage -> pcba-pass"
+		else
+			stage_set pcba-pass || exit 1
+			write_summary PROVISIONED false ""
+			draw 42 "PASS   SN=$1" "provisioned - power off and move to aging"
+			echo "provisioned, stage -> pcba-pass"
+		fi
+	) 9>"$FACTORY_RUN/provision.lock"
 }
 
 cmd_finish() {
 	local st sn
+	mountpoint -q /userdata || { echo "/userdata is not mounted" >&2; return 1; }
 	st=$(stage_get)
 	[ "$st" = aging-pass ] || { echo "stage is ${st:-<empty>}, finish requires aging-pass" >&2; return 1; }
 	# 强制证书门禁(security-pki-v3.md §1.3.1):置 shipped 前核验当前槽证书、OP-TEE 私钥、CA 链与 SN 一致
@@ -656,13 +714,16 @@ cmd_finish() {
 		fi
 	fi
 	# 清现场(含临时 factory_token,严禁删 /userdata/nvr/certs/ 与 OP-TEE 安全存储):
-	# 先清后改阶段,中途断电重跑 finish 即可;反过来会带着测试残留出厂
-	rm -f /userdata/.factory-ctl-* /etc/nvr/factory-token /root/.bash_history
-	journalctl --rotate >/dev/null 2>&1
-	journalctl --vacuum-time=1s >/dev/null 2>&1
+	# 先清后改阶段,任一关键清理失败保留 aging-pass 并阻断出厂;journalctl 仅告警不阻断
+	rm -f /userdata/.factory-ctl-* /etc/nvr/factory-token /root/.bash_history ||
+		{ echo "failed to remove factory temp files" >&2; return 1; }
+	[ ! -e "$FACTORY_TOKEN_FILE" ] && [ ! -e /etc/nvr/factory-token ] ||
+		{ echo "factory token file still exists after cleanup" >&2; return 1; }
+	journalctl --rotate >/dev/null 2>&1 || echo "warn: journalctl --rotate failed" >&2
+	journalctl --vacuum-time=1s >/dev/null 2>&1 || echo "warn: journalctl --vacuum-time failed" >&2
 	# 每台设备唯一的身份,下次开机重新生成(与镜像构建期的处理一致,见 mk-rootfs-bookworm.sh)
-	: > /etc/machine-id
-	rm -f /etc/ssh/ssh_host_*
+	: > /etc/machine-id || { echo "failed to clear /etc/machine-id" >&2; return 1; }
+	rm -f /etc/ssh/ssh_host_* || { echo "failed to remove ssh host keys" >&2; return 1; }
 	stage_set shipped || return 1
 	sync
 	echo "finished, stage -> shipped"
