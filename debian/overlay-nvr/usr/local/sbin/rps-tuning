@@ -1,33 +1,53 @@
 #!/bin/sh
-# 网络收包分流(RPS)——把协议栈处理摊到 IRQ 之外的核。
+# 网络收包分流(RPS/RFS)——把协议栈处理摊到 IRQ 之外的核，并按应用所在核亲和分发。
 #
 # RK3566 的 GMAC 只有一个 RX 队列,中断固定落在 CPU0(/proc/interrupts 里
 # end0 一行只有 CPU0 在涨)。默认不开 RPS 时,从软中断到 TCP 协议栈整条
 # 收包路径都在 CPU0 上跑:实测 NET_RX 软中断 CPU0 1050 万次,其余三核各约
 # 38 万,96% 压在一个核上。4~6 路 RTSP over TCP 全走这条路,CPU0 会先到顶。
 #
-# RPS 让 NAPI 收完包后把后续处理散列到别的核。掩码取 0xe(CPU1~3),把 CPU0
-# 留给硬中断与 NAPI 本身——和 IRQ 抢同一个核反而会互相打断。
-#
-# 只调收包侧。发包侧(XPS)对本机没有价值:NVR 是收多发少,且单发送队列。
+# RPS 让 NAPI 收完包后把后续处理散列到别的核(掩码 0xe = CPU1~3,CPU0 留给硬中断与 NAPI);
+# RFS 配合 sysctl net.core.rps_sock_flow_entries 进一步把流导向读取 socket 的核。
+# 支持可选入参 <iface>(供 udev 规则在慢枚举或 USB 网卡热复位时单口调用)。
 set -eu
 
 MASK=${NVR_RPS_CPUS:-e}
+FLOW_TOTAL=${NVR_RFS_FLOW_ENTRIES:-4096}
 
-for dev in /sys/class/net/*; do
+tune_dev() {
+	dev=$1
 	name=${dev##*/}
 	case $name in
-		lo|docker*|veth*|br-*) continue ;;
+		lo|docker*|veth*|br-*) return 0 ;;
 	esac
 	# 只处理真实网卡:有 device 符号链接的才是硬件,虚拟接口跳过
-	[ -e "$dev/device" ] || continue
+	[ -e "$dev/device" ] || return 0
+
+	qcount=0
+	for q in "$dev"/queues/rx-*; do
+		[ -d "$q" ] && qcount=$((qcount + 1))
+	done
+	[ "$qcount" -gt 0 ] || return 0
+	flow_cnt=$((FLOW_TOTAL / qcount))
+	[ "$flow_cnt" -ge 1 ] || flow_cnt=1
 
 	for q in "$dev"/queues/rx-*; do
 		[ -w "$q/rps_cpus" ] || continue
-		echo "$MASK" > "$q/rps_cpus" || {
+		if ! echo "$MASK" > "$q/rps_cpus"; then
 			echo "rps-tuning: 写 $q/rps_cpus 失败" >&2
 			continue
-		}
-		echo "rps-tuning: $name $(basename "$q") rps_cpus=$MASK"
+		fi
+		if [ -w "$q/rps_flow_cnt" ]; then
+			echo "$flow_cnt" > "$q/rps_flow_cnt" || echo "rps-tuning: 写 $q/rps_flow_cnt 失败" >&2
+		fi
+		echo "rps-tuning: $name $(basename "$q") rps_cpus=$MASK rps_flow_cnt=$flow_cnt"
 	done
-done
+}
+
+if [ $# -ge 1 ] && [ -n "$1" ]; then
+	tune_dev "/sys/class/net/$1"
+else
+	for dev in /sys/class/net/*; do
+		tune_dev "$dev"
+	done
+fi

@@ -89,7 +89,8 @@ if [ -x overlay-nvr/usr/local/lib/nvr/nvr-edge ]; then
 	# cp -p 连属主一起保留,装进镜像就成了构建机的 UID 1000(builder/song)。
 	# 设备上 1000 可能是别的用户甚至不存在,系统文件必须归 root。
 	sudo chown -R root:root $TARGET_ROOTFS_DIR/usr/local $TARGET_ROOTFS_DIR/etc/nvr \
-		$TARGET_ROOTFS_DIR/etc/ssl/local \
+		$TARGET_ROOTFS_DIR/etc/ssl/local $TARGET_ROOTFS_DIR/etc/sysctl.d \
+		$TARGET_ROOTFS_DIR/etc/docker \
 		$TARGET_ROOTFS_DIR/usr/lib/systemd/system $TARGET_ROOTFS_DIR/etc/systemd \
 		$TARGET_ROOTFS_DIR/etc/udev $TARGET_ROOTFS_DIR/etc/dbus-1 $TARGET_ROOTFS_DIR/etc/rauc
 	# cp -p 原样保留权限,源文件漏了可执行位就会装出一个 203/EXEC 起不来的服务
@@ -409,8 +410,7 @@ for deb in /packages/libopencv-core406_*.deb /packages/libopencv-imgproc406_*.de
 done
 ldconfig
 
-# NPU: rknn_server + librknnrt(v2.5.0)
-install -m755 /packages/rknpu2/rknn_server /packages/rknpu2/start_rknn.sh /packages/rknpu2/restart_rknn.sh /usr/bin/
+# NPU: 仅装入本地推理运行库 librknnrt(v2.5.0);不再安装 rknn_server 调试守护进程
 install -m644 /packages/rknpu2/librknnrt.so /usr/lib/
 # OP-TEE: tee-supplicant + libteec + libckteec + librk_tee_service + TA(使用 security 裸分区,禁止格式化挂载)
 if [ -f /packages/optee/lib/tee-supplicant ]; then
@@ -421,21 +421,6 @@ if [ -f /packages/optee/lib/tee-supplicant ]; then
 	cp -a /packages/optee/ta/*.ta /lib/optee_armtz/ 2>/dev/null || true
 fi
 ldconfig
-
-# rknn_server 服务(默认启用:rknn-toolkit2 python 连板调试/模型部署即插即用)
-cat > /lib/systemd/system/rknn-server.service <<'UNIT'
-[Unit]
-Description=Rockchip NPU rknn_server
-After=multi-user.target
-
-[Service]
-ExecStart=/usr/bin/rknn_server
-Restart=on-failure
-RestartSec=2
-
-[Install]
-WantedBy=multi-user.target
-UNIT
 
 # 时钟:SATA 板有 HYM8563 RTC(内核 hctosys 开机恢复,timesyncd NTP 校准并回写);
 # 无 SATA 板(v1.0)无 RTC,靠 timesyncd clock file(每分钟落盘)恢复,已不用 fake-hwclock
@@ -462,9 +447,11 @@ else
 fi
 
 mkdir -p /userdata /vcache
-systemctl enable rknn-server.service
 systemctl enable tee-supplicant.service 2>/dev/null || true
 systemctl enable rauc.service 2>/dev/null || true
+# Docker 改为 socket 按需激活:常规开机不常驻 dockerd/containerd,首次调用 docker CLI 时自动拉起
+systemctl disable docker.service containerd.service 2>/dev/null || true
+systemctl enable docker.socket 2>/dev/null || true
 
 # smartctl 供 nvr-edge 读盘健康;smartd 后台守护默认关闭
 # (无 SATA 板无 SMART 设备,起来即失败;SATA 板需要后台监控时现场 enable)

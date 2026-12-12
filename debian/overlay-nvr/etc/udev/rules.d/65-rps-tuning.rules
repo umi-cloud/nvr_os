@@ -1,0 +1,2 @@
+# 真实网卡出现或 USB 网卡热复位后自动配置 RPS/RFS，避免慢枚举错过 rps-tuning.service
+ACTION=="add", SUBSYSTEM=="net", KERNEL!="lo|docker*|veth*|br-*", RUN+="/usr/local/sbin/rps-tuning %k"
