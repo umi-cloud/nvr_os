@@ -36,6 +36,16 @@ SyslogIdentifier=vsync
 NoNewPrivileges=yes
 LimitNOFILE=8192
 
+# 低优先级与 CPU 软限流:满载压测发现 vsync 每 30-60s 突发占单核 38-99%,
+# 压平周期毛刺以优先保障 nvr-edge 与 sidecar。当前内核启用 cgroup v1
+# (systemd.unified_cgroup_hierarchy=0),使用 cgroup v1 实际生效的 CPUShares
+# (默认 1024,200 约 20% 相对权重)与 CPUQuota(CFS 带宽上限)
+Nice=10
+CPUShares=200
+CPUQuota=35%
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
 ProtectSystem=full
 ProtectHome=yes
 # userdata:工作目录(含运行体自更新写入的 .new/.backup)与 logs/
