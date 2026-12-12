@@ -1,6 +1,6 @@
 # nvr-os
 
-RK3566 与 RV1126B 系列 NVR / IPC 板型 Linux SDK：kernel 6.1 + Debian 12 bookworm headless。
+RK3566 与 RV1126B 系列 NVR 板型 Linux SDK：kernel 6.1 + Debian 12 bookworm headless。
 
 项目文档统一见 [nvr-contracts](../nvr-contracts/docs/nvr-os/README.md)。本仓执行约定见 [CLAUDE.md](CLAUDE.md)。
 
@@ -100,5 +100,4 @@ OTA_KEY_ID=r1 \
 | `rk3566-nvr-ddr3-sata-v1.0` | `rk3566-nvr-ddr3-sata-v1.0` | `rk3566-sata` | RK3566，DDR3 780 MHz（CK 压摆率 31），双网口（GMAC1 + RTL8152），原生 SATA2，RK809-5 + HYM8563 | 已真机验证（单槽；A/B OTA 待切） |
 | `rk3566-nvr-ddr3-sata-xml-v1.0` | `rk3566-nvr-ddr3-sata-xml-v1.0` | `rk3566-xml` | RK3566 C032 板，VCCIO6 3.3V、I2C TCS4525 CPU 调压、GMAC1 M0 + SR9900 USB 网口 | 依原理图建档，真机待验 |
 | `rk3566-nvr-ddr3-v1.0` | `rk3566-nvr-ddr3-v1.0` | — | RK3566 无 SATA 板，单千兆网口，无 PMIC / RTC | 已真机验证 |
-| `rv1126b-ipc-v1.0` | `rv1126b-ipc-v1.0` | — | RV1126B IPC V1.0，内置百兆网口，GC4693 摄像头待驱动 | 依 PCB 网表建档，真机未验 |
 | `rv1126b-evb1-v10` | `rv1126b-evb1-v10` | — | RV1126B 官方 EVB 标准配置 | 仅打通构建链 |

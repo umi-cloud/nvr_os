@@ -452,7 +452,6 @@ dtb-$(CONFIG_ARCH_ROCKCHIP) += rv1126b-evb1-v12-4x-cam.dtb
 dtb-$(CONFIG_ARCH_ROCKCHIP) += rv1126b-evb1-v12-5x-cam.dtb
 dtb-$(CONFIG_ARCH_ROCKCHIP) += rv1126b-evb2-v10.dtb
 dtb-$(CONFIG_ARCH_ROCKCHIP) += rv1126b-nvr-sata-v1.0.dtb
-dtb-$(CONFIG_ARCH_ROCKCHIP) += rv1126b-ipc-v1.0.dtb
 dtb-$(CONFIG_ARCH_ROCKCHIP) += rv1126b-evb2-v10-dv.dtb
 dtb-$(CONFIG_ARCH_ROCKCHIP) += rv1126b-evb2-v10-mcu-k350c4516t.dtb
 dtb-$(CONFIG_ARCH_ROCKCHIP) += rv1126b-evb2-v10-rgb-Q7050ITH2641AA1T.dtb
