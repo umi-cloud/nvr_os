@@ -5,12 +5,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-// Header 严格对齐 factory-test-pc-v3.md §4 的 14 个台账字段。
+// Header 严格对齐 factory-test-pc-v3.md §3.2 的 17 个台账字段。
 var Header = []string{
 	"timestamp_utc",
 	"station",
@@ -23,6 +24,9 @@ var Header = []string{
 	"cert_expires_at",
 	"stage_before",
 	"stage_after",
+	"pcba_summary",
+	"aging_minutes",
+	"aging_max_temp_c",
 	"result",
 	"error_message",
 	"operator",
@@ -41,6 +45,9 @@ type Record struct {
 	CertExpiresAt string
 	StageBefore   string
 	StageAfter    string
+	PCBASummary   string
+	AgingMinutes  int
+	AgingMaxTempC int
 	Result        string
 	ErrorMessage  string
 	Operator      string
@@ -69,6 +76,7 @@ func (w *Writer) Append(rec Record, secretTokens ...string) (string, error) {
 	for _, tok := range secretTokens {
 		if tok = strings.TrimSpace(tok); tok != "" {
 			rec.ErrorMessage = strings.ReplaceAll(rec.ErrorMessage, tok, "[REDACTED]")
+			rec.PCBASummary = strings.ReplaceAll(rec.PCBASummary, tok, "[REDACTED]")
 		}
 	}
 
@@ -97,6 +105,14 @@ func (w *Writer) Append(rec Record, secretTokens ...string) (string, error) {
 			return "", fmt.Errorf("写入台账表头失败: %w", err)
 		}
 	}
+	agingMin := ""
+	if rec.AgingMinutes > 0 {
+		agingMin = strconv.Itoa(rec.AgingMinutes)
+	}
+	agingMaxT := ""
+	if rec.AgingMaxTempC > 0 {
+		agingMaxT = strconv.Itoa(rec.AgingMaxTempC)
+	}
 	row := []string{
 		rec.TimestampUTC,
 		rec.Station,
@@ -109,6 +125,9 @@ func (w *Writer) Append(rec Record, secretTokens ...string) (string, error) {
 		rec.CertExpiresAt,
 		rec.StageBefore,
 		rec.StageAfter,
+		rec.PCBASummary,
+		agingMin,
+		agingMaxT,
 		rec.Result,
 		rec.ErrorMessage,
 		rec.Operator,

@@ -314,6 +314,28 @@ aging_fail_show() {
 	return 0
 }
 
+# 原子写入实时老化遥测 JSON,供 factory-agent GET /api/v1/status 读取
+aging_write_progress() {
+	local st=$1 el=$2 dur=$3 temp=$4 max=$5 fail_reason=${6:-} finished=${7:-}
+	local loads= i r lst lmsg
+	for i in ddr1 ddr2 ddr3 npu venc; do
+		r=$(cat "$AG/$i.rounds" 2>/dev/null || echo 0)
+		[[ "$r" =~ ^[0-9]+$ ]] || r=0
+		if [ -f "$AG/$i.fail" ]; then
+			lst=fail
+			lmsg=$(cat "$AG/$i.fail" 2>/dev/null || true)
+		else
+			lst=$([ "$st" = pass ] && echo pass || echo running)
+			lmsg=
+		fi
+		loads="$loads${loads:+,}{\"name\":\"$i\",\"rounds\":$r,\"status\":\"$lst\",\"message\":\"$(json_esc "$lmsg")\"}"
+	done
+	printf '{"status":"%s","elapsed_s":%d,"target_s":%d,"temp_c":%d,"max_temp_c":%d,"limit_temp_c":%d,"loads":[%s],"fail_reason":"%s","finished_at":"%s"}\n' \
+		"$st" "$el" "$dur" "$temp" "$max" "$AGING_THERMAL_MAX_C" "$loads" \
+		"$(json_esc "$fail_reason")" "$(json_esc "$finished")" > "$FACTORY_RUN/aging-progress.json.tmp" &&
+		mv -f "$FACTORY_RUN/aging-progress.json.tmp" "$FACTORY_RUN/aging-progress.json"
+}
+
 aging_run() {
 	local dur=$((AGING_MINUTES * 60)) t0 el=0 temp max=0 fail= pids= p sn i r clock
 	local -A load_pid=()
@@ -370,6 +392,7 @@ aging_run() {
 			fi
 		done
 		echo "thermal|$([ "$fail" != "thermal sensor unreadable" ] && [ "$temp" -lt "$AGING_THERMAL_MAX_C" ] && echo OK || echo FAIL)||now ${temp}C, max ${max}C, limit ${AGING_THERMAL_MAX_C}C" >> $SCREEN
+		aging_write_progress running "$el" "$dur" "$temp" "$max" "$fail"
 		[ -n "$fail" ] || [ $el -ge $dur ] && break
 		draw 44 "AGING  $(printf '%02d:%02d / %02d:00' $((el / 60)) $((el % 60)) $AGING_MINUTES)   SN=$sn" \
 			"do not power off - aging restarts from zero after power loss"
@@ -396,6 +419,7 @@ aging_run() {
 	done
 	clock=$(printf '%02d:%02d' $((el / 60)) $((el % 60)))
 	if [ -n "$fail" ]; then
+		aging_write_progress fail "$el" "$dur" "$temp" "$max" "$fail" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 		printf '{"aging":"FAIL","reason":"%s","seconds":%d,"max_temp":%d}\n' "$(json_esc "$fail")" $el $max > $FACTORY_RUN/aging.json
 		# 第 1 行原因,第 2 行时间与温度,其后是出错那一路的现场:memtester 的 FAILURE 行(地址与数据),
 		# 其他负载取最后几行输出。memtester 进度用退格覆盖,先把退格、回车换成换行再取
@@ -415,6 +439,7 @@ aging_run() {
 		echo "aging FAIL after ${el}s: $fail"
 		return 1
 	fi
+	aging_write_progress pass "$el" "$dur" "$temp" "$max" "" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	printf '{"aging":"PASS","seconds":%d,"max_temp":%d,"time":"%s"}\n' $el $max "$(date -Iseconds)" > $FACTORY_RUN/aging.json
 	cp $FACTORY_RUN/aging.json $AGING_RESULT
 	stage_set aging-pass || { led fail; draw 41 "AGING DONE but stage write failed" "send to repair"; return 1; }

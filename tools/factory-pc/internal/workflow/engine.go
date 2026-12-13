@@ -28,9 +28,13 @@ type BoardSnapshot struct {
 	Stage        string            `json:"stage"`
 	SN           string            `json:"sn"`
 	BootNonce    string            `json:"boot_nonce"`
+	Device       proto.DeviceInfo  `json:"device"`
 	ClockSynced  bool              `json:"clock_synced"`
 	ClockNote    string            `json:"clock_note,omitempty"`
 	Result       board.TestSummary `json:"result"`
+	Aging        proto.AgingStatus `json:"aging"`
+	QCFail       string            `json:"qc_fail,omitempty"`
+	RecentLog    string            `json:"recent_log,omitempty"`
 	CertVerified bool              `json:"cert_verified"`
 	CertNote     string            `json:"cert_note,omitempty"`
 	AgingScreen  string            `json:"aging_screen,omitempty"`
@@ -106,6 +110,10 @@ func (e *Engine) Inspect(ctx context.Context, ip string) (BoardSnapshot, error) 
 	snap.Stage = st.Stage
 	snap.SN = st.SN
 	snap.BootNonce = st.BootNonce
+	snap.Device = st.Device
+	snap.Aging = st.Aging
+	snap.QCFail = st.QCFail
+	snap.RecentLog = st.RecentLog
 	snap.CertVerified = st.CertVerified
 	snap.CertNote = st.CertNote
 	snap.AgingFail = st.AgingFail
@@ -169,6 +177,7 @@ func (e *Engine) ProvisionAndSign(ctx context.Context, snap BoardSnapshot, req P
 			MAC2:         req.MAC2,
 			StageBefore:  stageLabel(snap.Stage),
 			StageAfter:   stageLabel(res.StageAfter),
+			PCBASummary:  FormatPCBASummary(snap.Result),
 			Result:       "FAIL",
 			ErrorMessage: err.Error(),
 			Operator:     req.Operator,
@@ -244,6 +253,7 @@ func (e *Engine) ProvisionAndSign(ctx context.Context, snap BoardSnapshot, req P
 		CertExpiresAt: res.CertExpiresAt,
 		StageBefore:   stageLabel(snap.Stage),
 		StageAfter:    res.StageAfter,
+		PCBASummary:   FormatPCBASummary(snap.Result),
 		Result:        "PASS",
 		Operator:      req.Operator,
 	}, req.Token)
@@ -341,8 +351,70 @@ func (e *Engine) Finish(ctx context.Context, snap BoardSnapshot, req FinishReque
 	return e.appendLedger(ledger.Record{
 		Station: "finish", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
 		DeviceSN: snap.SN, StageBefore: "aging-pass", StageAfter: "shipped",
+		AgingMinutes: snap.Aging.ElapsedS / 60, AgingMaxTempC: snap.Aging.MaxTempC,
 		Result: "PASS", Operator: req.Operator,
 	}), nil
+}
+
+// FormatPCBASummary 生成精简的 PCBA 汇总串供 CSV 台账记录。
+func FormatPCBASummary(res board.TestSummary) string {
+	if len(res.Items) == 0 {
+		return res.Status
+	}
+	passed := 0
+	var failed []string
+	for _, it := range res.Items {
+		if it.Pass && !it.Skip {
+			passed++
+		} else if !it.Pass {
+			failed = append(failed, it.Item)
+		}
+	}
+	if len(failed) > 0 {
+		return fmt.Sprintf("FAIL(%d/%d):%s", passed, len(res.Items), strings.Join(failed, ";"))
+	}
+	return fmt.Sprintf("%d/%d PASS", passed, len(res.Items))
+}
+
+// FormatReportText 生成面向现场排障与归档的单板纯文本报告（绝不含任何令牌）。
+func FormatReportText(snap BoardSnapshot) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "=== UMI 单板产测与老化报告 ===\n")
+	fmt.Fprintf(&b, "时间(UTC): %s\n", snap.UpdatedAtUTC)
+	fmt.Fprintf(&b, "IP: %s | 板型: %s (%s) | 阶段: %s | SN: %s\n",
+		snap.IP, snap.Profile.Board, snap.Profile.OSFamily, stageLabel(snap.Stage), snap.SN)
+	fmt.Fprintf(&b, "固件: %s | 槽位: %s | 内核: %s | 内存: %d MB | 温度: %d C | 运行: %d s\n",
+		snap.Device.FWVersion, snap.Device.Slot, snap.Device.Kernel, snap.Device.MemTotalMB, snap.Device.TempC, snap.Device.UptimeS)
+	if len(snap.Device.MACs) > 0 {
+		fmt.Fprintf(&b, "网口 MAC: %s\n", strings.Join(snap.Device.MACs, ", "))
+	}
+	fmt.Fprintf(&b, "\n--- PCBA 单项测试 (%s) ---\n", FormatPCBASummary(snap.Result))
+	for _, it := range snap.Result.Items {
+		st := "OK"
+		if it.Skip {
+			st = "SKIP"
+		} else if !it.Pass {
+			st = "FAIL"
+		}
+		fmt.Fprintf(&b, "  %-4s %-10s %3ds  %s\n", st, it.Item, it.Sec, it.Msg)
+	}
+	fmt.Fprintf(&b, "\n--- 老化遥测与结论 ---\n")
+	fmt.Fprintf(&b, "状态: %s | 时长: %d/%d min | 温度: 当前 %d C / 峰值 %d C / 红线 %d C\n",
+		snap.Aging.Status, snap.Aging.ElapsedS/60, snap.Aging.TargetS/60,
+		snap.Aging.TempC, snap.Aging.MaxTempC, snap.Aging.LimitTempC)
+	for _, l := range snap.Aging.Loads {
+		fmt.Fprintf(&b, "  负载 %-6s status=%-7s rounds=%d %s\n", l.Name, l.Status, l.Rounds, l.Message)
+	}
+	if snap.Aging.FailReason != "" {
+		fmt.Fprintf(&b, "老化失败原因: %s\n", snap.Aging.FailReason)
+	}
+	if snap.QCFail != "" {
+		fmt.Fprintf(&b, "\n--- QC 失败记录 ---\n%s\n", snap.QCFail)
+	}
+	if snap.RecentLog != "" {
+		fmt.Fprintf(&b, "\n--- 最近产测日志 ---\n%s\n", snap.RecentLog)
+	}
+	return b.String()
 }
 
 func (e *Engine) appendLedger(rec ledger.Record, secretTokens ...string) string {

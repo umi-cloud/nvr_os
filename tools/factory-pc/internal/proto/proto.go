@@ -24,6 +24,38 @@ type ErrorResponse struct {
 	Message string `json:"message"`
 }
 
+// DeviceInfo 为主板硬件与系统基础信息。
+type DeviceInfo struct {
+	Kernel     string   `json:"kernel,omitempty"`
+	FWVersion  string   `json:"fw_version,omitempty"`
+	Slot       string   `json:"slot,omitempty"`
+	UptimeS    int64    `json:"uptime_s"`
+	TempC      int      `json:"temp_c"`
+	MemTotalMB int      `json:"mem_total_mb"`
+	MACs       []string `json:"macs,omitempty"`
+}
+
+// AgingLoad 为单路老化负载状态（ddr1/ddr2/ddr3/npu/venc）。
+type AgingLoad struct {
+	Name    string `json:"name"`
+	Rounds  int    `json:"rounds"`
+	Status  string `json:"status"` // running / pass / fail
+	Message string `json:"message,omitempty"`
+}
+
+// AgingStatus 为统一老化遥测与结论结构（兼容 nvr-os 与 ipc-os）。
+type AgingStatus struct {
+	Status     string      `json:"status"` // idle / running / pass / fail
+	ElapsedS   int         `json:"elapsed_s"`
+	TargetS    int         `json:"target_s"`
+	TempC      int         `json:"temp_c"`
+	MaxTempC   int         `json:"max_temp_c"`
+	LimitTempC int         `json:"limit_temp_c"`
+	Loads      []AgingLoad `json:"loads,omitempty"`
+	FailReason string      `json:"fail_reason,omitempty"`
+	FinishedAt string      `json:"finished_at,omitempty"`
+}
+
 // StatusResponse 对应 GET /api/v1/status。
 type StatusResponse struct {
 	OK           bool               `json:"ok"`
@@ -34,13 +66,17 @@ type StatusResponse struct {
 	SN           string             `json:"sn"`
 	BootNonce    string             `json:"boot_nonce"`
 	UTCTime      string             `json:"utc_time"`
+	Device       DeviceInfo         `json:"device"`
 	FullPass     bool               `json:"full_pass"`
 	Overall      string             `json:"overall"`
 	Items        []board.ItemResult `json:"items"`
+	Aging        AgingStatus        `json:"aging"`
 	QCRequired   bool               `json:"qc_required"`
+	QCFail       string             `json:"qc_fail,omitempty"`
 	AgingFail    string             `json:"aging_fail,omitempty"`
 	AgingScreen  string             `json:"aging_screen,omitempty"`
 	AgingSummary string             `json:"aging_summary,omitempty"`
+	RecentLog    string             `json:"recent_log,omitempty"`
 	CertVerified bool               `json:"cert_verified"`
 	CertNote     string             `json:"cert_note,omitempty"`
 }

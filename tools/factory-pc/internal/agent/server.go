@@ -186,10 +186,14 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		SN:         sn,
 		BootNonce:  s.bootNonce,
 		UTCTime:    s.nowFn().UTC().Format(time.RFC3339),
+		Device:     s.collectDeviceInfo(),
 		FullPass:   summary.FullPass,
 		Overall:    summary.Status,
 		Items:      summary.Items,
+		Aging:      s.collectAgingStatus(stage),
 		QCRequired: prof.OSFamily == "ipc-os",
+		QCFail:     s.readTrimmed(DefaultQCFailFile),
+		RecentLog:  s.readRecentLog(),
 	}
 
 	switch stage {

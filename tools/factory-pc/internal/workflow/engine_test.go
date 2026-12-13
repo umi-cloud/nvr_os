@@ -281,8 +281,12 @@ func TestEndToEndPlanBProvisionIdempotentAnd409Guards(t *testing.T) {
 		t.Fatal("SECURITY VIOLATION: token leaked into CSV")
 	}
 	rows, err := csv.NewReader(strings.NewReader(string(rawCSV))).ReadAll()
-	if err != nil || len(rows) != 3 || len(rows[0]) != 14 {
+	if err != nil || len(rows) != 3 || len(rows[0]) != 17 {
 		t.Fatalf("unexpected CSV rows=%d cols=%d err=%v", len(rows), len(rows[0]), err)
+	}
+	// 验证新增的 pcba_summary 列已写入
+	if rows[0][11] != "pcba_summary" || rows[0][12] != "aging_minutes" || rows[0][13] != "aging_max_temp_c" {
+		t.Fatalf("unexpected extended CSV headers: %v", rows[0][11:14])
 	}
 }
 
