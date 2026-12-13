@@ -208,6 +208,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 				resp.CertNote = firstNonEmpty(serr, out, verr.Error())
 			}
 		}
+		if stage == "pcba-pass" {
+			// 真实 vendor_storage 在老化中与老化失败后 stage 均为 pcba-pass，必须同步读取老化失败/屏幕现场
+			resp.AgingFail = s.readTrimmed(DefaultAgingFailFile)
+			resp.AgingScreen = s.readTrimmed(DefaultAgingScrFile)
+		}
 		if stage == "aging-pass" {
 			resp.AgingSummary = s.readTrimmed(DefaultAgingJSONFile)
 		}

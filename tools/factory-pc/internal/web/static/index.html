@@ -336,15 +336,25 @@ function render() {
       failed ? "老化失败 — 请送修" : `老化运行中（${Math.floor((ag.elapsed_s||0)/60)}/${Math.floor((ag.target_s||0)/60)} min）`,
       failed ? (ag.fail_reason || (snap.aging_fail || "").split("\n")[0]) : `当前 ${ag.temp_c||0}°C / 峰值 ${ag.max_temp_c||0}°C（禁止写号与出货）`, meta);
   } else if (snap.stage === "pcba-pass") {
-    setBanner(snap.cert_verified ? "green" : "amber",
-      snap.cert_verified ? "已写号发证 — 请断电进老化" : "已写号但证书缺失/未通过校验",
-      `SN=${snap.sn || "-"}`, meta);
-    document.getElementById("pcbaPassPanel").style.display = "";
-    const ci = document.getElementById("certCheckInfo");
-    ci.className = "msg " + (snap.cert_verified ? "ok" : "err");
-    ci.textContent = snap.cert_note || (snap.cert_verified ? "证书校验通过" : "证书校验失败");
-    document.getElementById("btnResign").style.display = snap.cert_verified ? "none" : "";
-    document.getElementById("btnResign").disabled = !!state.busy;
+    // 真实板端在老化中与老化失败时 stage 均为 pcba-pass，按 失败 > 老化中 > 待进老化 优先级展示
+    const ag = snap.aging || {};
+    if (ag.status === "fail" || !!snap.aging_fail) {
+      setBanner("red", "老化失败 — 请送修",
+        ag.fail_reason || (snap.aging_fail || "").split("\n")[0] || "请导出报告排查老化失败原因", meta);
+    } else if (ag.status === "running") {
+      setBanner("amber", `老化运行中（${Math.floor((ag.elapsed_s||0)/60)}/${Math.floor((ag.target_s||0)/60)} min）`,
+        `当前 ${ag.temp_c||0}°C / 峰值 ${ag.max_temp_c||0}°C（禁止写号与出货）`, meta);
+    } else {
+      setBanner(snap.cert_verified ? "green" : "amber",
+        snap.cert_verified ? "已写号发证 — 请断电进老化" : "已写号但证书缺失/未通过校验",
+        `SN=${snap.sn || "-"}`, meta);
+      document.getElementById("pcbaPassPanel").style.display = "";
+      const ci = document.getElementById("certCheckInfo");
+      ci.className = "msg " + (snap.cert_verified ? "ok" : "err");
+      ci.textContent = snap.cert_note || (snap.cert_verified ? "证书校验通过" : "证书校验失败");
+      document.getElementById("btnResign").style.display = snap.cert_verified ? "none" : "";
+      document.getElementById("btnResign").disabled = !!state.busy;
+    }
   } else {
     document.getElementById("pcbaPanel").style.display = "";
     const res = snap.result || {};

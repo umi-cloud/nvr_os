@@ -524,17 +524,22 @@ cmd_auto() {
 		fi
 		;;
 	finish)
-		# 组装后上电:不快检、不扫码,直接收尾(2026-10-21 产线定)
+		# 组装后上电:默认 FACTORY_AUTO_FINISH=1 自动 3 秒免 PC 出货;设为 0 时等待 PC 工装触发 finish
 		led pass
 		: > "$SCREEN"
-		draw 42 "FINISHING   SN=$(sn_get)" \
-			"factory flow complete - rebooting into normal mode   $(tr -d '{}"' < $AGING_RESULT 2>/dev/null | tr ',' ' ')"
-		sleep 3
-		if ! cmd_finish --reboot 2>"$FACTORY_RUN/finish.err"; then
-			cat "$FACTORY_RUN/finish.err" >&2
-			led fail
-			draw 41 "FINISH FAILED   SN=$(sn_get)" \
-				"$(head -1 "$FACTORY_RUN/finish.err" | tr -cd '[:print:]' | cut -c1-80) - send to repair"
+		if [ "${FACTORY_AUTO_FINISH:-1}" = 1 ]; then
+			draw 42 "FINISHING   SN=$(sn_get)" \
+				"factory flow complete - rebooting into normal mode   $(tr -d '{}"' < $AGING_RESULT 2>/dev/null | tr ',' ' ')"
+			sleep 3
+			if ! cmd_finish --reboot 2>"$FACTORY_RUN/finish.err"; then
+				cat "$FACTORY_RUN/finish.err" >&2
+				led fail
+				draw 41 "FINISH FAILED   SN=$(sn_get)" \
+					"$(head -1 "$FACTORY_RUN/finish.err" | tr -cd '[:print:]' | cut -c1-80) - send to repair"
+			fi
+		else
+			draw 42 "AGING PASS   SN=$(sn_get)" \
+				"waiting for PC tool to trigger finish   $(tr -d '{}"' < $AGING_RESULT 2>/dev/null | tr ',' ' ')"
 		fi
 		;;
 	novendor)
@@ -767,36 +772,54 @@ cmd_provision() {
 }
 
 cmd_finish() {
-	local st sn
-	mountpoint -q /userdata || { echo "/userdata is not mounted" >&2; return 1; }
-	st=$(stage_get)
-	[ "$st" = aging-pass ] || { echo "stage is ${st:-<empty>}, finish requires aging-pass" >&2; return 1; }
-	# 强制证书门禁(security-pki-v3.md §1.3.1):置 shipped 前核验当前槽证书、OP-TEE 私钥、CA 链与 SN 一致
-	if [ "${FACTORY_CERT_REQUIRED:-1}" = 1 ]; then
+	local action=${1:-}
+	mkdir -p "$FACTORY_RUN"
+	(
+		flock -n 9 || { echo "finish already in progress" >&2; exit 1; }
+		local st sn f
+		mountpoint -q /userdata || { echo "/userdata is not mounted" >&2; exit 1; }
+		st=$(stage_get)
+		[ "$st" = aging-pass ] || { echo "stage is ${st:-<empty>}, finish requires aging-pass" >&2; exit 1; }
 		sn=$(sn_get)
-		if ! cmd_cert_verify "$sn" >/dev/null; then
-			echo "CERT VERIFY FAILED for SN=${sn:-<empty>}; refusing to finish" >&2
-			return 1
+		# 强制证书门禁(security-pki-v3.md §1.3.1):清理前先核验当前槽证书、OP-TEE 私钥、CA 链与 SN 一致
+		if [ "${FACTORY_CERT_REQUIRED:-1}" = 1 ]; then
+			if ! cmd_cert_verify "$sn" >/dev/null; then
+				echo "CERT VERIFY FAILED for SN=${sn:-<empty>}; refusing to finish" >&2
+				exit 1
+			fi
 		fi
-	fi
-	# 清现场(含临时 factory_token,严禁删 /userdata/nvr/certs/ 与 OP-TEE 安全存储):
-	# 先清后改阶段,任一关键清理失败保留 aging-pass 并阻断出厂;journalctl 仅告警不阻断
-	rm -f /userdata/.factory-ctl-* /etc/nvr/factory-token /root/.bash_history ||
-		{ echo "failed to remove factory temp files" >&2; return 1; }
-	[ ! -e "$FACTORY_TOKEN_FILE" ] && [ ! -e /etc/nvr/factory-token ] ||
-		{ echo "factory token file still exists after cleanup" >&2; return 1; }
-	journalctl --rotate >/dev/null 2>&1 || echo "warn: journalctl --rotate failed" >&2
-	journalctl --vacuum-time=1s >/dev/null 2>&1 || echo "warn: journalctl --vacuum-time failed" >&2
-	# 每台设备唯一的身份,下次开机重新生成(与镜像构建期的处理一致,见 mk-rootfs-bookworm.sh)
-	: > /etc/machine-id || { echo "failed to clear /etc/machine-id" >&2; return 1; }
-	rm -f /etc/ssh/ssh_host_* || { echo "failed to remove ssh host keys" >&2; return 1; }
-	# 置 shipped 前停掉受限产测代理并清理 PID 文件,确保外场设备零监听端口
-	agent_stop
-	stage_set shipped || return 1
-	sync
-	echo "finished, stage -> shipped"
-	journalctl --sync 2>/dev/null
-	case "${1:-}" in
+		# 1-3. 全面清理产测临时目录/文件、令牌与返修测试残留业务脏数据
+		# 红线:严禁删除 /userdata/nvr/certs/、/userdata/nvr/secrets/pki/、/root/.ssh/authorized_keys 与 OP-TEE 安全存储
+		rm -rf /tmp/factory-* || { echo "failed to remove /tmp/factory-*" >&2; exit 1; }
+		rm -f /userdata/.factory-ctl-* /etc/nvr/factory-token /root/.bash_history /root/.ash_history ||
+			{ echo "failed to remove factory temp files" >&2; exit 1; }
+		for f in /userdata/.factory-ctl-* "$FACTORY_TOKEN_FILE" /etc/nvr/factory-token; do
+			[ ! -e "$f" ] || { echo "factory residual still exists after cleanup: $f" >&2; exit 1; }
+		done
+		rm -rf /userdata/nvr/config/nvr.db* /userdata/nvr/config/config-snapshot.json \
+			/userdata/nvr/cache/* /userdata/nvr/logs/* /vcache/recordings/* ||
+			{ echo "failed to clean test/repair business data" >&2; exit 1; }
+		# 4. 清理日志、machine-id 与 SSH 主机密钥(保留 /root/.ssh/authorized_keys 运维公钥不动)
+		journalctl --rotate >/dev/null 2>&1 || echo "warn: journalctl --rotate failed" >&2
+		journalctl --vacuum-time=1s >/dev/null 2>&1 || echo "warn: journalctl --vacuum-time failed" >&2
+		: > /etc/machine-id || { echo "failed to clear /etc/machine-id" >&2; exit 1; }
+		rm -f /etc/ssh/ssh_host_* || { echo "failed to remove ssh host keys" >&2; exit 1; }
+		# 5. 清理后再做一次双保险证书校验,确认清理未误伤证书与 OP-TEE 私钥
+		if [ "${FACTORY_CERT_REQUIRED:-1}" = 1 ]; then
+			if ! cmd_cert_verify "$sn" >/dev/null; then
+				echo "POST-CLEANUP CERT VERIFY FAILED for SN=${sn:-<empty>}; refusing to finish" >&2
+				exit 1
+			fi
+		fi
+		# 6. 停掉受限产测代理、置 shipped、落盘并清除 ACTIVE 锁标志
+		agent_stop
+		stage_set shipped || exit 1
+		sync
+		rm -f "$ACTIVE"
+		echo "finished, stage -> shipped"
+		journalctl --sync 2>/dev/null
+	) 9>"$FACTORY_RUN/finish.lock" || return 1
+	case "$action" in
 	--no-poweroff) ;;
 	--reboot) systemctl reboot ;;
 	*) systemctl poweroff ;;

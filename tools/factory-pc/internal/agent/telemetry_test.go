@@ -1,8 +1,16 @@
 package agent
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
+	"time"
+
+	"umi-factory-pc/internal/proto"
 )
 
 func TestParsePersistedAgingJSONDualOS(t *testing.T) {
@@ -54,5 +62,55 @@ func TestCollectAgingProgressAndDeviceTelemetry(t *testing.T) {
 	}
 	if logOut := srv.readRecentLog(); logOut != "line1\nline2\nline3" {
 		t.Fatalf("unexpected recent_log: %q", logOut)
+	}
+}
+
+type stubExec struct {
+	stage string
+	sn    string
+}
+
+func (s stubExec) Run(_ context.Context, _ string, args ...string) (string, string, error) {
+	if len(args) > 0 && args[0] == "stage" {
+		return s.stage + "\n", "", nil
+	}
+	if len(args) > 0 && args[0] == "cert-verify" {
+		return "ok\n", "", nil
+	}
+	return "", "", nil
+}
+
+func TestPCBAPassAgingFailStatus(t *testing.T) {
+	files := map[string]string{
+		DefaultBoardFile:     "rv1126b-sata\n",
+		DefaultDTSerialFile:  "UMI0000000000074",
+		DefaultAgingFailFile: "ddr1 FAILURE in round 2\nat 18:10 of 120:00, max 72C\n",
+		DefaultAgingScrFile:  "ddr1|FAIL||FAILURE in round 2\n",
+	}
+	srv, err := NewServer(Options{
+		Exec: stubExec{stage: "pcba-pass", sn: "UMI0000000000074"},
+		ReadFile: func(p string) ([]byte, error) {
+			if v, ok := files[p]; ok {
+				return []byte(v), nil
+			}
+			return nil, os.ErrNotExist
+		},
+		Now: func() time.Time { return time.Date(2026, 12, 13, 6, 45, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, proto.PathStatus, nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var got proto.StatusResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode status failed: %v", err)
+	}
+	if got.Stage != "pcba-pass" || got.Aging.Status != "fail" || !strings.Contains(got.AgingFail, "ddr1 FAILURE in round 2") {
+		t.Fatalf("F1 failed: stage=%q aging=%+v aging_fail=%q", got.Stage, got.Aging, got.AgingFail)
 	}
 }

@@ -151,7 +151,7 @@ func (s *Server) collectAgingStatus(stage string) proto.AgingStatus {
 		}
 	}
 
-	if stage == "aging" {
+	if stage == "aging" || (stage == "pcba-pass" && s.readTrimmed("/run/factory-ctl/mode") == "aging") {
 		return proto.AgingStatus{Status: "running"}
 	}
 	if stage == "aging-pass" {
