@@ -797,8 +797,11 @@ cmd_finish() {
 			[ ! -e "$f" ] || { echo "factory residual still exists after cleanup: $f" >&2; exit 1; }
 		done
 		rm -rf /userdata/nvr/config/nvr.db* /userdata/nvr/config/config-snapshot.json \
-			/userdata/nvr/cache/* /userdata/nvr/logs/* /vcache/recordings/* ||
+			/userdata/nvr/cache/* /userdata/nvr/logs/* ||
 			{ echo "failed to clean test/repair business data" >&2; exit 1; }
+		if mountpoint -q /vcache; then
+			rm -rf /vcache/recordings/* || { echo "failed to clean /vcache/recordings/*" >&2; exit 1; }
+		fi
 		# 4. 清理日志、machine-id 与 SSH 主机密钥(保留 /root/.ssh/authorized_keys 运维公钥不动)
 		journalctl --rotate >/dev/null 2>&1 || echo "warn: journalctl --rotate failed" >&2
 		journalctl --vacuum-time=1s >/dev/null 2>&1 || echo "warn: journalctl --vacuum-time failed" >&2
@@ -811,10 +814,10 @@ cmd_finish() {
 				exit 1
 			fi
 		fi
-		# 6. 停掉受限产测代理、置 shipped、落盘并清除 ACTIVE 锁标志
-		agent_stop
+		# 6. 先落 shipped 并 sync,再停受限产测代理与清 ACTIVE(避免 stage_set 失败时提前杀代理导致失联)
 		stage_set shipped || exit 1
 		sync
+		agent_stop
 		rm -f "$ACTIVE"
 		echo "finished, stage -> shipped"
 		journalctl --sync 2>/dev/null
@@ -827,8 +830,17 @@ cmd_finish() {
 }
 
 cmd_stage() {
-	local st
-	[ $# = 0 ] && { st=$(stage_get); echo "${st:-<empty>}"; return 0; }
+	local st sn m1 m2
+	if [ $# = 0 ]; then
+		vendor_ready || { echo "vendor storage not ready" >&2; return 1; }
+		st=$(stage_get)
+		sn=$(sn_get)
+		m1=$(primary_mac_get)
+		m2=$(secondary_mac_get)
+		printf 'stage: %s\nsn   : %s\nmac1 : %s\nmac2 : %s\n' \
+			"${st:-<empty>}" "${sn:-<empty>}" "${m1:-<empty>}" "${m2:-<empty>}"
+		return 0
+	fi
 	[ "$1" = set ] && [ $# = 2 ] || usage
 	case "$2" in pcba | pcba-pass | aging-pass | shipped) ;; *) echo "invalid stage: $2" >&2; return 2 ;; esac
 	stage_set "$2" || return 1

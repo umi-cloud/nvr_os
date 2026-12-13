@@ -114,3 +114,61 @@ func TestPCBAPassAgingFailStatus(t *testing.T) {
 		t.Fatalf("F1 failed: stage=%q aging=%+v aging_fail=%q", got.Stage, got.Aging, got.AgingFail)
 	}
 }
+
+type multiLineStageExec struct {
+	stageOut string
+}
+
+func (m multiLineStageExec) Run(_ context.Context, _ string, args ...string) (string, string, error) {
+	if len(args) > 0 && args[0] == "stage" {
+		return m.stageOut, "", nil
+	}
+	return "", "", nil
+}
+
+// T1 回归：全新空板（vendor_storage stage/sn 均空）即使设备树有 16 位芯片序号，也绝不能被误杀拒启。
+func TestT1EmptyBoardWithDeviceTreeChipSerialAllowed(t *testing.T) {
+	files := map[string]string{
+		DefaultBoardFile:    "rv1126b-sata\n",
+		DefaultDTSerialFile: "da1e444d5dcccd01\n", // U-Boot 为全新空板生成的 16 位芯片序号
+	}
+	srv, err := NewServer(Options{
+		Exec: multiLineStageExec{stageOut: "stage: <empty>\nsn   : <empty>\nmac1 : <empty>\nmac2 : <empty>\n"},
+		ReadFile: func(p string) ([]byte, error) {
+			if v, ok := files[p]; ok {
+				return []byte(v), nil
+			}
+			return nil, os.ErrNotExist
+		},
+		Now: func() time.Time { return time.Date(2026, 12, 13, 7, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	st, sn, err := srv.CheckAllowed(context.Background())
+	if err != nil || st != "" || sn != "" {
+		t.Fatalf("T1 FAILED: empty board with DT chip serial was blocked: st=%q sn=%q err=%v", st, sn, err)
+	}
+
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, proto.PathStatus, nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("T1 status expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var got proto.StatusResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if got.SN != "" || got.Device.ChipSerial != "da1e444d5dcccd01" {
+		t.Fatalf("T1 unexpected identity: sn=%q chip_serial=%q", got.SN, got.Device.ChipSerial)
+	}
+
+	// 老开发板（空 stage + vendor_storage 真实产品 SN）仍须硬拒启
+	srvLegacy, _ := NewServer(Options{
+		Exec:     multiLineStageExec{stageOut: "stage: <empty>\nsn   : LEGACY0000000001\nmac1 : 02:aa:bb:cc:dd:01\nmac2 : <empty>\n"},
+		ReadFile: func(string) ([]byte, error) { return nil, os.ErrNotExist },
+	})
+	if _, _, err := srvLegacy.CheckAllowed(context.Background()); err != ErrShippedBlocked {
+		t.Fatalf("legacy board with real vendor SN must be blocked, got %v", err)
+	}
+}

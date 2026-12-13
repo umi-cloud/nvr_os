@@ -29,6 +29,7 @@ type DeviceInfo struct {
 	Kernel     string   `json:"kernel,omitempty"`
 	FWVersion  string   `json:"fw_version,omitempty"`
 	Slot       string   `json:"slot,omitempty"`
+	ChipSerial string   `json:"chip_serial,omitempty"`
 	UptimeS    int64    `json:"uptime_s"`
 	TempC      int      `json:"temp_c"`
 	MemTotalMB int      `json:"mem_total_mb"`

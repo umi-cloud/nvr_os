@@ -75,6 +75,16 @@ primary_mac_get() {
 	printf '%s\n' "$m1"
 }
 
+# 读厂商区第二个 MAC(板载 USB 网口 MAC2),规范为小写冒号分隔;未写过或非法时输出为空
+secondary_mac_get() {
+	local hex m2
+	hex=$(vendor_storage -r VENDOR_LAN_MAC_ID -t hex 2>/dev/null | grep -aE '^ *0000-000f:' | sed 's/^ *0000-000f: *//' | tr -d ' \r')
+	[ "${#hex}" -ge 24 ] || return 0
+	m2=$(printf '%s' "$hex" | cut -c13-24 | tr 'A-F' 'a-f' | sed 's/../&:/g; s/:$//')
+	case "$m2" in ?[13579bdf]:*) return 0 ;; esac
+	printf '%s\n' "$m2"
+}
+
 # 所有 thermal zone 的最高温度(摄氏度);未读到任何有效传感器时返回 1
 max_temp_c() {
 	local z t max= found=0

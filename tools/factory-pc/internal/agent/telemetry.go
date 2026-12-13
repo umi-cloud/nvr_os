@@ -23,7 +23,8 @@ const (
 // collectDeviceInfo 读取主板基础硬件与系统状态（内核、固件版本、槽位、运行时间、温度、内存、真实网卡 MAC）。
 func (s *Server) collectDeviceInfo() proto.DeviceInfo {
 	info := proto.DeviceInfo{
-		Kernel: s.readTrimmed("/proc/sys/kernel/osrelease"),
+		Kernel:     s.readTrimmed("/proc/sys/kernel/osrelease"),
+		ChipSerial: s.readTrimmed(DefaultDTSerialFile), // 仅作硬件芯片序号展示，绝不参与出厂 SN/拒启判断
 	}
 	info.FWVersion = s.parseFWVersion()
 	info.Slot = parseSlotFromCmdline(s.readTrimmed("/proc/cmdline"))

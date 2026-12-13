@@ -111,20 +111,32 @@ func NewServer(opts Options) (*Server, error) {
 func (s *Server) BootNonce() string { return s.bootNonce }
 
 // CheckAllowed 执行启动前与写操作前的硬锁检查：
-// stage == shipped 或（stage == "" 且已有 SN）一律硬拒。
+// 严格只认 factory-ctl stage 返回的出厂存储区真实产品 SN（严禁读取 /proc/device-tree/serial-number 芯片序号，避免误杀全新空板）。
+// stage == shipped 或（stage == "" 且出厂存储区已有真实 SN）一律硬拒。
 func (s *Server) CheckAllowed(ctx context.Context) (stage string, sn string, err error) {
+	info, err := s.readStageInfo(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	if info.Stage == "shipped" || (info.Stage == "" && info.SN != "") {
+		return info.Stage, info.SN, ErrShippedBlocked
+	}
+	return info.Stage, info.SN, nil
+}
+
+func (s *Server) readStageInfo(ctx context.Context) (board.StageInfo, error) {
 	stageOut, stderr, err := s.exec.Run(ctx, s.ctlBin, "stage")
 	if err != nil {
-		return "", "", fmt.Errorf("读取 factory-ctl stage 失败: %v %s", err, strings.TrimSpace(stderr))
+		return board.StageInfo{}, fmt.Errorf("读取 factory-ctl stage 失败: %v %s", err, strings.TrimSpace(stderr))
 	}
-	stage, sn = board.ParseStage(stageOut)
-	if sn == "" {
-		sn = s.readDeviceSN(ctx)
+	info := board.ParseStageInfo(stageOut)
+	// 兼容旧版单行 stage 输出（仅在未输出 sn 键时尝试从 factory-ctl result 摘要补读出厂 SN，绝不读设备树芯片序号）
+	if info.SN == "" && !strings.Contains(strings.ToLower(stageOut), "sn") {
+		if resOut, _, rerr := s.exec.Run(ctx, s.ctlBin, "result"); rerr == nil {
+			info.SN = board.ParseResult(resOut).SN
+		}
 	}
-	if stage == "shipped" || (stage == "" && sn != "") {
-		return stage, sn, ErrShippedBlocked
-	}
-	return stage, sn, nil
+	return info, nil
 }
 
 // Handler 返回仅包含 5 个白名单 HTTP 路由的处理器。
@@ -298,11 +310,16 @@ func (s *Server) handleProvisionCSR(w http.ResponseWriter, r *http.Request) {
 	defer s.opMu.Unlock()
 
 	ctx := r.Context()
-	curStage, curSN, err := s.CheckAllowed(ctx)
+	info, err := s.readStageInfo(ctx)
 	if err != nil {
-		writeError(w, http.StatusForbidden, "shipped", err.Error())
+		writeError(w, http.StatusInternalServerError, "stage_read_failed", err.Error())
 		return
 	}
+	if info.Stage == "shipped" || (info.Stage == "" && info.SN != "") {
+		writeError(w, http.StatusForbidden, "shipped", ErrShippedBlocked.Error())
+		return
+	}
+	curStage, curSN := info.Stage, info.SN
 	if req.ExpectedStage != curStage {
 		writeError(w, http.StatusConflict, "stage_mismatch",
 			fmt.Sprintf("主板当前阶段为 %q，与预期 %q 不一致", curStage, req.ExpectedStage))
@@ -327,7 +344,18 @@ func (s *Server) handleProvisionCSR(w http.ResponseWriter, r *http.Request) {
 					fmt.Sprintf("主板已写入 SN=%s，拒绝覆盖为不同 SN=%s", curSN, sn))
 				return
 			}
-			// 断网重扫幂等：跳过重复 provision，直接复用 OP-TEE 密钥出 CSR
+			// #3：同 SN 断网续办前必须同时核对已写 MAC 完整性（缺失或不一致立即 409 阻断转维修）
+			if info.MAC1 == "" || info.MAC1 != mac1 {
+				writeError(w, http.StatusConflict, "mac_mismatch",
+					fmt.Sprintf("主板已写 MAC1=%q 与本次扫码 %q 不一致或缺失，禁止跳过写号，请转维修处理", info.MAC1, mac1))
+				return
+			}
+			if prof.MACCount >= 2 && (info.MAC2 == "" || info.MAC2 != mac2) {
+				writeError(w, http.StatusConflict, "mac_mismatch",
+					fmt.Sprintf("主板已写 MAC2=%q 与本次扫码 %q 不一致或缺失，禁止跳过写号，请转维修处理", info.MAC2, mac2))
+				return
+			}
+			// 断网重扫幂等：SN 与全部 MAC 完全一致，跳过重复 provision 直接复用 OP-TEE 密钥出 CSR
 		} else {
 			args := []string{"provision", "--defer-pass", sn, mac1}
 			if prof.MACCount >= 2 {
@@ -341,10 +369,19 @@ func (s *Server) handleProvisionCSR(w http.ResponseWriter, r *http.Request) {
 			provisioned = true
 		}
 	case "pcba-pass":
-		// 补签态：仅允许同 SN 且当前证书缺失/校验不通过时直接复用密钥出 CSR
+		// 补签态门禁：老化运行中/老化失败或当前证书已有效时一律 409 禁止补签
+		ag := s.collectAgingStatus(curStage)
+		if ag.Status == "running" || ag.Status == "fail" || s.readTrimmed(DefaultAgingFailFile) != "" {
+			writeError(w, http.StatusConflict, "aging_active_or_failed", "主板处于老化中或老化失败态，禁止执行补签")
+			return
+		}
 		if sn == "" || curSN == "" || curSN != sn {
 			writeError(w, http.StatusConflict, "sn_mismatch",
 				fmt.Sprintf("补签 SN=%q 与主板 SN=%q 不一致", sn, curSN))
+			return
+		}
+		if _, _, verr := s.exec.Run(ctx, s.ctlBin, "cert-verify", sn); verr == nil {
+			writeError(w, http.StatusConflict, "cert_already_valid", "设备证书已存在且校验通过，无需重复补签")
 			return
 		}
 	default:
@@ -413,6 +450,13 @@ func (s *Server) handleCertInstall(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "invalid_stage",
 			fmt.Sprintf("当前阶段 %q 不允许灌入证书", curStage))
 		return
+	}
+	if curStage == "pcba-pass" {
+		ag := s.collectAgingStatus(curStage)
+		if ag.Status == "running" || ag.Status == "fail" || s.readTrimmed(DefaultAgingFailFile) != "" {
+			writeError(w, http.StatusConflict, "aging_active_or_failed", "主板处于老化中或老化失败态，禁止灌入证书")
+			return
+		}
 	}
 
 	tmpDir, err := os.MkdirTemp("", "factory-agent-*")
@@ -534,18 +578,6 @@ func (s *Server) detectProfile(ctx context.Context) board.Profile {
 	resOut, _, _ := s.exec.Run(ctx, s.ctlBin, "result")
 	summary := board.ParseResult(resOut)
 	return board.DetectProfile(summary.Board)
-}
-
-func (s *Server) readDeviceSN(ctx context.Context) string {
-	if resOut, _, err := s.exec.Run(ctx, s.ctlBin, "result"); err == nil {
-		if sn := board.ParseResult(resOut).SN; sn != "" {
-			return sn
-		}
-	}
-	if raw := s.readTrimmed(DefaultDTSerialFile); len(raw) == 16 {
-		return raw
-	}
-	return ""
 }
 
 func (s *Server) readTrimmed(path string) string {

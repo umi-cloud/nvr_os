@@ -24,10 +24,17 @@ func DetectProfile(boardRaw string) Profile {
 	return Profile{Board: b, OSFamily: "nvr-os", MACCount: 2}
 }
 
-// ParseStage 兼容 nvr-os 单行与 ipc-os 两行 `factory-ctl stage` 输出。
-//   nvr-os: "<empty>" 或 "pcba" / "pcba-pass" / "aging-pass" / "shipped"
-//   ipc-os: "stage: pcba\nsn   : UMI0000000000001"
-func ParseStage(out string) (stage string, sn string) {
+// StageInfo 为 factory-ctl stage 返回的出厂存储区真实身份字段。
+type StageInfo struct {
+	Stage string
+	SN    string
+	MAC1  string
+	MAC2  string
+}
+
+// ParseStageInfo 兼容旧单行与新多行 `factory-ctl stage` 输出（stage / sn / mac1 / mac2）。
+func ParseStageInfo(out string) StageInfo {
+	var info StageInfo
 	lines := strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n")
 	var firstNonEmpty string
 	for _, raw := range lines {
@@ -43,18 +50,34 @@ func ParseStage(out string) (stage string, sn string) {
 			val := strings.TrimSpace(line[idx+1:])
 			switch key {
 			case "stage":
-				stage = normalizeStage(val)
+				info.Stage = normalizeStage(val)
 			case "sn":
-				if val != "" && val != "<empty>" && val != "-" {
-					sn = val
-				}
+				info.SN = normalizeEmpty(val)
+			case "mac1", "mac":
+				info.MAC1 = strings.ToLower(normalizeEmpty(val))
+			case "mac2":
+				info.MAC2 = strings.ToLower(normalizeEmpty(val))
 			}
 		}
 	}
-	if stage == "" && firstNonEmpty != "" && !strings.Contains(firstNonEmpty, ":") {
-		stage = normalizeStage(firstNonEmpty)
+	if info.Stage == "" && firstNonEmpty != "" && !strings.Contains(firstNonEmpty, ":") {
+		info.Stage = normalizeStage(firstNonEmpty)
 	}
-	return stage, sn
+	return info
+}
+
+// ParseStage 兼容旧调用方，返回 stage 与 sn。
+func ParseStage(out string) (stage string, sn string) {
+	info := ParseStageInfo(out)
+	return info.Stage, info.SN
+}
+
+func normalizeEmpty(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "<empty>" || s == "(empty)" || s == "-" || s == "none" {
+		return ""
+	}
+	return s
 }
 
 func normalizeStage(s string) string {

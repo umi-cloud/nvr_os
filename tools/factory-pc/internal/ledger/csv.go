@@ -60,6 +60,27 @@ type Writer struct {
 	mu  sync.Mutex
 }
 
+// CheckWritable 在触碰主板写操作前预检台账目录可写，避免写完板端才发现磁盘不可写。
+func (w *Writer) CheckWritable() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	dir := w.Dir
+	if strings.TrimSpace(dir) == "" {
+		dir = "."
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("台账目录不可创建/不可写（%s）: %w", dir, err)
+	}
+	probe, err := os.CreateTemp(dir, ".factory-ledger-probe-*")
+	if err != nil {
+		return fmt.Errorf("台账目录不可写（%s）: %w", dir, err)
+	}
+	name := probe.Name()
+	_ = probe.Close()
+	_ = os.Remove(name)
+	return nil
+}
+
 // Append 追加一条台账；若传入 secretTokens，强制脱敏以兜底杜绝令牌泄露。
 func (w *Writer) Append(rec Record, secretTokens ...string) (string, error) {
 	w.mu.Lock()

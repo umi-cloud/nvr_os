@@ -29,6 +29,8 @@ type mockExec struct {
 	board       string
 	stage       string
 	sn          string
+	mac1        string
+	mac2        string
 	resOut      string
 	csrOut      string
 	certOK      bool
@@ -61,10 +63,7 @@ func (m *mockExec) Run(_ context.Context, name string, args ...string) (string, 
 			m.stage = args[2]
 			return "stage -> " + args[2] + "\n", "", nil
 		}
-		if strings.Contains(m.board, "-ipc") {
-			return "stage: " + stageLabel(m.stage) + "\nsn   : " + m.sn + "\n", "", nil
-		}
-		return stageLabel(m.stage) + "\n", "", nil
+		return "stage: " + stageLabel(m.stage) + "\nsn   : " + stageLabel(m.sn) + "\nmac1 : " + stageLabel(m.mac1) + "\nmac2 : " + stageLabel(m.mac2) + "\n", "", nil
 	case "result":
 		return m.resOut, "", nil
 	case "provision":
@@ -72,6 +71,12 @@ func (m *mockExec) Run(_ context.Context, name string, args ...string) (string, 
 		m.stage = "pcba"
 		if len(args) >= 3 && args[1] == "--defer-pass" {
 			m.sn = args[2]
+			if len(args) >= 4 {
+				m.mac1 = args[3]
+			}
+			if len(args) >= 5 {
+				m.mac2 = args[4]
+			}
 		}
 		m.resOut = `{"board":"` + m.board + `","stage":"pcba","sn":"` + m.sn + `","result":"PROVISIONED","full":false}`
 		return "provisioned (deferred), stage=pcba\n", "", nil
@@ -138,6 +143,7 @@ func TestShippedHardLockAndFactoryKey(t *testing.T) {
 	exLegacy := &mockExec{
 		board:  "rk3566-sata",
 		stage:  "",
+		sn:     "LEGACY0000000001",
 		resOut: `{"board":"rk3566-sata","stage":"","sn":"LEGACY0000000001","result":"PASS","full":true}`,
 	}
 	srv2, _ := agent.NewServer(agent.Options{Exec: exLegacy, ReadFile: func(string) ([]byte, error) { return nil, os.ErrNotExist }})
@@ -252,6 +258,14 @@ func TestEndToEndPlanBProvisionIdempotentAnd409Guards(t *testing.T) {
 		t.Fatalf("expected 409 on different SN overwrite, got %v", err)
 	}
 
+	// #3：同 SN 但 MAC2 不一致时必须返回 409，禁止跳过写号
+	_, err = agCli.ProvisionCSR(context.Background(), ip, proto.ProvisionCSRRequest{
+		BootNonce: agSrv.BootNonce(), ExpectedStage: "pcba", SN: sn, MAC1: "02:aa:bb:cc:dd:01", MAC2: "02:aa:bb:cc:dd:ff",
+	})
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict || apiErr.Code != "mac_mismatch" {
+		t.Fatalf("expected 409 mac_mismatch on different MAC2, got %v", err)
+	}
+
 	// 重扫同 SN 幂等重试：跳过 provision --defer-pass，复用密钥完成发证并推进至 pcba-pass
 	snap2, err := eng.Inspect(context.Background(), ip)
 	if err != nil {
@@ -329,5 +343,66 @@ func TestIPCFinishQCGateAndAsyncShutdown(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("OnFinish callback not triggered")
+	}
+}
+
+// T4 回归：台账目录不可写时预检即阻断不碰主板；板端完成后若 CSV 写盘失败，返回 NeedsReconcile=true 绝不吞错。
+func TestT4LedgerUnwritablePrecheckAndNoSwallow(t *testing.T) {
+	pcNow := time.Date(2026, 12, 13, 7, 10, 0, 0, time.UTC)
+	ex := &mockExec{
+		board:     "rv1126b-sata",
+		stage:     "",
+		boardTime: pcNow,
+		resOut:    `{"board":"rv1126b-sata","stage":"","sn":"","result":"PASS","full":true}`,
+		csrOut:    `{"device_sn":"UMI0000000000002","csr_pem":"MOCK"}`,
+	}
+	_, _, agCli, ip := startMockAgent(t, ex, "", nil)
+
+	// 1. 预检阻断：logDir 指向普通文件导致不可写 -> 直接报错且不调用板端 provision
+	badFile := filepath.Join(t.TempDir(), "not-a-dir")
+	_ = os.WriteFile(badFile, []byte("x"), 0o644)
+	engBad := &Engine{
+		Agent:  agCli,
+		PKI:    &pki.Client{URL: "http://127.0.0.1:1"},
+		Ledger: &ledger.Writer{Dir: badFile, Now: func() time.Time { return pcNow }},
+		Now:    func() time.Time { return pcNow },
+	}
+	snap, _ := engBad.Inspect(context.Background(), ip)
+	if _, err := engBad.ProvisionAndSign(context.Background(), snap, ProvisionRequest{
+		SN: "UMI0000000000002", MAC1: "02:aa:bb:cc:dd:11", MAC2: "02:aa:bb:cc:dd:12", Token: "tok",
+	}); err == nil {
+		t.Fatal("T4 precheck should block unwritable log_dir")
+	}
+	if ex.stage != "" {
+		t.Fatalf("T4 board must NOT be touched when log_dir is unwritable, stage=%q", ex.stage)
+	}
+
+	// 2. 板端已完成但落盘时失败：在 PKI 回调中把目标 CSV 路径替换成目录使 Append 失败，验证 NeedsReconcile=true
+	logDir := t.TempDir()
+	csvTarget := filepath.Join(logDir, "factory-log-20261213.csv")
+	pkiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = os.MkdirAll(csvTarget, 0o755) // 制造写盘失败
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(pki.IssuedCertificate{
+			CertificatePEM: "-----BEGIN CERTIFICATE-----\nOK\n-----END CERTIFICATE-----\n",
+			CertificateSN:  "SN99",
+		})
+	}))
+	defer pkiSrv.Close()
+
+	eng := &Engine{
+		Agent:  agCli,
+		PKI:    &pki.Client{URL: pkiSrv.URL, HTTPClient: pkiSrv.Client()},
+		Ledger: &ledger.Writer{Dir: logDir, Now: func() time.Time { return pcNow }},
+		Now:    func() time.Time { return pcNow },
+	}
+	res, err := eng.ProvisionAndSign(context.Background(), snap, ProvisionRequest{
+		SN: "UMI0000000000002", MAC1: "02:aa:bb:cc:dd:11", MAC2: "02:aa:bb:cc:dd:12", Token: "tok",
+	})
+	if err != nil {
+		t.Fatalf("board side succeeded, expected nil err with NeedsReconcile=true, got err=%v", err)
+	}
+	if !res.NeedsReconcile || res.LedgerError == "" {
+		t.Fatalf("T4 FAILED: CSV write error was swallowed! res=%+v", res)
 	}
 }

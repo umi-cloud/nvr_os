@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -13,7 +14,53 @@ import (
 	"umi-factory-pc/internal/workflow"
 )
 
-func TestReportExportJSONAndTXTNoTokenLeak(t *testing.T) {
+type spyAgent struct {
+	status         proto.StatusResponse
+	provisionCalls int
+}
+
+func (s *spyAgent) Status(_ context.Context, _ string) (proto.StatusResponse, error) {
+	return s.status, nil
+}
+func (s *spyAgent) SyncTime(_ context.Context, _ string, _ proto.SyncTimeRequest) (proto.SyncTimeResponse, error) {
+	return proto.SyncTimeResponse{OK: true}, nil
+}
+func (s *spyAgent) ProvisionCSR(_ context.Context, _ string, _ proto.ProvisionCSRRequest) (proto.ProvisionCSRResponse, error) {
+	s.provisionCalls++
+	return proto.ProvisionCSRResponse{OK: true}, nil
+}
+func (s *spyAgent) CertInstall(_ context.Context, _ string, _ proto.CertInstallRequest) (proto.CertInstallResponse, error) {
+	return proto.CertInstallResponse{OK: true}, nil
+}
+func (s *spyAgent) Finish(_ context.Context, _ string, _ proto.FinishRequest) (proto.FinishResponse, error) {
+	return proto.FinishResponse{OK: true}, nil
+}
+
+// T2 回归：同 IP 换板（boot_nonce 变更）提交写操作必须 409 拦截，且 B 板零写操作。
+func TestT2SameIPHotSwapBlocked409(t *testing.T) {
+	boardB := &spyAgent{
+		status: proto.StatusResponse{
+			OK: true, OSFamily: "nvr-os", Board: "rv1126b-sata", MACCount: 2,
+			Stage: "", SN: "", BootNonce: "nonce-board-B-9999", FullPass: true, Overall: "PASS",
+			UTCTime: "2026-12-13T07:00:00Z",
+		},
+	}
+	cfg := config.Default()
+	cfg.FactoryToken = "tok"
+	srv := NewServer(cfg, &workflow.Engine{Agent: boardB})
+
+	body := `{"expected_ip":"192.168.10.74","expected_boot_nonce":"nonce-board-A-1111","expected_stage":"","expected_sn":"","sn":"UMI0000000000001","mac1":"02:aa:bb:cc:dd:01","mac2":"02:aa:bb:cc:dd:02"}`
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/provision", strings.NewReader(body)))
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("T2 expected 409 Conflict on hot-swap, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if boardB.provisionCalls != 0 {
+		t.Fatalf("T2 FAILED: Board B was touched (%d provision calls)!", boardB.provisionCalls)
+	}
+}
+
+func TestReportExportJSONAndTXTNoTokenLeakAndT5Offline404(t *testing.T) {
 	cfg := config.Default()
 	cfg.FactoryToken = "SECRET-EXPORT-TOKEN-777"
 	srv := NewServer(cfg, &workflow.Engine{})
@@ -68,5 +115,15 @@ func TestReportExportJSONAndTXTNoTokenLeak(t *testing.T) {
 	}
 	if !strings.Contains(body, "UMI0000000000074") || !strings.Contains(body, "45/120 min") || !strings.Contains(body, "峰值 63 C") {
 		t.Fatalf("TXT report missing expected fields:\n%s", body)
+	}
+
+	// T5 回归：请求离线/不存在 IP 的报告必须返回 404，严禁回退导出当前选中的其他板
+	rrOff := httptest.NewRecorder()
+	h.ServeHTTP(rrOff, httptest.NewRequest(http.MethodGet, "/api/report?format=json&ip=192.168.10.99", nil))
+	if rrOff.Code != http.StatusNotFound {
+		t.Fatalf("T5 expected 404 for offline IP, got %d: %s", rrOff.Code, rrOff.Body.String())
+	}
+	if strings.Contains(rrOff.Body.String(), "UMI0000000000074") {
+		t.Fatal("T5 FAILED: offline report fell back to wrong board!")
 	}
 }

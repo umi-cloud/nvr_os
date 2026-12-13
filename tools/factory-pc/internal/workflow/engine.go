@@ -55,14 +55,23 @@ type ProvisionRequest struct {
 
 // ProvisionResult 为写号发证结果。
 type ProvisionResult struct {
-	SN            string `json:"sn"`
-	MAC1          string `json:"mac1"`
-	MAC2          string `json:"mac2"`
-	CertSN        string `json:"cert_sn"`
-	CertExpiresAt string `json:"cert_expires_at"`
-	StageAfter    string `json:"stage_after"`
-	SkippedWrite  bool   `json:"skipped_write"`
-	LedgerFile    string `json:"ledger_file,omitempty"`
+	SN             string `json:"sn"`
+	MAC1           string `json:"mac1"`
+	MAC2           string `json:"mac2"`
+	CertSN         string `json:"cert_sn"`
+	CertExpiresAt  string `json:"cert_expires_at"`
+	StageAfter     string `json:"stage_after"`
+	SkippedWrite   bool   `json:"skipped_write"`
+	LedgerFile     string `json:"ledger_file,omitempty"`
+	LedgerError    string `json:"ledger_error,omitempty"`
+	NeedsReconcile bool   `json:"needs_reconcile,omitempty"`
+}
+
+// FinishResult 为老化后出货收尾结果。
+type FinishResult struct {
+	LedgerFile     string `json:"ledger_file,omitempty"`
+	LedgerError    string `json:"ledger_error,omitempty"`
+	NeedsReconcile bool   `json:"needs_reconcile,omitempty"`
 }
 
 // FinishRequest 为老化后出货收尾请求。
@@ -197,6 +206,12 @@ func (e *Engine) ProvisionAndSign(ctx context.Context, snap BoardSnapshot, req P
 	if e.PKI == nil {
 		return failRecord(errors.New("未初始化 PKI 签发客户端"))
 	}
+	// T4：写操作前先预检台账目录可写，不可写则直接阻断不碰主板
+	if e.Ledger != nil {
+		if err := e.Ledger.CheckWritable(); err != nil {
+			return res, err
+		}
+	}
 
 	alreadyWrittenSameSN := snap.Stage == "pcba" && snap.SN == req.SN
 	if !alreadyWrittenSameSN && !snap.Result.FullPass {
@@ -242,7 +257,8 @@ func (e *Engine) ProvisionAndSign(ctx context.Context, snap BoardSnapshot, req P
 	}
 	res.StageAfter = instResp.Stage
 
-	res.LedgerFile = e.appendLedger(ledger.Record{
+	var lerr error
+	res.LedgerFile, lerr = e.appendLedger(ledger.Record{
 		Station:       "pcba",
 		Board:         snap.Profile.Board,
 		OSFamily:      snap.Profile.OSFamily,
@@ -257,6 +273,10 @@ func (e *Engine) ProvisionAndSign(ctx context.Context, snap BoardSnapshot, req P
 		Result:        "PASS",
 		Operator:      req.Operator,
 	}, req.Token)
+	if lerr != nil {
+		res.LedgerError = lerr.Error()
+		res.NeedsReconcile = true
+	}
 
 	return res, nil
 }
@@ -272,6 +292,11 @@ func (e *Engine) ResignPCBA(ctx context.Context, snap BoardSnapshot, token, oper
 	}
 	if strings.TrimSpace(token) == "" {
 		return res, errors.New("未设置产测令牌（factory_token）")
+	}
+	if e.Ledger != nil {
+		if err := e.Ledger.CheckWritable(); err != nil {
+			return res, err
+		}
 	}
 
 	provResp, err := e.Agent.ProvisionCSR(ctx, snap.IP, proto.ProvisionCSRRequest{
@@ -315,21 +340,32 @@ func (e *Engine) ResignPCBA(ctx context.Context, snap BoardSnapshot, token, oper
 		return res, err
 	}
 
-	res.LedgerFile = e.appendLedger(ledger.Record{
+	var lerr error
+	res.LedgerFile, lerr = e.appendLedger(ledger.Record{
 		Station: "pcba-resign", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
 		DeviceSN: snap.SN, CertSN: res.CertSN, CertExpiresAt: res.CertExpiresAt,
 		StageBefore: "pcba-pass", StageAfter: "pcba-pass", Result: "PASS", Operator: operator,
 	}, token)
+	if lerr != nil {
+		res.LedgerError = lerr.Error()
+		res.NeedsReconcile = true
+	}
 	return res, nil
 }
 
 // Finish 执行老化后出货收尾（POST /api/v1/finish：aging-pass -> shipped）。
-func (e *Engine) Finish(ctx context.Context, snap BoardSnapshot, req FinishRequest) (string, error) {
+func (e *Engine) Finish(ctx context.Context, snap BoardSnapshot, req FinishRequest) (FinishResult, error) {
+	var out FinishResult
 	if snap.Stage != "aging-pass" {
-		return "", fmt.Errorf("当前阶段为 %s，出货收尾仅允许在 aging-pass 执行", stageLabel(snap.Stage))
+		return out, fmt.Errorf("当前阶段为 %s，出货收尾仅允许在 aging-pass 执行", stageLabel(snap.Stage))
 	}
 	if snap.Profile.OSFamily == "ipc-os" && !req.QCConfirmed {
-		return "", errors.New("ipc-os 出货前必须先确认已完成 factory-qc 感官复检")
+		return out, errors.New("ipc-os 出货前必须先确认已完成 factory-qc 感官复检")
+	}
+	if e.Ledger != nil {
+		if err := e.Ledger.CheckWritable(); err != nil {
+			return out, err
+		}
 	}
 	action := strings.TrimSpace(req.FinishAction)
 	if action == "" {
@@ -341,19 +377,25 @@ func (e *Engine) Finish(ctx context.Context, snap BoardSnapshot, req FinishReque
 		Action:        action,
 		QCConfirmed:   req.QCConfirmed,
 	}); err != nil {
-		e.appendLedger(ledger.Record{
+		_, _ = e.appendLedger(ledger.Record{
 			Station: "finish", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
 			DeviceSN: snap.SN, StageBefore: "aging-pass", StageAfter: "aging-pass",
 			Result: "FAIL", ErrorMessage: err.Error(), Operator: req.Operator,
 		})
-		return "", fmt.Errorf("出货收尾失败: %w", err)
+		return out, fmt.Errorf("出货收尾失败: %w", err)
 	}
-	return e.appendLedger(ledger.Record{
+	f, lerr := e.appendLedger(ledger.Record{
 		Station: "finish", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
 		DeviceSN: snap.SN, StageBefore: "aging-pass", StageAfter: "shipped",
 		AgingMinutes: snap.Aging.ElapsedS / 60, AgingMaxTempC: snap.Aging.MaxTempC,
 		Result: "PASS", Operator: req.Operator,
-	}), nil
+	})
+	out.LedgerFile = f
+	if lerr != nil {
+		out.LedgerError = lerr.Error()
+		out.NeedsReconcile = true
+	}
+	return out, nil
 }
 
 // FormatPCBASummary 生成精简的 PCBA 汇总串供 CSV 台账记录。
@@ -417,12 +459,11 @@ func FormatReportText(snap BoardSnapshot) string {
 	return b.String()
 }
 
-func (e *Engine) appendLedger(rec ledger.Record, secretTokens ...string) string {
+func (e *Engine) appendLedger(rec ledger.Record, secretTokens ...string) (string, error) {
 	if e.Ledger == nil {
-		return ""
+		return "", nil
 	}
-	f, _ := e.Ledger.Append(rec, secretTokens...)
-	return f
+	return e.Ledger.Append(rec, secretTokens...)
 }
 
 func stageLabel(s string) string {

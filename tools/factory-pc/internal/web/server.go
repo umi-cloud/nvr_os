@@ -122,15 +122,27 @@ func (s *Server) pollOnce(ctx context.Context) {
 	wg.Wait()
 
 	selected := curSel
-	if _, ok := nextBoards[selected]; !ok {
+	var activeSnap workflow.BoardSnapshot
+	if selected == "" {
 		selected = ips[0]
+		activeSnap = nextBoards[selected]
+	} else if b, ok := nextBoards[selected]; ok {
+		activeSnap = b
+	} else {
+		// #2：当前选中板离线时不静默切到列表首板，防止操作员误对其他板提交写操作
+		activeSnap = workflow.BoardSnapshot{
+			IP:           selected,
+			Connected:    false,
+			Error:        "当前选中主板（" + selected + "）已离线，请确认接线或在上方列表切换目标板",
+			UpdatedAtUTC: time.Now().UTC().Format(time.RFC3339),
+		}
 	}
 
 	s.mu.Lock()
 	s.discovered = ips
 	s.boards = nextBoards
 	s.selectedIP = selected
-	s.snapshot = nextBoards[selected]
+	s.snapshot = activeSnap
 	s.mu.Unlock()
 }
 
@@ -201,6 +213,7 @@ func (s *Server) handleSelect(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleReport 导出单板完整产测与老化报告（format=json|txt，绝不含任何令牌）。
+// T5：若指定了 ip 但该设备离线或不在在线列表，直接返回 404，严禁回退导出当前选中的其他板。
 func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
 	if format == "" {
@@ -209,15 +222,21 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 	ip := strings.TrimSpace(r.URL.Query().Get("ip"))
 
 	s.mu.RLock()
-	snap := s.snapshot
+	var snap workflow.BoardSnapshot
 	if ip != "" {
-		if b, ok := s.boards[ip]; ok {
-			snap = b
+		b, ok := s.boards[ip]
+		if !ok || !b.Connected {
+			s.mu.RUnlock()
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": fmt.Sprintf("目标设备 %s 已离线或无在线记录，无法导出报告", ip)})
+			return
 		}
+		snap = b
+	} else {
+		snap = s.snapshot
 	}
 	s.mu.RUnlock()
 
-	if !snap.Connected && snap.IP == "" {
+	if !snap.Connected || snap.IP == "" {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "当前无在线主板可导出报告"})
 		return
 	}
@@ -293,12 +312,38 @@ func (s *Server) handleParseBarcode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"sn": sn, "macs": macs})
 }
 
+type expectedIdentity struct {
+	ExpectedIP        string `json:"expected_ip"`
+	ExpectedBootNonce string `json:"expected_boot_nonce"`
+	ExpectedStage     string `json:"expected_stage"`
+	ExpectedSN        string `json:"expected_sn"`
+}
+
+func verifyExpectedBoard(snap workflow.BoardSnapshot, exp expectedIdentity) error {
+	if !snap.Connected {
+		return fmt.Errorf("目标主板 %s 当前未连接", exp.ExpectedIP)
+	}
+	if snap.BootNonce != exp.ExpectedBootNonce || snap.Stage != exp.ExpectedStage || snap.SN != exp.ExpectedSN {
+		return fmt.Errorf("板卡身份已变化（可能已换板或重启）：当前 nonce=%s stage=%q sn=%q，与确认时不一致，操作已拦截",
+			shortNonce(snap.BootNonce), snap.Stage, snap.SN)
+	}
+	return nil
+}
+
+func shortNonce(n string) string {
+	if len(n) > 8 {
+		return n[:8]
+	}
+	return n
+}
+
 func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "仅支持 POST"})
 		return
 	}
 	var body struct {
+		expectedIdentity
 		SN   string `json:"sn"`
 		MAC1 string `json:"mac1"`
 		MAC2 string `json:"mac2"`
@@ -307,9 +352,15 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求 JSON 无效"})
 		return
 	}
-	ip, tok, op, ok := s.beginAction()
+	body.ExpectedIP = strings.TrimSpace(body.ExpectedIP)
+	body.ExpectedBootNonce = strings.TrimSpace(body.ExpectedBootNonce)
+	if body.ExpectedIP == "" || body.ExpectedBootNonce == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少板卡身份绑定参数（expected_ip / expected_boot_nonce）"})
+		return
+	}
+	tok, op, ok := s.beginActionFor(body.ExpectedIP)
 	if !ok {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有操作正在执行或未连接主板"})
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有操作正在执行，请稍候"})
 		return
 	}
 	defer s.endAction()
@@ -317,12 +368,24 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 
-	snap, err := s.Engine.Inspect(ctx, ip)
+	snap, err := s.Engine.Inspect(ctx, body.ExpectedIP)
 	if err != nil {
 		s.setOutcome("", err.Error(), nil)
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
+	if err := verifyExpectedBoard(snap, body.expectedIdentity); err != nil {
+		s.mu.Lock()
+		s.boards[body.ExpectedIP] = snap
+		if s.selectedIP == body.ExpectedIP {
+			s.snapshot = snap
+		}
+		s.mu.Unlock()
+		s.setOutcome("", err.Error(), nil)
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "board_identity_changed"})
+		return
+	}
+
 	res, err := s.Engine.ProvisionAndSign(ctx, snap, workflow.ProvisionRequest{
 		SN:       body.SN,
 		MAC1:     body.MAC1,
@@ -335,11 +398,17 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error(), "result": res})
 		return
 	}
-	snapAfter, _ := s.Engine.Inspect(ctx, ip)
+	snapAfter, _ := s.Engine.Inspect(ctx, body.ExpectedIP)
 	s.mu.Lock()
 	s.snapshot = snapAfter
-	s.boards[ip] = snapAfter
+	s.boards[body.ExpectedIP] = snapAfter
 	s.mu.Unlock()
+	if res.NeedsReconcile {
+		warn := "板端写号发证已完成（" + res.SN + "），但台账写盘失败，请人工核对台账：" + res.LedgerError
+		s.setOutcome("", warn, &res)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "needs_reconcile": true, "ledger_error": res.LedgerError, "result": res})
+		return
+	}
 	s.setOutcome("写号发证成功（"+res.SN+"），已推进至 pcba-pass，请断电进老化", "", &res)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
 }
@@ -349,9 +418,22 @@ func (s *Server) handleResign(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "仅支持 POST"})
 		return
 	}
-	ip, tok, op, ok := s.beginAction()
+	var body struct {
+		expectedIdentity
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求 JSON 无效"})
+		return
+	}
+	body.ExpectedIP = strings.TrimSpace(body.ExpectedIP)
+	body.ExpectedBootNonce = strings.TrimSpace(body.ExpectedBootNonce)
+	if body.ExpectedIP == "" || body.ExpectedBootNonce == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少板卡身份绑定参数（expected_ip / expected_boot_nonce）"})
+		return
+	}
+	tok, op, ok := s.beginActionFor(body.ExpectedIP)
 	if !ok {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有操作正在执行或未连接主板"})
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有操作正在执行，请稍候"})
 		return
 	}
 	defer s.endAction()
@@ -359,10 +441,15 @@ func (s *Server) handleResign(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 
-	snap, err := s.Engine.Inspect(ctx, ip)
+	snap, err := s.Engine.Inspect(ctx, body.ExpectedIP)
 	if err != nil {
 		s.setOutcome("", err.Error(), nil)
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := verifyExpectedBoard(snap, body.expectedIdentity); err != nil {
+		s.setOutcome("", err.Error(), nil)
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "board_identity_changed"})
 		return
 	}
 	res, err := s.Engine.ResignPCBA(ctx, snap, tok, op)
@@ -371,11 +458,17 @@ func (s *Server) handleResign(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 		return
 	}
-	snapAfter, _ := s.Engine.Inspect(ctx, ip)
+	snapAfter, _ := s.Engine.Inspect(ctx, body.ExpectedIP)
 	s.mu.Lock()
 	s.snapshot = snapAfter
-	s.boards[ip] = snapAfter
+	s.boards[body.ExpectedIP] = snapAfter
 	s.mu.Unlock()
+	if res.NeedsReconcile {
+		warn := "板端补签已完成（" + res.SN + "），但台账写盘失败，请人工核对台账：" + res.LedgerError
+		s.setOutcome("", warn, &res)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "needs_reconcile": true, "ledger_error": res.LedgerError, "result": res})
+		return
+	}
 	s.setOutcome("幂等补签成功（"+res.SN+"），证书校验已通过", "", &res)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
 }
@@ -386,18 +479,28 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
+		expectedIdentity
 		QCConfirmed  bool   `json:"qc_confirmed"`
 		FinishAction string `json:"finish_action"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求 JSON 无效"})
+		return
+	}
+	body.ExpectedIP = strings.TrimSpace(body.ExpectedIP)
+	body.ExpectedBootNonce = strings.TrimSpace(body.ExpectedBootNonce)
+	if body.ExpectedIP == "" || body.ExpectedBootNonce == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少板卡身份绑定参数（expected_ip / expected_boot_nonce）"})
+		return
+	}
 	action := strings.TrimSpace(body.FinishAction)
 	if action == "" {
 		action = s.Cfg.FinishAction
 	}
 
-	ip, _, op, ok := s.beginAction()
+	_, op, ok := s.beginActionFor(body.ExpectedIP)
 	if !ok {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有操作正在执行或未连接主板"})
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有操作正在执行，请稍候"})
 		return
 	}
 	defer s.endAction()
@@ -405,13 +508,18 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 
-	snap, err := s.Engine.Inspect(ctx, ip)
+	snap, err := s.Engine.Inspect(ctx, body.ExpectedIP)
 	if err != nil {
 		s.setOutcome("", err.Error(), nil)
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
-	ledgerFile, err := s.Engine.Finish(ctx, snap, workflow.FinishRequest{
+	if err := verifyExpectedBoard(snap, body.expectedIdentity); err != nil {
+		s.setOutcome("", err.Error(), nil)
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "board_identity_changed"})
+		return
+	}
+	fres, err := s.Engine.Finish(ctx, snap, workflow.FinishRequest{
 		FinishAction: action,
 		QCConfirmed:  body.QCConfirmed,
 		Operator:     op,
@@ -423,10 +531,16 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	s.snapshot.Stage = "shipped"
-	s.boards[ip] = s.snapshot
+	s.boards[body.ExpectedIP] = s.snapshot
 	s.mu.Unlock()
+	if fres.NeedsReconcile {
+		warn := "板端已置 shipped，但台账写盘失败，请人工核对台账：" + fres.LedgerError
+		s.setOutcome("", warn, nil)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "needs_reconcile": true, "ledger_error": fres.LedgerError})
+		return
+	}
 	s.setOutcome("出货收尾完成（stage → shipped），可打包出货", "", nil)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ledger_file": ledgerFile})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ledger_file": fres.LedgerFile})
 }
 
 func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
@@ -434,25 +548,15 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	s.handleState(w, r)
 }
 
-func (s *Server) beginAction() (ip, token, operator string, ok bool) {
+func (s *Server) beginActionFor(ip string) (token, operator string, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.busy {
-		return "", "", "", false
-	}
-	ip = s.selectedIP
-	if ip == "" {
-		ip = s.targetIP
-	}
-	if ip == "" {
-		ip = s.snapshot.IP
-	}
-	if ip == "" {
-		return "", "", "", false
+	if s.busy || ip == "" {
+		return "", "", false
 	}
 	s.busy = true
 	s.lastError = ""
-	return ip, s.token, s.operator, true
+	return s.token, s.operator, true
 }
 
 func (s *Server) endAction() {
