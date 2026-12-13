@@ -31,7 +31,7 @@ usage() {
 usage: factory-ctl <command>
   test [item...]                     run test items (default: all for this board), stage unchanged
   result                             latest results: JSON lines, then summary
-  provision <SN> <MAC1> <MAC2>       write SN/MAC after a full PASS in this boot, stage -> pcba-pass
+  provision [--defer-pass] <SN> <MAC1> <MAC2>  write SN/MAC after full PASS (--defer-pass keeps stage=pcba for PC signing)
   csr [SN] [MAC1]                    init OP-TEE slot-a keys and output CSR JSON for factory signing
   cert-install <cert> [ca] [SN]      install signed device cert (and optional CA chain) into slot-a
   cert-verify [SN]                   verify active device cert against OP-TEE key and /etc/ssl/local/root-ca.pem
@@ -662,7 +662,16 @@ cmd_cert_sign() {
 }
 
 cmd_provision() {
-	[ $# = 3 ] || { echo "usage: factory-ctl provision <SN> <MAC1> <MAC2>" >&2; return 2; }
+	local defer_pass=0 args=() a
+	for a in "$@"; do
+		case "$a" in
+		--defer-pass) defer_pass=1 ;;
+		-*) echo "unknown option: $a" >&2; return 2 ;;
+		*) args+=("$a") ;;
+		esac
+	done
+	[ "${#args[@]}" = 3 ] || { echo "usage: factory-ctl provision [--defer-pass] <SN> <MAC1> <MAC2>" >&2; return 2; }
+	set -- "${args[@]}"
 	mkdir -p "$FACTORY_RUN"
 	(
 		flock -n 9 || { echo "provision already in progress" >&2; exit 1; }
@@ -680,8 +689,13 @@ cmd_provision() {
 		if [ -z "$cur_st" ]; then
 			stage_set pcba || exit 1
 		fi
-		/usr/local/sbin/provision "$@" || exit 1
-		if [ -n "${FACTORY_PKI_URL:-}" ]; then
+		/usr/local/sbin/provision "$1" "$2" "$3" || exit 1
+		if [ "$defer_pass" = 1 ]; then
+			# PC 代签模式:消费本次 PASS 摘要防重复写号,但不置 pcba-pass,待 PC 完成发证与验签后推进
+			write_summary PROVISIONED false ""
+			draw 44 "PROVISIONED   SN=$1" "waiting for PC cert-install & cert-verify"
+			echo "provisioned (deferred), stage=pcba"
+		elif [ -n "${FACTORY_PKI_URL:-}" ]; then
 			if ! cmd_cert_sign "$1" "$2" "$3"; then
 				draw 41 "CERT FAIL   SN=$1" "PKI sign failed - check network/token and scan SN again"
 				echo "CERT FAIL" >&2

@@ -1,0 +1,232 @@
+package board
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+)
+
+// Profile 描述探测到的板型与 OS 家族（nvr-os 双网口 / ipc-os 单网口）。
+type Profile struct {
+	Board    string `json:"board"`
+	OSFamily string `json:"os_family"` // "nvr-os" 或 "ipc-os"
+	MACCount int    `json:"mac_count"` // 2 (NVR) 或 1 (IPC)
+}
+
+// DetectProfile 根据 /etc/nvr/board 内容构建板型档案。
+func DetectProfile(boardRaw string) Profile {
+	b := strings.TrimSpace(boardRaw)
+	if strings.Contains(strings.ToLower(b), "-ipc") || strings.HasPrefix(strings.ToLower(b), "ipc-") {
+		return Profile{Board: b, OSFamily: "ipc-os", MACCount: 1}
+	}
+	return Profile{Board: b, OSFamily: "nvr-os", MACCount: 2}
+}
+
+// ParseStage 兼容 nvr-os 单行与 ipc-os 两行 `factory-ctl stage` 输出。
+//   nvr-os: "<empty>" 或 "pcba" / "pcba-pass" / "aging-pass" / "shipped"
+//   ipc-os: "stage: pcba\nsn   : UMI0000000000001"
+func ParseStage(out string) (stage string, sn string) {
+	lines := strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n")
+	var firstNonEmpty string
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if firstNonEmpty == "" {
+			firstNonEmpty = line
+		}
+		if idx := strings.Index(line, ":"); idx > 0 {
+			key := strings.ToLower(strings.TrimSpace(line[:idx]))
+			val := strings.TrimSpace(line[idx+1:])
+			switch key {
+			case "stage":
+				stage = normalizeStage(val)
+			case "sn":
+				if val != "" && val != "<empty>" && val != "-" {
+					sn = val
+				}
+			}
+		}
+	}
+	if stage == "" && firstNonEmpty != "" && !strings.Contains(firstNonEmpty, ":") {
+		stage = normalizeStage(firstNonEmpty)
+	}
+	return stage, sn
+}
+
+func normalizeStage(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "<empty>" || s == "(empty)" || s == "none" {
+		return ""
+	}
+	return s
+}
+
+// ItemResult 单项测试结果。
+type ItemResult struct {
+	Item string `json:"item"`
+	Pass bool   `json:"pass"`
+	Skip bool   `json:"skip,omitempty"`
+	Msg  string `json:"msg"`
+	Sec  int    `json:"sec"`
+}
+
+// TestSummary 汇总测试结果，统一兼容 nvr-os 与 ipc-os JSON 字段口径。
+type TestSummary struct {
+	Board      string       `json:"board"`
+	Stage      string       `json:"stage"`
+	SN         string       `json:"sn"`
+	Status     string       `json:"status"` // RUNNING / PASS / FAIL / PROVISIONED / ""
+	FullPass   bool         `json:"full_pass"`
+	Failed     []string     `json:"failed,omitempty"`
+	Time       string       `json:"time,omitempty"`
+	Items      []ItemResult `json:"items"`
+	SkippedAny bool         `json:"skipped_any"`
+}
+
+// ParseResult 解析 `factory-ctl result` 输出（前若干行为单项 JSON，末行为汇总 JSON）。
+func ParseResult(out string) TestSummary {
+	res := TestSummary{Items: []ItemResult{}}
+	lines := strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n")
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if line == "" || !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			continue
+		}
+		if _, hasItem := m["item"]; hasItem {
+			var it ItemResult
+			if err := json.Unmarshal([]byte(line), &it); err == nil {
+				if it.Skip {
+					res.SkippedAny = true
+				}
+				res.Items = append(res.Items, it)
+			}
+			continue
+		}
+		// 汇总行：同时兼容 nvr-os (result/full) 与 ipc-os (overall/full_pass)
+		if v, ok := m["board"].(string); ok {
+			res.Board = v
+		}
+		if v, ok := m["stage"].(string); ok {
+			res.Stage = normalizeStage(v)
+		}
+		if v, ok := m["sn"].(string); ok {
+			res.SN = strings.TrimSpace(v)
+		}
+		if v, ok := m["time"].(string); ok {
+			res.Time = v
+		}
+		if v, ok := m["result"].(string); ok && v != "" {
+			res.Status = strings.ToUpper(v)
+		} else if v, ok := m["overall"].(string); ok && v != "" {
+			res.Status = strings.ToUpper(v)
+		}
+		fullNVROK, _ := m["full"].(bool)
+		fullIPCOK, _ := m["full_pass"].(bool)
+		res.FullPass = res.Status == "PASS" && (fullNVROK || fullIPCOK) && !res.SkippedAny
+		if arr, ok := m["failed"].([]any); ok {
+			res.Failed = res.Failed[:0]
+			for _, f := range arr {
+				if s, ok := f.(string); ok {
+					res.Failed = append(res.Failed, s)
+				}
+			}
+		}
+	}
+	return res
+}
+
+var (
+	reAlphaNum   = regexp.MustCompile(`[0-9A-Za-z]+`)
+	reHexRun     = regexp.MustCompile(`[0-9A-Fa-f:-]+`)
+	reSingleMAC  = regexp.MustCompile(`^(?:[0-9A-Fa-f]{12}|(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}|(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2})$`)
+	reDoubleMAC  = regexp.MustCompile(`^[0-9A-Fa-f]{24}$`)
+	reStrictSN   = regexp.MustCompile(`^[0-9A-Za-z]{16}$`)
+	reStrictMAC  = regexp.MustCompile(`^([0-9a-f]{2}:){5}[0-9a-f]{2}$`)
+	reMulticast  = regexp.MustCompile(`^[0-9a-f][13579bdf]:`)
+)
+
+// ParseBarcode 解析一次扫码输入，与 factory-ctl scan_fields 规则保持一致：
+// - 恰好 16 位字母数字串识别为 SN（出现多个则整条拒绝）；
+// - 其余十六进制段必须为合法单 MAC（12 位或 :/- 分隔）或双连写 MAC（24 位）；
+// - 拒绝组播 MAC（首字节最低位为 1）。
+func ParseBarcode(raw string) (sn string, macs []string, err error) {
+	s := strings.TrimSpace(strings.ReplaceAll(raw, "\r", ""))
+	if s == "" {
+		return "", nil, errors.New("扫码内容为空")
+	}
+	// 提取 16 位 SN
+	for _, tok := range reAlphaNum.FindAllString(s, -1) {
+		if len(tok) == 16 {
+			if sn != "" {
+				return "", nil, errors.New("单次扫码包含多个 16 位 SN，请重新扫码")
+			}
+			sn = tok
+		}
+	}
+	rest := s
+	if sn != "" {
+		rest = strings.Replace(rest, sn, " ", 1)
+	}
+	for _, run := range reHexRun.FindAllString(rest, -1) {
+		hex := strings.ReplaceAll(strings.ReplaceAll(run, ":", ""), "-", "")
+		if hex == "" {
+			continue
+		}
+		switch {
+		case reSingleMAC.MatchString(run):
+			m := formatMAC(hex)
+			if reMulticast.MatchString(m) {
+				return "", nil, fmt.Errorf("非法组播 MAC: %s", m)
+			}
+			macs = append(macs, m)
+		case reDoubleMAC.MatchString(run):
+			for _, part := range []string{hex[:12], hex[12:]} {
+				m := formatMAC(part)
+				if reMulticast.MatchString(m) {
+					return "", nil, fmt.Errorf("非法组播 MAC: %s", m)
+				}
+				macs = append(macs, m)
+			}
+		default:
+			return "", nil, fmt.Errorf("无法识别的条码片段 %q，请重新扫码", run)
+		}
+	}
+	if sn == "" && len(macs) == 0 {
+		return "", nil, errors.New("未识别到有效 SN 或 MAC，请重新扫码")
+	}
+	return sn, macs, nil
+}
+
+// ValidateIdentity 校验准备写入的 SN 与 MAC 列表是否符合板型要求。
+func ValidateIdentity(profile Profile, sn, mac1, mac2 string) error {
+	if !reStrictSN.MatchString(sn) {
+		return fmt.Errorf("SN 须为 16 位字母数字，当前: %q", sn)
+	}
+	m1 := strings.ToLower(strings.TrimSpace(mac1))
+	if !reStrictMAC.MatchString(m1) || reMulticast.MatchString(m1) {
+		return fmt.Errorf("MAC1 格式非法或为组播地址: %q", mac1)
+	}
+	if profile.MACCount >= 2 {
+		m2 := strings.ToLower(strings.TrimSpace(mac2))
+		if !reStrictMAC.MatchString(m2) || reMulticast.MatchString(m2) {
+			return fmt.Errorf("MAC2 格式非法或为组播地址: %q", mac2)
+		}
+		if m1 == m2 {
+			return fmt.Errorf("MAC1 与 MAC2 不能相同: %s", m1)
+		}
+	}
+	return nil
+}
+
+func formatMAC(hex12 string) string {
+	h := strings.ToLower(hex12)
+	return fmt.Sprintf("%s:%s:%s:%s:%s:%s", h[0:2], h[2:4], h[4:6], h[6:8], h[8:10], h[10:12])
+}

@@ -1,0 +1,124 @@
+package config
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+const (
+	DefaultPKIURL       = "https://api.vis.chinac.net/api/v3/pki/factory/sign"
+	DefaultSSHUser      = "root"
+	DefaultSSHPort      = 22
+	DefaultListenAddr   = "127.0.0.1:18090"
+	DefaultLogDir       = "logs"
+	DefaultFinishAction = "none"
+	DefaultPollSec      = 2
+)
+
+// Config 为 PC 产测工装配置，对应 factory-pc.yaml。
+// FactoryToken 仅驻留内存，绝不写入日志或 CSV，也不经 SSH 传给主板。
+type Config struct {
+	PKIURL       string   `yaml:"pki_url"`
+	PKICAPath    string   `yaml:"pki_ca_path"`
+	FactoryToken string   `yaml:"factory_token"`
+	SSHUser      string   `yaml:"ssh_user"`
+	SSHPort      int      `yaml:"ssh_port"`
+	SSHKeyPath   string   `yaml:"ssh_key_path"`
+	TargetIP     string   `yaml:"target_ip"`
+	ScanCIDRs    []string `yaml:"scan_cidrs"`
+	ListenAddr   string   `yaml:"listen_addr"`
+	LogDir       string   `yaml:"log_dir"`
+	FinishAction string   `yaml:"finish_action"`
+	Operator     string   `yaml:"operator"`
+	PollInterval int      `yaml:"poll_interval_sec"`
+	AutoOpenWeb  *bool    `yaml:"auto_open_web"`
+}
+
+// Default 返回带安全默认值的配置。
+func Default() Config {
+	autoOpen := true
+	return Config{
+		PKIURL:       DefaultPKIURL,
+		SSHUser:      DefaultSSHUser,
+		SSHPort:      DefaultSSHPort,
+		ListenAddr:   DefaultListenAddr,
+		LogDir:       DefaultLogDir,
+		FinishAction: DefaultFinishAction,
+		PollInterval: DefaultPollSec,
+		AutoOpenWeb:  &autoOpen,
+	}
+}
+
+// Load 从 YAML 文件加载配置；文件不存在时返回默认配置以便先起界面再配。
+func Load(path string) (Config, error) {
+	cfg := Default()
+	if strings.TrimSpace(path) == "" {
+		return cfg, cfg.Validate()
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return cfg, cfg.Validate()
+		}
+		return cfg, fmt.Errorf("读取配置文件失败: %w", err)
+	}
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return cfg, fmt.Errorf("解析配置文件失败: %w", err)
+	}
+	cfg.applyDefaults()
+	return cfg, cfg.Validate()
+}
+
+func (c *Config) applyDefaults() {
+	if strings.TrimSpace(c.PKIURL) == "" {
+		c.PKIURL = DefaultPKIURL
+	}
+	if strings.TrimSpace(c.SSHUser) == "" {
+		c.SSHUser = DefaultSSHUser
+	}
+	if c.SSHPort <= 0 {
+		c.SSHPort = DefaultSSHPort
+	}
+	if strings.TrimSpace(c.ListenAddr) == "" {
+		c.ListenAddr = DefaultListenAddr
+	}
+	if strings.TrimSpace(c.LogDir) == "" {
+		c.LogDir = DefaultLogDir
+	}
+	if strings.TrimSpace(c.FinishAction) == "" {
+		c.FinishAction = DefaultFinishAction
+	}
+	if c.PollInterval <= 0 {
+		c.PollInterval = DefaultPollSec
+	}
+	if c.AutoOpenWeb == nil {
+		v := true
+		c.AutoOpenWeb = &v
+	}
+}
+
+// Validate 校验安全红线：Web 大屏禁止监听非回环地址，finish_action 合法。
+func (c Config) Validate() error {
+	host, _, err := net.SplitHostPort(c.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("无效 listen_addr %q: %w", c.ListenAddr, err)
+	}
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return fmt.Errorf("安全红线：listen_addr 仅允许回环地址（127.0.0.1 / localhost），当前为 %q", c.ListenAddr)
+	}
+	switch c.FinishAction {
+	case "none", "poweroff", "reboot":
+	default:
+		return fmt.Errorf("无效 finish_action %q（仅支持 none / poweroff / reboot）", c.FinishAction)
+	}
+	for _, cidr := range c.ScanCIDRs {
+		if _, _, err := net.ParseCIDR(strings.TrimSpace(cidr)); err != nil {
+			return fmt.Errorf("无效 scan_cidrs 项 %q: %w", cidr, err)
+		}
+	}
+	return nil
+}
