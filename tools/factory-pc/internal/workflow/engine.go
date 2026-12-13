@@ -2,42 +2,42 @@ package workflow
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"math"
-	"strconv"
 	"strings"
 	"time"
 
+	"umi-factory-pc/internal/agentclient"
 	"umi-factory-pc/internal/board"
 	"umi-factory-pc/internal/ledger"
 	"umi-factory-pc/internal/pki"
-	"umi-factory-pc/internal/sshclient"
+	"umi-factory-pc/internal/proto"
 )
 
-// PKISigner 抽象平台直签接口，便于单测使用 mock 平台。
+// PKISigner 抽象平台直签接口，便于单测替换。
 type PKISigner interface {
 	FactorySign(ctx context.Context, csrJSON []byte, token string, macs []string) (pki.IssuedCertificate, error)
 }
 
-// BoardSnapshot 为 PC 探测到的主板当前完整状态，供 Web 大屏渲染。
+// BoardSnapshot 为 PC 通过 HTTP GET /api/v1/status 探测到的主板快照，供 Web 大屏渲染。
 type BoardSnapshot struct {
-	IP            string            `json:"ip"`
-	Connected     bool              `json:"connected"`
-	Profile       board.Profile     `json:"profile"`
-	Stage         string            `json:"stage"` // "" / pcba / pcba-pass / aging / aging-pass / shipped
-	SN            string            `json:"sn"`
-	ClockSynced   bool              `json:"clock_synced"`
-	ClockNote     string            `json:"clock_note,omitempty"`
-	Result        board.TestSummary `json:"result"`
-	CertVerified  bool              `json:"cert_verified"`
-	CertNote      string            `json:"cert_note,omitempty"`
-	AgingScreen   string            `json:"aging_screen,omitempty"`
-	AgingFail     string            `json:"aging_fail,omitempty"`
-	AgingSummary  string            `json:"aging_summary,omitempty"`
-	Error         string            `json:"error,omitempty"`
-	UpdatedAtUTC  string            `json:"updated_at_utc"`
+	IP           string            `json:"ip"`
+	Connected    bool              `json:"connected"`
+	Profile      board.Profile     `json:"profile"`
+	Stage        string            `json:"stage"`
+	SN           string            `json:"sn"`
+	BootNonce    string            `json:"boot_nonce"`
+	ClockSynced  bool              `json:"clock_synced"`
+	ClockNote    string            `json:"clock_note,omitempty"`
+	Result       board.TestSummary `json:"result"`
+	CertVerified bool              `json:"cert_verified"`
+	CertNote     string            `json:"cert_note,omitempty"`
+	AgingScreen  string            `json:"aging_screen,omitempty"`
+	AgingFail    string            `json:"aging_fail,omitempty"`
+	AgingSummary string            `json:"aging_summary,omitempty"`
+	Error        string            `json:"error,omitempty"`
+	UpdatedAtUTC string            `json:"updated_at_utc"`
 }
 
 // ProvisionRequest 为 PCBA 写号发证请求。
@@ -68,8 +68,9 @@ type FinishRequest struct {
 	Operator     string `json:"operator"`
 }
 
-// Engine 实现 factory-test-pc-v3.md 规定的双 OS 产线工作流引擎。
+// Engine 实现方案 B（零 SSH 私钥）双 OS 产线工作流引擎。
 type Engine struct {
+	Agent  agentclient.Agent
 	PKI    PKISigner
 	Ledger *ledger.Writer
 	Now    func() time.Time
@@ -82,110 +83,72 @@ func (e *Engine) now() time.Time {
 	return time.Now().UTC()
 }
 
-// SyncClock 检测板端 UTC 时间，年份 < 2026 或与 PC 偏差 > 60s 时主动校时。
-func (e *Engine) SyncClock(ctx context.Context, r sshclient.Runner) (synced bool, note string, err error) {
-	out, _, err := r.Exec(ctx, "date -u '+%Y %s'")
-	if err != nil {
-		return false, "", fmt.Errorf("读取主板时间失败: %w", err)
-	}
-	fields := strings.Fields(strings.TrimSpace(out))
-	if len(fields) < 2 {
-		return false, "", fmt.Errorf("主板时间输出异常: %q", strings.TrimSpace(out))
-	}
-	year, err1 := strconv.Atoi(fields[0])
-	epoch, err2 := strconv.ParseInt(fields[1], 10, 64)
-	if err1 != nil || err2 != nil {
-		return false, "", fmt.Errorf("解析主板时间失败: %q", strings.TrimSpace(out))
-	}
-	pcNow := e.now()
-	diff := math.Abs(float64(pcNow.Unix() - epoch))
-	if year >= 2026 && diff <= 60 {
-		return false, fmt.Sprintf("时间正常（偏差 %.0fs）", diff), nil
-	}
-	target := pcNow.Format("2006-01-02 15:04:05")
-	cmd := fmt.Sprintf("date -u -s '%s' >/dev/null && (hwclock -w >/dev/null 2>&1 || true)", target)
-	if _, stderr, err := r.Exec(ctx, cmd); err != nil {
-		return false, "", fmt.Errorf("主动校时失败: %v %s", err, strings.TrimSpace(stderr))
-	}
-	return true, fmt.Sprintf("已校时为 %s UTC（原年份 %d，偏差 %.0fs）", target, year, diff), nil
-}
-
-// Inspect 建连后全面探测主板板型、阶段、时间、测试项与证书状态。
-func (e *Engine) Inspect(ctx context.Context, r sshclient.Runner, ip string) (BoardSnapshot, error) {
+// Inspect 调 GET /api/v1/status 获取主板状态，并在年份 < 2026 或偏差 > 60s 时主动调 POST /api/v1/sync-time。
+func (e *Engine) Inspect(ctx context.Context, ip string) (BoardSnapshot, error) {
 	snap := BoardSnapshot{
 		IP:           ip,
-		Connected:    true,
 		UpdatedAtUTC: e.now().Format(time.RFC3339),
 	}
-
-	boardOut, _, _ := r.Exec(ctx, "cat /etc/nvr/board 2>/dev/null || true")
-	snap.Profile = board.DetectProfile(boardOut)
-
-	stageOut, stderr, err := r.Exec(ctx, "factory-ctl stage")
+	st, err := e.Agent.Status(ctx, ip)
 	if err != nil {
-		snap.Error = fmt.Sprintf("读取主板阶段失败: %v %s", err, strings.TrimSpace(stderr))
-		return snap, errors.New(snap.Error)
+		snap.Error = err.Error()
+		return snap, err
 	}
-	snap.Stage, snap.SN = board.ParseStage(stageOut)
-
-	if synced, note, err := e.SyncClock(ctx, r); err == nil {
-		snap.ClockSynced = synced
-		snap.ClockNote = note
-	} else {
-		snap.ClockNote = err.Error()
+	snap.Connected = true
+	snap.Profile = board.Profile{
+		Board:    st.Board,
+		OSFamily: st.OSFamily,
+		MACCount: st.MACCount,
+	}
+	if snap.Profile.MACCount <= 0 {
+		snap.Profile = board.DetectProfile(st.Board)
+	}
+	snap.Stage = st.Stage
+	snap.SN = st.SN
+	snap.BootNonce = st.BootNonce
+	snap.CertVerified = st.CertVerified
+	snap.CertNote = st.CertNote
+	snap.AgingFail = st.AgingFail
+	snap.AgingScreen = st.AgingScreen
+	snap.AgingSummary = st.AgingSummary
+	snap.Result = board.TestSummary{
+		Board:    st.Board,
+		Stage:    st.Stage,
+		SN:       st.SN,
+		Status:   st.Overall,
+		FullPass: st.FullPass,
+		Items:    st.Items,
 	}
 
-	// 读取测试结果（PCBA 阶段必读；其他阶段用于补充 board/SN 信息）
-	if resOut, _, err := r.Exec(ctx, "factory-ctl result"); err == nil {
-		snap.Result = board.ParseResult(resOut)
-		if snap.Profile.Board == "" && snap.Result.Board != "" {
-			snap.Profile = board.DetectProfile(snap.Result.Board)
-		}
-		if snap.SN == "" && snap.Result.SN != "" {
-			snap.SN = snap.Result.SN
-		}
-	}
-
-	// 若尚未拿到 SN，尝试从设备树读取
-	if snap.SN == "" {
-		if dtSN, _, err := r.Exec(ctx, "tr -d '\\0\\r\\n' < /proc/device-tree/serial-number 2>/dev/null || true"); err == nil {
-			if s := strings.TrimSpace(dtSN); len(s) == 16 {
-				snap.SN = s
+	// 主动校时检查：年份 < 2026 或偏差 > 60s 时调用 POST /api/v1/sync-time
+	if boardTime, perr := time.Parse(time.RFC3339, st.UTCTime); perr == nil {
+		pcNow := e.now()
+		diff := math.Abs(pcNow.Sub(boardTime).Seconds())
+		if boardTime.Year() < 2026 || diff > 60 {
+			syncResp, serr := e.Agent.SyncTime(ctx, ip, proto.SyncTimeRequest{
+				BootNonce:  st.BootNonce,
+				UTCRFC3339: pcNow.Format(time.RFC3339),
+			})
+			if serr == nil && syncResp.Synced {
+				snap.ClockSynced = true
+				snap.ClockNote = fmt.Sprintf("已校时为 %s", syncResp.UTCTime)
+			} else if serr != nil {
+				snap.ClockNote = "校时失败：" + serr.Error()
 			}
-		}
-	}
-
-	switch snap.Stage {
-	case "pcba-pass", "aging-pass":
-		if snap.SN != "" {
-			out, serr, verr := r.Exec(ctx, fmt.Sprintf("factory-ctl cert-verify %s", shellQuote(snap.SN)))
-			if verr == nil {
-				snap.CertVerified = true
-				snap.CertNote = firstNonEmpty(out, "证书与 OP-TEE 私钥校验通过")
-			} else {
-				snap.CertVerified = false
-				snap.CertNote = firstNonEmpty(serr, out, verr.Error())
-			}
-		}
-		if snap.Stage == "aging-pass" {
-			if agOut, _, err := r.Exec(ctx, "cat /userdata/.factory-ctl-aging.json 2>/dev/null || true"); err == nil {
-				snap.AgingSummary = strings.TrimSpace(agOut)
-			}
-		}
-	case "aging":
-		if failOut, _, err := r.Exec(ctx, "cat /userdata/.factory-ctl-aging-fail 2>/dev/null || true"); err == nil {
-			snap.AgingFail = strings.TrimSpace(failOut)
-		}
-		if scrOut, _, err := r.Exec(ctx, "cat /run/factory-ctl/aging/screen 2>/dev/null || true"); err == nil {
-			snap.AgingScreen = strings.TrimSpace(scrOut)
+		} else {
+			snap.ClockNote = fmt.Sprintf("时间正常（偏差 %.0fs）", diff)
 		}
 	}
 
 	return snap, nil
 }
 
-// ProvisionAndSign 执行 factory-test-pc-v3.md §2.2 的 9 步 PCBA 原子写号发证流程。
-func (e *Engine) ProvisionAndSign(ctx context.Context, r sshclient.Runner, snap BoardSnapshot, req ProvisionRequest) (ProvisionResult, error) {
+// ProvisionAndSign 执行方案 B 的 PCBA 原子写号发证流：
+// 1. POST /api/v1/provision-csr（带 boot_nonce + expected_stage）
+// 2. PC 本地 HTTPS POST 平台 /api/v3/pki/factory/sign（令牌永不离开 PC）
+// 3. POST /api/v1/cert-install（灌入 + 验签 + 推进 pcba-pass）
+// 4. 写 14 列当日台账 CSV（不含令牌）
+func (e *Engine) ProvisionAndSign(ctx context.Context, snap BoardSnapshot, req ProvisionRequest) (ProvisionResult, error) {
 	req.SN = strings.TrimSpace(req.SN)
 	req.MAC1 = strings.ToLower(strings.TrimSpace(req.MAC1))
 	req.MAC2 = strings.ToLower(strings.TrimSpace(req.MAC2))
@@ -226,41 +189,49 @@ func (e *Engine) ProvisionAndSign(ctx context.Context, r sshclient.Runner, snap 
 		return failRecord(errors.New("未初始化 PKI 签发客户端"))
 	}
 
-	// 断网重扫幂等：若主板已处于 stage=pcba 且已写入相同 SN，跳过 provision --defer-pass 直接复用密钥重签
 	alreadyWrittenSameSN := snap.Stage == "pcba" && snap.SN == req.SN
-	if alreadyWrittenSameSN {
-		res.SkippedWrite = true
-	} else {
-		if !snap.Result.FullPass {
-			return failRecord(errors.New("主板尚未通过全部单项测试（full PASS），禁止写号"))
-		}
-		var provCmd string
-		if snap.Profile.MACCount >= 2 {
-			provCmd = fmt.Sprintf("factory-ctl provision --defer-pass %s %s %s",
-				shellQuote(req.SN), shellQuote(req.MAC1), shellQuote(req.MAC2))
-		} else {
-			provCmd = fmt.Sprintf("factory-ctl provision --defer-pass %s %s",
-				shellQuote(req.SN), shellQuote(req.MAC1))
-		}
-		if out, stderr, err := r.Exec(ctx, provCmd); err != nil {
-			return failRecord(fmt.Errorf("主板写号失败: %s", firstNonEmpty(stderr, out, err.Error())))
-		}
-		res.StageAfter = "pcba"
+	if !alreadyWrittenSameSN && !snap.Result.FullPass {
+		return failRecord(errors.New("主板尚未通过全部单项测试（full PASS），禁止写号"))
 	}
 
-	// 第 6-8 步：盒内生密出 CSR → PC HTTPS 直签 → 灌入证书并验签
-	issued, err := e.signAndInstall(ctx, r, req.SN, req.MAC1, req.MAC2, req.Token)
+	provResp, err := e.Agent.ProvisionCSR(ctx, snap.IP, proto.ProvisionCSRRequest{
+		BootNonce:     snap.BootNonce,
+		ExpectedStage: snap.Stage,
+		SN:            req.SN,
+		MAC1:          req.MAC1,
+		MAC2:          req.MAC2,
+	})
+	if err != nil {
+		return failRecord(fmt.Errorf("主板写号/生密失败: %w", err))
+	}
+	res.SkippedWrite = !provResp.Provisioned
+	res.StageAfter = "pcba"
+
+	var macs []string
+	if req.MAC1 != "" {
+		macs = append(macs, req.MAC1)
+	}
+	if req.MAC2 != "" {
+		macs = append(macs, req.MAC2)
+	}
+	issued, err := e.PKI.FactorySign(ctx, provResp.CSR, req.Token, macs)
 	if err != nil {
 		return failRecord(err)
 	}
 	res.CertSN = issued.CertificateSN
 	res.CertExpiresAt = issued.ExpiresAtUTC()
 
-	// 第 9 步：验签全部通过后才推进 stage -> pcba-pass
-	if out, stderr, err := r.Exec(ctx, "factory-ctl stage set pcba-pass"); err != nil {
-		return failRecord(fmt.Errorf("推进 stage 至 pcba-pass 失败: %s", firstNonEmpty(stderr, out, err.Error())))
+	instResp, err := e.Agent.CertInstall(ctx, snap.IP, proto.CertInstallRequest{
+		BootNonce:      snap.BootNonce,
+		ExpectedStage:  "pcba",
+		SN:             req.SN,
+		CertificatePEM: issued.CertificatePEM,
+		CAChainPEM:     issued.CAChainPEM,
+	})
+	if err != nil {
+		return failRecord(fmt.Errorf("主板灌入/验签证书失败: %w", err))
 	}
-	res.StageAfter = "pcba-pass"
+	res.StageAfter = instResp.Stage
 
 	res.LedgerFile = e.appendLedger(ledger.Record{
 		Station:       "pcba",
@@ -272,7 +243,7 @@ func (e *Engine) ProvisionAndSign(ctx context.Context, r sshclient.Runner, snap 
 		CertSN:        res.CertSN,
 		CertExpiresAt: res.CertExpiresAt,
 		StageBefore:   stageLabel(snap.Stage),
-		StageAfter:    "pcba-pass",
+		StageAfter:    res.StageAfter,
 		Result:        "PASS",
 		Operator:      req.Operator,
 	}, req.Token)
@@ -281,11 +252,8 @@ func (e *Engine) ProvisionAndSign(ctx context.Context, r sshclient.Runner, snap 
 }
 
 // ResignPCBA 针对已处于 pcba-pass 但缺少有效证书的板子执行幂等补签（--reuse 不重复扣配额）。
-func (e *Engine) ResignPCBA(ctx context.Context, r sshclient.Runner, snap BoardSnapshot, token, operator string) (ProvisionResult, error) {
-	res := ProvisionResult{
-		SN:         snap.SN,
-		StageAfter: snap.Stage,
-	}
+func (e *Engine) ResignPCBA(ctx context.Context, snap BoardSnapshot, token, operator string) (ProvisionResult, error) {
+	res := ProvisionResult{SN: snap.SN, StageAfter: snap.Stage}
 	if snap.Stage != "pcba-pass" {
 		return res, fmt.Errorf("当前阶段为 %s，补签仅适用于 pcba-pass", stageLabel(snap.Stage))
 	}
@@ -295,141 +263,86 @@ func (e *Engine) ResignPCBA(ctx context.Context, r sshclient.Runner, snap BoardS
 	if strings.TrimSpace(token) == "" {
 		return res, errors.New("未设置产测令牌（factory_token）")
 	}
-	issued, err := e.signAndInstall(ctx, r, snap.SN, "", "", token)
+
+	provResp, err := e.Agent.ProvisionCSR(ctx, snap.IP, proto.ProvisionCSRRequest{
+		BootNonce:     snap.BootNonce,
+		ExpectedStage: "pcba-pass",
+		SN:            snap.SN,
+	})
 	if err != nil {
 		e.appendLedger(ledger.Record{
-			Station:      "pcba-resign",
-			Board:        snap.Profile.Board,
-			OSFamily:     snap.Profile.OSFamily,
-			DeviceSN:     snap.SN,
-			StageBefore:  "pcba-pass",
-			StageAfter:   "pcba-pass",
-			Result:       "FAIL",
-			ErrorMessage: err.Error(),
-			Operator:     operator,
+			Station: "pcba-resign", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
+			DeviceSN: snap.SN, StageBefore: "pcba-pass", StageAfter: "pcba-pass",
+			Result: "FAIL", ErrorMessage: err.Error(), Operator: operator,
+		}, token)
+		return res, err
+	}
+
+	issued, err := e.PKI.FactorySign(ctx, provResp.CSR, token, nil)
+	if err != nil {
+		e.appendLedger(ledger.Record{
+			Station: "pcba-resign", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
+			DeviceSN: snap.SN, StageBefore: "pcba-pass", StageAfter: "pcba-pass",
+			Result: "FAIL", ErrorMessage: err.Error(), Operator: operator,
 		}, token)
 		return res, err
 	}
 	res.CertSN = issued.CertificateSN
 	res.CertExpiresAt = issued.ExpiresAtUTC()
+
+	if _, err := e.Agent.CertInstall(ctx, snap.IP, proto.CertInstallRequest{
+		BootNonce:      snap.BootNonce,
+		ExpectedStage:  "pcba-pass",
+		SN:             snap.SN,
+		CertificatePEM: issued.CertificatePEM,
+		CAChainPEM:     issued.CAChainPEM,
+	}); err != nil {
+		e.appendLedger(ledger.Record{
+			Station: "pcba-resign", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
+			DeviceSN: snap.SN, StageBefore: "pcba-pass", StageAfter: "pcba-pass",
+			Result: "FAIL", ErrorMessage: err.Error(), Operator: operator,
+		}, token)
+		return res, err
+	}
+
 	res.LedgerFile = e.appendLedger(ledger.Record{
-		Station:       "pcba-resign",
-		Board:         snap.Profile.Board,
-		OSFamily:      snap.Profile.OSFamily,
-		DeviceSN:      snap.SN,
-		CertSN:        res.CertSN,
-		CertExpiresAt: res.CertExpiresAt,
-		StageBefore:   "pcba-pass",
-		StageAfter:    "pcba-pass",
-		Result:        "PASS",
-		Operator:      operator,
+		Station: "pcba-resign", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
+		DeviceSN: snap.SN, CertSN: res.CertSN, CertExpiresAt: res.CertExpiresAt,
+		StageBefore: "pcba-pass", StageAfter: "pcba-pass", Result: "PASS", Operator: operator,
 	}, token)
 	return res, nil
 }
 
-// Finish 执行老化后出货收尾（aging-pass -> shipped）。
-func (e *Engine) Finish(ctx context.Context, r sshclient.Runner, snap BoardSnapshot, req FinishRequest) (string, error) {
+// Finish 执行老化后出货收尾（POST /api/v1/finish：aging-pass -> shipped）。
+func (e *Engine) Finish(ctx context.Context, snap BoardSnapshot, req FinishRequest) (string, error) {
 	if snap.Stage != "aging-pass" {
 		return "", fmt.Errorf("当前阶段为 %s，出货收尾仅允许在 aging-pass 执行", stageLabel(snap.Stage))
 	}
 	if snap.Profile.OSFamily == "ipc-os" && !req.QCConfirmed {
 		return "", errors.New("ipc-os 出货前必须先确认已完成 factory-qc 感官复检")
 	}
-	var cmd string
-	switch req.FinishAction {
-	case "", "none":
-		cmd = "factory-ctl finish --no-poweroff"
-	case "reboot":
-		cmd = "factory-ctl finish --reboot"
-	case "poweroff":
-		cmd = "factory-ctl finish"
-	default:
-		return "", fmt.Errorf("不支持的 finish_action: %s", req.FinishAction)
+	action := strings.TrimSpace(req.FinishAction)
+	if action == "" {
+		action = "none"
 	}
-	out, stderr, err := r.Exec(ctx, cmd)
-	if err != nil {
-		msg := firstNonEmpty(stderr, out, err.Error())
+	if _, err := e.Agent.Finish(ctx, snap.IP, proto.FinishRequest{
+		BootNonce:     snap.BootNonce,
+		ExpectedStage: "aging-pass",
+		Action:        action,
+		QCConfirmed:   req.QCConfirmed,
+	}); err != nil {
 		e.appendLedger(ledger.Record{
-			Station:      "finish",
-			Board:        snap.Profile.Board,
-			OSFamily:     snap.Profile.OSFamily,
-			DeviceSN:     snap.SN,
-			StageBefore:  "aging-pass",
-			StageAfter:   "aging-pass",
-			Result:       "FAIL",
-			ErrorMessage: msg,
-			Operator:     req.Operator,
+			Station: "finish", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
+			DeviceSN: snap.SN, StageBefore: "aging-pass", StageAfter: "aging-pass",
+			Result: "FAIL", ErrorMessage: err.Error(), Operator: req.Operator,
 		})
-		return "", fmt.Errorf("出货收尾失败: %s", msg)
+		return "", fmt.Errorf("出货收尾失败: %w", err)
 	}
-	ledgerFile := e.appendLedger(ledger.Record{
-		Station:     "finish",
-		Board:       snap.Profile.Board,
-		OSFamily:    snap.Profile.OSFamily,
-		DeviceSN:    snap.SN,
-		StageBefore: "aging-pass",
-		StageAfter:  "shipped",
-		Result:      "PASS",
-		Operator:    req.Operator,
-	})
-	return ledgerFile, nil
-}
-
-// signAndInstall 封装第 6-8 步：csr → PC HTTPS 直签 → 板端 0600 临时目录 cert-install → cert-verify。
-func (e *Engine) signAndInstall(ctx context.Context, r sshclient.Runner, sn, mac1, mac2, token string) (pki.IssuedCertificate, error) {
-	csrCmd := fmt.Sprintf("factory-ctl csr %s", shellQuote(sn))
-	if mac1 != "" {
-		csrCmd = fmt.Sprintf("factory-ctl csr %s %s", shellQuote(sn), shellQuote(mac1))
-	}
-	csrOut, csrErr, err := r.Exec(ctx, csrCmd)
-	if err != nil {
-		return pki.IssuedCertificate{}, fmt.Errorf("主板生成 CSR 失败: %s", firstNonEmpty(csrErr, csrOut, err.Error()))
-	}
-	csrJSON := extractJSONObject(csrOut)
-	if csrJSON == "" {
-		return pki.IssuedCertificate{}, fmt.Errorf("主板 CSR 输出不含有效 JSON: %s", strings.TrimSpace(csrOut))
-	}
-
-	var macs []string
-	if mac1 != "" {
-		macs = append(macs, mac1)
-	}
-	if mac2 != "" {
-		macs = append(macs, mac2)
-	}
-	issued, err := e.PKI.FactorySign(ctx, []byte(csrJSON), token, macs)
-	if err != nil {
-		return pki.IssuedCertificate{}, err
-	}
-
-	// 通过 base64 安全写入板端 /tmp 临时目录（0700 目录 + 0600 文件，trap 退出即删）
-	certB64 := base64.StdEncoding.EncodeToString([]byte(issued.CertificatePEM))
-	caB64 := base64.StdEncoding.EncodeToString([]byte(issued.CAChainPEM))
-	installScript := fmt.Sprintf(
-		"set -eu; umask 077; tmp=$(mktemp -d /tmp/factory-pc.XXXXXX); trap 'rm -rf \"$tmp\"' EXIT INT TERM; "+
-			"printf '%%s' %s | base64 -d > \"$tmp/device.crt\"; chmod 600 \"$tmp/device.crt\"; ",
-		shellQuote(certB64),
-	)
-	if strings.TrimSpace(issued.CAChainPEM) != "" {
-		installScript += fmt.Sprintf(
-			"printf '%%s' %s | base64 -d > \"$tmp/ca-chain.pem\"; chmod 600 \"$tmp/ca-chain.pem\"; "+
-				"factory-ctl cert-install \"$tmp/device.crt\" \"$tmp/ca-chain.pem\" %s",
-			shellQuote(caB64), shellQuote(sn),
-		)
-	} else {
-		installScript += fmt.Sprintf(
-			"factory-ctl cert-install \"$tmp/device.crt\" '' %s",
-			shellQuote(sn),
-		)
-	}
-	if out, stderr, err := r.Exec(ctx, installScript); err != nil {
-		return pki.IssuedCertificate{}, fmt.Errorf("灌入设备证书失败: %s", firstNonEmpty(stderr, out, err.Error()))
-	}
-
-	if out, stderr, err := r.Exec(ctx, fmt.Sprintf("factory-ctl cert-verify %s", shellQuote(sn))); err != nil {
-		return pki.IssuedCertificate{}, fmt.Errorf("设备证书验签失败: %s", firstNonEmpty(stderr, out, err.Error()))
-	}
-	return issued, nil
+	return e.appendLedger(ledger.Record{
+		Station: "finish", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
+		DeviceSN: snap.SN, StageBefore: "aging-pass", StageAfter: "shipped",
+		Result: "PASS", Operator: req.Operator,
+	}), nil
 }
 
 func (e *Engine) appendLedger(rec ledger.Record, secretTokens ...string) string {
@@ -445,26 +358,4 @@ func stageLabel(s string) string {
 		return "<empty>"
 	}
 	return s
-}
-
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if s := strings.TrimSpace(v); s != "" {
-			return s
-		}
-	}
-	return ""
-}
-
-func extractJSONObject(s string) string {
-	start := strings.Index(s, "{")
-	end := strings.LastIndex(s, "}")
-	if start < 0 || end < start {
-		return ""
-	}
-	return strings.TrimSpace(s[start : end+1])
 }

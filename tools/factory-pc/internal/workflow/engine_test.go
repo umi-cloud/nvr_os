@@ -7,75 +7,92 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"umi-factory-pc/internal/agent"
+	"umi-factory-pc/internal/agentclient"
 	"umi-factory-pc/internal/ledger"
 	"umi-factory-pc/internal/pki"
+	"umi-factory-pc/internal/proto"
 )
 
-type mockRunner struct {
-	mu       sync.Mutex
-	cmds     []string
-	board    string
-	stage    string
-	sn       string
-	dateOut  string
-	resOut   string
-	csrOut   string
-	certOK   bool
-	failCmd  string
-	failMsg  string
+type mockExec struct {
+	mu          sync.Mutex
+	calls       [][]string
+	board       string
+	stage       string
+	sn          string
+	resOut      string
+	csrOut      string
+	certOK      bool
+	boardTime   time.Time
+	dateSetArg  string
+	finishCalls int
 }
 
-func (m *mockRunner) Exec(_ context.Context, cmd string) (string, string, error) {
+func (m *mockExec) Run(_ context.Context, name string, args ...string) (string, string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.cmds = append(m.cmds, cmd)
-	if m.failCmd != "" && strings.Contains(cmd, m.failCmd) {
-		return "", m.failMsg, errors.New("mock fail")
+	m.calls = append(m.calls, append([]string{name}, args...))
+
+	if name == "date" && len(args) >= 3 && args[0] == "-u" && args[1] == "-s" {
+		m.dateSetArg = args[2]
+		if parsed, err := time.Parse("2006-01-02 15:04:05", args[2]); err == nil {
+			m.boardTime = parsed.UTC()
+		}
+		return "", "", nil
 	}
-	switch {
-	case strings.HasPrefix(cmd, "cat /etc/nvr/board"):
-		return m.board + "\n", "", nil
-	case cmd == "factory-ctl stage":
+	if name == "hwclock" {
+		return "", "", nil
+	}
+	if len(args) == 0 {
+		return "", "no subcmd", errors.New("no subcmd")
+	}
+	switch args[0] {
+	case "stage":
+		if len(args) == 3 && args[1] == "set" {
+			m.stage = args[2]
+			return "stage -> " + args[2] + "\n", "", nil
+		}
 		if strings.Contains(m.board, "-ipc") {
 			return "stage: " + stageLabel(m.stage) + "\nsn   : " + m.sn + "\n", "", nil
 		}
 		return stageLabel(m.stage) + "\n", "", nil
-	case strings.HasPrefix(cmd, "date -u '+%Y %s'"):
-		return m.dateOut + "\n", "", nil
-	case strings.HasPrefix(cmd, "date -u -s "):
-		return "", "", nil
-	case cmd == "factory-ctl result":
+	case "result":
 		return m.resOut, "", nil
-	case strings.HasPrefix(cmd, "factory-ctl provision --defer-pass"):
+	case "provision":
+		// 校验无 shell 拼接且使用 --defer-pass
 		m.stage = "pcba"
-		parts := strings.Fields(cmd)
-		if len(parts) >= 4 {
-			m.sn = strings.Trim(parts[3], "'")
+		if len(args) >= 3 && args[1] == "--defer-pass" {
+			m.sn = args[2]
 		}
-		// 模拟 factory-ctl provision --defer-pass 消费本次 PASS 摘要并写入已落盘的 SN
 		m.resOut = `{"board":"` + m.board + `","stage":"pcba","sn":"` + m.sn + `","result":"PROVISIONED","full":false}`
 		return "provisioned (deferred), stage=pcba\n", "", nil
-	case strings.HasPrefix(cmd, "factory-ctl csr "):
+	case "csr":
 		return m.csrOut, "", nil
-	case strings.Contains(cmd, "factory-ctl cert-install"):
+	case "cert-install":
+		if len(args) < 2 {
+			return "", "missing cert", errors.New("missing cert")
+		}
+		if _, err := os.Stat(args[1]); err != nil {
+			return "", "cert file missing", err
+		}
 		m.certOK = true
 		return "installed\n", "", nil
-	case strings.HasPrefix(cmd, "factory-ctl cert-verify"):
+	case "cert-verify":
 		if !m.certOK {
 			return "", "cert missing", errors.New("verify failed")
 		}
 		return "cert verify ok\n", "", nil
-	case cmd == "factory-ctl stage set pcba-pass":
-		m.stage = "pcba-pass"
-		return "stage -> pcba-pass\n", "", nil
-	case strings.HasPrefix(cmd, "factory-ctl finish"):
+	case "finish":
+		m.finishCalls++
 		m.stage = "shipped"
 		return "finished, stage -> shipped\n", "", nil
 	default:
@@ -83,105 +100,185 @@ func (m *mockRunner) Exec(_ context.Context, cmd string) (string, string, error)
 	}
 }
 
-func (m *mockRunner) Close() error { return nil }
+func startMockAgent(t *testing.T, ex *mockExec, factoryKey string, onFinish func(string)) (*agent.Server, *httptest.Server, *agentclient.HTTPClient, string) {
+	t.Helper()
+	agSrv, err := agent.NewServer(agent.Options{
+		FactoryCtlBin: "/usr/local/sbin/factory-ctl",
+		FactoryKey:    factoryKey,
+		Exec:          ex,
+		ReadFile: func(path string) ([]byte, error) {
+			if path == agent.DefaultBoardFile {
+				return []byte(ex.board + "\n"), nil
+			}
+			return nil, os.ErrNotExist
+		},
+		Now:      func() time.Time { ex.mu.Lock(); defer ex.mu.Unlock(); return ex.boardTime },
+		OnFinish: onFinish,
+	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	ts := httptest.NewServer(agSrv.Handler())
+	t.Cleanup(ts.Close)
+	u, _ := url.Parse(ts.URL)
+	port, _ := strconv.Atoi(u.Port())
+	cli := &agentclient.HTTPClient{Port: port, FactoryKey: factoryKey, Client: ts.Client()}
+	return agSrv, ts, cli, u.Hostname()
+}
 
-func TestFullNVRProvisionRetryAndNoTokenLeak(t *testing.T) {
-	const secretTok = "FT-SUPER-SECRET-TOKEN-999"
+func TestShippedHardLockAndFactoryKey(t *testing.T) {
+	// 1. stage=shipped 硬锁拒启
+	exShipped := &mockExec{board: "rv1126b-sata", stage: "shipped", sn: "UMI0000000000001"}
+	srv, _ := agent.NewServer(agent.Options{Exec: exShipped, ReadFile: func(string) ([]byte, error) { return nil, os.ErrNotExist }})
+	if _, _, err := srv.CheckAllowed(context.Background()); !errors.Is(err, agent.ErrShippedBlocked) {
+		t.Fatalf("stage=shipped must be blocked, got %v", err)
+	}
+
+	// 2. 老开发板“空 stage + 非空 SN”同样硬锁拒启
+	exLegacy := &mockExec{
+		board:  "rk3566-sata",
+		stage:  "",
+		resOut: `{"board":"rk3566-sata","stage":"","sn":"LEGACY0000000001","result":"PASS","full":true}`,
+	}
+	srv2, _ := agent.NewServer(agent.Options{Exec: exLegacy, ReadFile: func(string) ([]byte, error) { return nil, os.ErrNotExist }})
+	if _, _, err := srv2.CheckAllowed(context.Background()); !errors.Is(err, agent.ErrShippedBlocked) {
+		t.Fatalf("empty stage + non-empty SN must be blocked, got %v", err)
+	}
+
+	// 3. X-Factory-Key 校验：缺失或错误返回 401
+	ex := &mockExec{board: "rv1126b-sata", stage: "", boardTime: time.Date(2026, 12, 13, 6, 0, 0, 0, time.UTC)}
+	_, ts, _, _ := startMockAgent(t, ex, "workshop-key-1", nil)
+	resp, err := ts.Client().Get(ts.URL + proto.PathStatus)
+	if err != nil {
+		t.Fatalf("GET failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without X-Factory-Key, got %d", resp.StatusCode)
+	}
+}
+
+func TestEndToEndPlanBProvisionIdempotentAnd409Guards(t *testing.T) {
+	const secretTok = "FT-PLANB-SECRET-TOKEN-888"
 	const sn = "UMI0000000000001"
-	fixedNow := time.Date(2026, 12, 13, 4, 30, 0, 0, time.UTC)
+	pcNow := time.Date(2026, 12, 13, 6, 30, 0, 0, time.UTC)
 
-	var pkiCalls int
-	var failFirstPKI = true
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ex := &mockExec{
+		board:     "rv1126b-sata",
+		stage:     "",
+		boardTime: time.Date(2017, 8, 4, 0, 0, 0, 0, time.UTC), // 触发主动校时
+		resOut:    `{"item":"tee","pass":true,"msg":"ok","sec":1}` + "\n" + `{"board":"rv1126b-nvr-sata","stage":"","sn":"","result":"PASS","full":true}`,
+		csrOut:    `{"device_sn":"UMI0000000000001","csr_pem":"-----BEGIN CERTIFICATE REQUEST-----\nMOCK\n-----END CERTIFICATE REQUEST-----\n"}`,
+	}
+	agSrv, _, agCli, ip := startMockAgent(t, ex, "line-A", nil)
+
+	// 测试 1：错误 boot_nonce 必须返回 409 Conflict
+	_, err := agCli.ProvisionCSR(context.Background(), ip, proto.ProvisionCSRRequest{
+		BootNonce: "wrong-nonce", ExpectedStage: "", SN: sn, MAC1: "02:aa:bb:cc:dd:01", MAC2: "02:aa:bb:cc:dd:02",
+	})
+	var apiErr *agentclient.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on wrong boot_nonce, got %v", err)
+	}
+
+	// 测试 2：错误 expected_stage 必须返回 409 Conflict
+	_, err = agCli.ProvisionCSR(context.Background(), ip, proto.ProvisionCSRRequest{
+		BootNonce: agSrv.BootNonce(), ExpectedStage: "pcba", SN: sn, MAC1: "02:aa:bb:cc:dd:01", MAC2: "02:aa:bb:cc:dd:02",
+	})
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on wrong expected_stage, got %v", err)
+	}
+
+	// 启动模拟云平台（首次模拟断网/500，第二次成功签发）
+	failFirst := true
+	pkiCalls := 0
+	pkiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		pkiCalls++
 		var req map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "bad json", http.StatusBadRequest)
-			return
-		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
 		if req["enroll_token"] != secretTok {
 			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"code":"unauthenticated","message":"bad token"}`))
 			return
 		}
-		if failFirstPKI {
-			failFirstPKI = false
+		if failFirst {
+			failFirst = false
 			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte(`{"message":"upstream busy"}`))
+			_, _ = w.Write([]byte(`{"message":"temporary outage"}`))
 			return
 		}
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(pki.IssuedCertificate{
 			CertificatePEM: "-----BEGIN CERTIFICATE-----\nMOCKCERT\n-----END CERTIFICATE-----\n",
 			CAChainPEM:     "-----BEGIN CERTIFICATE-----\nMOCKCA\n-----END CERTIFICATE-----\n",
-			CertificateSN:  "ABC123",
-			ExpiresAtMs:    fixedNow.Add(365 * 24 * time.Hour).UnixMilli(),
+			CertificateSN:  "CERT999",
+			ExpiresAtMs:    pcNow.Add(365 * 24 * time.Hour).UnixMilli(),
 		})
 	}))
-	defer srv.Close()
+	defer pkiSrv.Close()
 
 	logDir := t.TempDir()
 	eng := &Engine{
-		PKI:    &pki.Client{URL: srv.URL, HTTPClient: srv.Client()},
-		Ledger: &ledger.Writer{Dir: logDir, Now: func() time.Time { return fixedNow }},
-		Now:    func() time.Time { return fixedNow },
-	}
-	runner := &mockRunner{
-		board:   "rv1126b-sata",
-		stage:   "",
-		dateOut: "2017 1500000000", // 触发主动校时
-		resOut:  `{"item":"tee","pass":true,"msg":"ok","sec":1}` + "\n" + `{"board":"rv1126b-nvr-sata","stage":"","sn":"","result":"PASS","full":true}`,
-		csrOut:  `{"device_sn":"UMI0000000000001","csr_pem":"-----BEGIN CERTIFICATE REQUEST-----\nMOCK\n-----END CERTIFICATE REQUEST-----\n"}`,
+		Agent:  agCli,
+		PKI:    &pki.Client{URL: pkiSrv.URL, HTTPClient: pkiSrv.Client()},
+		Ledger: &ledger.Writer{Dir: logDir, Now: func() time.Time { return pcNow }},
+		Now:    func() time.Time { return pcNow },
 	}
 
-	snap, err := eng.Inspect(context.Background(), runner, "192.168.10.50")
+	// Inspect 触发主动校时
+	snap, err := eng.Inspect(context.Background(), ip)
 	if err != nil {
 		t.Fatalf("Inspect failed: %v", err)
 	}
-	if !snap.ClockSynced {
-		t.Fatal("expected SyncClock to run for year 2017")
+	if !snap.ClockSynced || ex.dateSetArg == "" {
+		t.Fatalf("expected clock sync to execute date -u -s, snap=%+v", snap)
 	}
 
-	// 第一次尝试：写号成功但平台失败 -> 停在 stage=pcba
-	_, err = eng.ProvisionAndSign(context.Background(), runner, snap, ProvisionRequest{
+	// 首次写号成功但平台 500 -> 主板停在 stage=pcba
+	_, err = eng.ProvisionAndSign(context.Background(), snap, ProvisionRequest{
 		SN: sn, MAC1: "02:aa:bb:cc:dd:01", MAC2: "02:aa:bb:cc:dd:02", Token: secretTok, Operator: "op1",
 	})
 	if err == nil {
-		t.Fatal("first attempt should fail on PKI 500")
+		t.Fatal("expected first ProvisionAndSign to fail on PKI 500")
 	}
-	if runner.stage != "pcba" {
-		t.Fatalf("board must remain in stage=pcba after PKI failure, got %q", runner.stage)
+	if ex.stage != "pcba" {
+		t.Fatalf("expected stage=pcba after PKI failure, got %q", ex.stage)
 	}
 
-	// 第二次重扫同一 SN：应跳过 provision --defer-pass，幂等复用密钥完成发证并置 pcba-pass
-	snap2, err := eng.Inspect(context.Background(), runner, "192.168.10.50")
+	// 换不同 SN 尝试覆盖必须返回 409
+	_, err = agCli.ProvisionCSR(context.Background(), ip, proto.ProvisionCSRRequest{
+		BootNonce: agSrv.BootNonce(), ExpectedStage: "pcba", SN: "UMI0000000000999", MAC1: "02:aa:bb:cc:dd:01", MAC2: "02:aa:bb:cc:dd:02",
+	})
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on different SN overwrite, got %v", err)
+	}
+
+	// 重扫同 SN 幂等重试：跳过 provision --defer-pass，复用密钥完成发证并推进至 pcba-pass
+	snap2, err := eng.Inspect(context.Background(), ip)
 	if err != nil {
 		t.Fatalf("second Inspect failed: %v", err)
 	}
-	res, err := eng.ProvisionAndSign(context.Background(), runner, snap2, ProvisionRequest{
+	res, err := eng.ProvisionAndSign(context.Background(), snap2, ProvisionRequest{
 		SN: sn, MAC1: "02:aa:bb:cc:dd:01", MAC2: "02:aa:bb:cc:dd:02", Token: secretTok, Operator: "op1",
 	})
 	if err != nil {
 		t.Fatalf("idempotent retry failed: %v", err)
 	}
-	if !res.SkippedWrite || res.StageAfter != "pcba-pass" || res.CertSN != "ABC123" || pkiCalls != 2 {
+	if !res.SkippedWrite || res.StageAfter != "pcba-pass" || res.CertSN != "CERT999" || pkiCalls != 2 {
 		t.Fatalf("unexpected retry result: %+v pkiCalls=%d", res, pkiCalls)
 	}
 
-	// 安全红线 1：SSH 命令记录中绝不能出现 factory_token 明文
-	for _, c := range runner.cmds {
-		if strings.Contains(c, secretTok) {
-			t.Fatalf("SECURITY VIOLATION: token leaked in SSH command: %s", c)
+	// 安全红线：板端任何执行参数与 CSV 台账绝不含 token 明文
+	for _, call := range ex.calls {
+		if strings.Contains(strings.Join(call, " "), secretTok) {
+			t.Fatalf("SECURITY VIOLATION: token leaked to board exec: %v", call)
 		}
 	}
-	// 安全红线 2：CSV 台账存在、14 列对齐、绝不含 factory_token 明文
-	csvPath := filepath.Join(logDir, "factory-log-20261213.csv")
-	rawCSV, err := os.ReadFile(csvPath)
+	rawCSV, err := os.ReadFile(filepath.Join(logDir, "factory-log-20261213.csv"))
 	if err != nil {
 		t.Fatalf("read CSV failed: %v", err)
 	}
 	if strings.Contains(string(rawCSV), secretTok) {
-		t.Fatal("SECURITY VIOLATION: token leaked in CSV ledger")
+		t.Fatal("SECURITY VIOLATION: token leaked into CSV")
 	}
 	rows, err := csv.NewReader(strings.NewReader(string(rawCSV))).ReadAll()
 	if err != nil || len(rows) != 3 || len(rows[0]) != 14 {
@@ -189,52 +286,44 @@ func TestFullNVRProvisionRetryAndNoTokenLeak(t *testing.T) {
 	}
 }
 
-func TestConflict409AndIPCFinishGate(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusConflict)
-		_, _ = w.Write([]byte(`{"code":"conflict","message":"key mismatch"}`))
-	}))
-	defer srv.Close()
+func TestIPCFinishQCGateAndAsyncShutdown(t *testing.T) {
+	finishCh := make(chan string, 1)
+	ex := &mockExec{
+		board:     "rv1126b-ipc",
+		stage:     "aging-pass",
+		sn:        "IPC0000000000001",
+		certOK:    true,
+		boardTime: time.Date(2026, 12, 13, 6, 30, 0, 0, time.UTC),
+		resOut:    `{"board":"rv1126b-ipc","stage":"aging-pass","sn":"IPC0000000000001","overall":"PASS","full_pass":true}`,
+	}
+	_, _, agCli, ip := startMockAgent(t, ex, "", func(action string) {
+		finishCh <- action
+	})
 
 	eng := &Engine{
-		PKI:    &pki.Client{URL: srv.URL, HTTPClient: srv.Client()},
+		Agent:  agCli,
 		Ledger: &ledger.Writer{Dir: t.TempDir()},
-		Now:    func() time.Time { return time.Date(2026, 12, 13, 5, 0, 0, 0, time.UTC) },
+		Now:    func() time.Time { return time.Date(2026, 12, 13, 6, 30, 0, 0, time.UTC) },
 	}
-	ipcRunner := &mockRunner{
-		board:   "rv1126b-ipc",
-		stage:   "pcba",
-		sn:      "IPC0000000000001",
-		dateOut: "2026 1797138000",
-		resOut:  `{"board":"rv1126b-ipc","stage":"pcba","sn":"IPC0000000000001","overall":"PASS","full_pass":true}`,
-		csrOut:  `{"device_sn":"IPC0000000000001","csr_pem":"MOCK"}`,
-	}
-
-	snap, err := eng.Inspect(context.Background(), ipcRunner, "192.168.10.60")
+	snap, err := eng.Inspect(context.Background(), ip)
 	if err != nil {
 		t.Fatalf("IPC Inspect failed: %v", err)
 	}
-	_, err = eng.ProvisionAndSign(context.Background(), ipcRunner, snap, ProvisionRequest{
-		SN: "IPC0000000000001", MAC1: "02:aa:bb:cc:dd:99", Token: "tok",
-	})
-	if err == nil || !strings.Contains(err.Error(), "409") {
-		t.Fatalf("expected 409 conflict Chinese error, got: %v", err)
+	if _, err := eng.Finish(context.Background(), snap, FinishRequest{FinishAction: "reboot", QCConfirmed: false}); err == nil {
+		t.Fatal("ipc-os finish without QCConfirmed must fail")
 	}
-	if ipcRunner.stage != "pcba" {
-		t.Fatalf("stage must stay pcba on 409, got %s", ipcRunner.stage)
-	}
-
-	// IPC aging-pass 出货门禁：未确认 factory-qc 必须拦截
-	ipcRunner.stage = "aging-pass"
-	ipcRunner.certOK = true
-	snapFinish, _ := eng.Inspect(context.Background(), ipcRunner, "192.168.10.60")
-	if _, err := eng.Finish(context.Background(), ipcRunner, snapFinish, FinishRequest{FinishAction: "none", QCConfirmed: false}); err == nil {
-		t.Fatal("ipc-os finish without QCConfirmed should be blocked")
-	}
-	if _, err := eng.Finish(context.Background(), ipcRunner, snapFinish, FinishRequest{FinishAction: "none", QCConfirmed: true}); err != nil {
+	if _, err := eng.Finish(context.Background(), snap, FinishRequest{FinishAction: "reboot", QCConfirmed: true, Operator: "qc1"}); err != nil {
 		t.Fatalf("ipc-os finish with QCConfirmed failed: %v", err)
 	}
-	if ipcRunner.stage != "shipped" {
-		t.Fatalf("expected stage=shipped after finish, got %s", ipcRunner.stage)
+	if ex.stage != "shipped" {
+		t.Fatalf("expected stage=shipped, got %s", ex.stage)
+	}
+	select {
+	case got := <-finishCh:
+		if got != "reboot" {
+			t.Fatalf("expected OnFinish(reboot), got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnFinish callback not triggered")
 	}
 }

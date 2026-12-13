@@ -1,0 +1,576 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"umi-factory-pc/internal/board"
+	"umi-factory-pc/internal/proto"
+)
+
+const (
+	DefaultFactoryCtlBin = "/usr/local/sbin/factory-ctl"
+	DefaultBoardFile     = "/etc/nvr/board"
+	DefaultDTSerialFile  = "/proc/device-tree/serial-number"
+	DefaultAgingFailFile = "/userdata/.factory-ctl-aging-fail"
+	DefaultAgingScrFile  = "/run/factory-ctl/aging/screen"
+	DefaultAgingJSONFile = "/userdata/.factory-ctl-aging.json"
+)
+
+// ErrShippedBlocked 表示设备已出货（或老开发板“空 stage + 非空 SN”），硬锁禁止启动或提供服务。
+var ErrShippedBlocked = errors.New("device is shipped or already provisioned without factory stage; refusing to run factory-agent")
+
+// Executor 抽象受限子命令执行，真实实现严格使用 exec.CommandContext 固定参数数组，绝不拼 shell。
+type Executor interface {
+	Run(ctx context.Context, name string, args ...string) (stdout, stderr string, err error)
+}
+
+// OSExecutor 使用 os/exec 直接执行受限二进制。
+type OSExecutor struct{}
+
+func (OSExecutor) Run(ctx context.Context, name string, args ...string) (string, string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	return outBuf.String(), errBuf.String(), err
+}
+
+// Options 配置板端 factory-agent。
+type Options struct {
+	FactoryCtlBin string
+	FactoryKey    string
+	Exec          Executor
+	ReadFile      func(path string) ([]byte, error)
+	Now           func() time.Time
+	OnFinish      func(action string) // 写完 HTTP 200 响应后异步触发退出与关机/重启
+}
+
+// Server 为板端受限产测代理（5 个固定 HTTP 接口，无任意命令执行）。
+type Server struct {
+	ctlBin     string
+	factoryKey string
+	bootNonce  string
+	exec       Executor
+	readFile   func(path string) ([]byte, error)
+	nowFn      func() time.Time
+	onFinish   func(action string)
+
+	opMu sync.Mutex // 串行化所有写操作，防并发写号/发证/收尾
+}
+
+// NewServer 创建板端代理，并在初始化时生成 128-bit 随机 boot_nonce。
+func NewServer(opts Options) (*Server, error) {
+	var nonceBytes [16]byte
+	if _, err := rand.Read(nonceBytes[:]); err != nil {
+		return nil, fmt.Errorf("生成 boot_nonce 失败: %w", err)
+	}
+	bin := strings.TrimSpace(opts.FactoryCtlBin)
+	if bin == "" {
+		bin = DefaultFactoryCtlBin
+	}
+	ex := opts.Exec
+	if ex == nil {
+		ex = OSExecutor{}
+	}
+	rf := opts.ReadFile
+	if rf == nil {
+		rf = os.ReadFile
+	}
+	nf := opts.Now
+	if nf == nil {
+		nf = time.Now
+	}
+	return &Server{
+		ctlBin:     bin,
+		factoryKey: strings.TrimSpace(opts.FactoryKey),
+		bootNonce:  hex.EncodeToString(nonceBytes[:]),
+		exec:       ex,
+		readFile:   rf,
+		nowFn:      nf,
+		onFinish:   opts.OnFinish,
+	}, nil
+}
+
+// BootNonce 返回本次启动生成的 128-bit 随机防串台标识。
+func (s *Server) BootNonce() string { return s.bootNonce }
+
+// CheckAllowed 执行启动前与写操作前的硬锁检查：
+// stage == shipped 或（stage == "" 且已有 SN）一律硬拒。
+func (s *Server) CheckAllowed(ctx context.Context) (stage string, sn string, err error) {
+	stageOut, stderr, err := s.exec.Run(ctx, s.ctlBin, "stage")
+	if err != nil {
+		return "", "", fmt.Errorf("读取 factory-ctl stage 失败: %v %s", err, strings.TrimSpace(stderr))
+	}
+	stage, sn = board.ParseStage(stageOut)
+	if sn == "" {
+		sn = s.readDeviceSN(ctx)
+	}
+	if stage == "shipped" || (stage == "" && sn != "") {
+		return stage, sn, ErrShippedBlocked
+	}
+	return stage, sn, nil
+}
+
+// Handler 返回仅包含 5 个白名单 HTTP 路由的处理器。
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc(proto.PathStatus, s.withKey(s.handleStatus))
+	mux.HandleFunc(proto.PathSyncTime, s.withKey(s.handleSyncTime))
+	mux.HandleFunc(proto.PathProvisionCSR, s.withKey(s.handleProvisionCSR))
+	mux.HandleFunc(proto.PathCertInstall, s.withKey(s.handleCertInstall))
+	mux.HandleFunc(proto.PathFinish, s.withKey(s.handleFinish))
+	return mux
+}
+
+func (s *Server) withKey(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.factoryKey != "" {
+			got := strings.TrimSpace(r.Header.Get(proto.HeaderFactoryKey))
+			if subtle.ConstantTimeCompare([]byte(got), []byte(s.factoryKey)) != 1 {
+				writeError(w, http.StatusUnauthorized, "unauthorized", "X-Factory-Key 校验失败")
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "仅支持 GET")
+		return
+	}
+	ctx := r.Context()
+	stage, sn, err := s.CheckAllowed(ctx)
+	if err != nil {
+		if errors.Is(err, ErrShippedBlocked) {
+			writeError(w, http.StatusForbidden, "shipped", err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "stage_read_failed", err.Error())
+		return
+	}
+
+	prof := s.detectProfile(ctx)
+	resOut, _, _ := s.exec.Run(ctx, s.ctlBin, "result")
+	summary := board.ParseResult(resOut)
+	if prof.Board == "" && summary.Board != "" {
+		prof = board.DetectProfile(summary.Board)
+	}
+	if sn == "" && summary.SN != "" {
+		sn = summary.SN
+	}
+
+	resp := proto.StatusResponse{
+		OK:         true,
+		OSFamily:   prof.OSFamily,
+		Board:      prof.Board,
+		MACCount:   prof.MACCount,
+		Stage:      stage,
+		SN:         sn,
+		BootNonce:  s.bootNonce,
+		UTCTime:    s.nowFn().UTC().Format(time.RFC3339),
+		FullPass:   summary.FullPass,
+		Overall:    summary.Status,
+		Items:      summary.Items,
+		QCRequired: prof.OSFamily == "ipc-os",
+	}
+
+	switch stage {
+	case "pcba-pass", "aging-pass":
+		if sn != "" {
+			out, serr, verr := s.exec.Run(ctx, s.ctlBin, "cert-verify", sn)
+			if verr == nil {
+				resp.CertVerified = true
+				resp.CertNote = firstNonEmpty(out, "证书与 OP-TEE 私钥校验通过")
+			} else {
+				resp.CertVerified = false
+				resp.CertNote = firstNonEmpty(serr, out, verr.Error())
+			}
+		}
+		if stage == "aging-pass" {
+			resp.AgingSummary = s.readTrimmed(DefaultAgingJSONFile)
+		}
+	case "aging":
+		resp.AgingFail = s.readTrimmed(DefaultAgingFailFile)
+		resp.AgingScreen = s.readTrimmed(DefaultAgingScrFile)
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleSyncTime(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "仅支持 POST")
+		return
+	}
+	var req proto.SyncTimeRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "请求 JSON 无效")
+		return
+	}
+	if req.BootNonce != s.bootNonce {
+		writeError(w, http.StatusConflict, "boot_nonce_mismatch", "boot_nonce 不匹配（可能已换板或重启），请刷新后重试")
+		return
+	}
+	target, err := time.Parse(time.RFC3339, strings.TrimSpace(req.UTCRFC3339))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "utc_rfc3339 格式无效")
+		return
+	}
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	ctx := r.Context()
+	if _, _, err := s.CheckAllowed(ctx); err != nil {
+		writeError(w, http.StatusForbidden, "shipped", err.Error())
+		return
+	}
+
+	cur := s.nowFn().UTC()
+	diff := math.Abs(target.UTC().Sub(cur).Seconds())
+	if cur.Year() >= 2026 && diff <= 60 {
+		writeJSON(w, http.StatusOK, proto.SyncTimeResponse{
+			OK:      true,
+			Synced:  false,
+			UTCTime: cur.Format(time.RFC3339),
+		})
+		return
+	}
+
+	dateArg := target.UTC().Format("2006-01-02 15:04:05")
+	if _, stderr, err := s.exec.Run(ctx, "date", "-u", "-s", dateArg); err != nil {
+		writeError(w, http.StatusInternalServerError, "sync_time_failed", firstNonEmpty(stderr, err.Error()))
+		return
+	}
+	// 尽力同步 RTC，无 RTC 的老板忽略错误
+	_, _, _ = s.exec.Run(ctx, "hwclock", "-w")
+
+	writeJSON(w, http.StatusOK, proto.SyncTimeResponse{
+		OK:      true,
+		Synced:  true,
+		UTCTime: target.UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *Server) handleProvisionCSR(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "仅支持 POST")
+		return
+	}
+	var req proto.ProvisionCSRRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "请求 JSON 无效")
+		return
+	}
+	if req.BootNonce != s.bootNonce {
+		writeError(w, http.StatusConflict, "boot_nonce_mismatch", "boot_nonce 不匹配（可能已换板或重启），请刷新后重试")
+		return
+	}
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	ctx := r.Context()
+	curStage, curSN, err := s.CheckAllowed(ctx)
+	if err != nil {
+		writeError(w, http.StatusForbidden, "shipped", err.Error())
+		return
+	}
+	if req.ExpectedStage != curStage {
+		writeError(w, http.StatusConflict, "stage_mismatch",
+			fmt.Sprintf("主板当前阶段为 %q，与预期 %q 不一致", curStage, req.ExpectedStage))
+		return
+	}
+
+	prof := s.detectProfile(ctx)
+	sn := strings.TrimSpace(req.SN)
+	mac1 := strings.ToLower(strings.TrimSpace(req.MAC1))
+	mac2 := strings.ToLower(strings.TrimSpace(req.MAC2))
+
+	provisioned := false
+	switch curStage {
+	case "", "pcba":
+		if err := board.ValidateIdentity(prof, sn, mac1, mac2); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_identity", err.Error())
+			return
+		}
+		if curStage == "pcba" && curSN != "" {
+			if curSN != sn {
+				writeError(w, http.StatusConflict, "sn_mismatch",
+					fmt.Sprintf("主板已写入 SN=%s，拒绝覆盖为不同 SN=%s", curSN, sn))
+				return
+			}
+			// 断网重扫幂等：跳过重复 provision，直接复用 OP-TEE 密钥出 CSR
+		} else {
+			args := []string{"provision", "--defer-pass", sn, mac1}
+			if prof.MACCount >= 2 {
+				args = append(args, mac2)
+			}
+			out, stderr, err := s.exec.Run(ctx, s.ctlBin, args...)
+			if err != nil {
+				writeError(w, http.StatusUnprocessableEntity, "provision_failed", firstNonEmpty(stderr, out, err.Error()))
+				return
+			}
+			provisioned = true
+		}
+	case "pcba-pass":
+		// 补签态：仅允许同 SN 且当前证书缺失/校验不通过时直接复用密钥出 CSR
+		if sn == "" || curSN == "" || curSN != sn {
+			writeError(w, http.StatusConflict, "sn_mismatch",
+				fmt.Sprintf("补签 SN=%q 与主板 SN=%q 不一致", sn, curSN))
+			return
+		}
+	default:
+		writeError(w, http.StatusConflict, "invalid_stage",
+			fmt.Sprintf("当前阶段 %q 不允许执行写号或生成 CSR", curStage))
+		return
+	}
+
+	csrArgs := []string{"csr", sn}
+	if mac1 != "" {
+		csrArgs = append(csrArgs, mac1)
+	}
+	csrOut, csrErr, err := s.exec.Run(ctx, s.ctlBin, csrArgs...)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "csr_failed", firstNonEmpty(csrErr, csrOut, err.Error()))
+		return
+	}
+	csrJSON := extractJSONObject(csrOut)
+	if csrJSON == "" || !json.Valid([]byte(csrJSON)) {
+		writeError(w, http.StatusInternalServerError, "csr_invalid", "factory-ctl csr 未输出有效 JSON")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, proto.ProvisionCSRResponse{
+		OK:          true,
+		Provisioned: provisioned,
+		CSR:         json.RawMessage(csrJSON),
+	})
+}
+
+func (s *Server) handleCertInstall(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "仅支持 POST")
+		return
+	}
+	var req proto.CertInstallRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "请求 JSON 无效")
+		return
+	}
+	if req.BootNonce != s.bootNonce {
+		writeError(w, http.StatusConflict, "boot_nonce_mismatch", "boot_nonce 不匹配（可能已换板或重启），请刷新后重试")
+		return
+	}
+	sn := strings.TrimSpace(req.SN)
+	if sn == "" || strings.TrimSpace(req.CertificatePEM) == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "缺少 sn 或 certificate_pem")
+		return
+	}
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	ctx := r.Context()
+	curStage, _, err := s.CheckAllowed(ctx)
+	if err != nil {
+		writeError(w, http.StatusForbidden, "shipped", err.Error())
+		return
+	}
+	if req.ExpectedStage != curStage {
+		writeError(w, http.StatusConflict, "stage_mismatch",
+			fmt.Sprintf("主板当前阶段为 %q，与预期 %q 不一致", curStage, req.ExpectedStage))
+		return
+	}
+	if curStage != "pcba" && curStage != "pcba-pass" {
+		writeError(w, http.StatusConflict, "invalid_stage",
+			fmt.Sprintf("当前阶段 %q 不允许灌入证书", curStage))
+		return
+	}
+
+	tmpDir, err := os.MkdirTemp("", "factory-agent-*")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "tmp_failed", "创建临时目录失败: "+err.Error())
+		return
+	}
+	defer os.RemoveAll(tmpDir)
+	_ = os.Chmod(tmpDir, 0o700)
+
+	certPath := filepath.Join(tmpDir, "device.crt")
+	if err := os.WriteFile(certPath, []byte(req.CertificatePEM), 0o600); err != nil {
+		writeError(w, http.StatusInternalServerError, "tmp_failed", "写入临时证书失败: "+err.Error())
+		return
+	}
+	caPath := ""
+	if strings.TrimSpace(req.CAChainPEM) != "" {
+		caPath = filepath.Join(tmpDir, "ca-chain.pem")
+		if err := os.WriteFile(caPath, []byte(req.CAChainPEM), 0o600); err != nil {
+			writeError(w, http.StatusInternalServerError, "tmp_failed", "写入临时 CA 链失败: "+err.Error())
+			return
+		}
+	}
+
+	if out, stderr, err := s.exec.Run(ctx, s.ctlBin, "cert-install", certPath, caPath, sn); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "cert_install_failed", firstNonEmpty(stderr, out, err.Error()))
+		return
+	}
+	if out, stderr, err := s.exec.Run(ctx, s.ctlBin, "cert-verify", sn); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "cert_verify_failed", firstNonEmpty(stderr, out, err.Error()))
+		return
+	}
+
+	nextStage := curStage
+	if curStage == "pcba" {
+		if out, stderr, err := s.exec.Run(ctx, s.ctlBin, "stage", "set", "pcba-pass"); err != nil {
+			writeError(w, http.StatusInternalServerError, "stage_set_failed", firstNonEmpty(stderr, out, err.Error()))
+			return
+		}
+		nextStage = "pcba-pass"
+	}
+
+	writeJSON(w, http.StatusOK, proto.CertInstallResponse{
+		OK:       true,
+		Verified: true,
+		Stage:    nextStage,
+	})
+}
+
+func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "仅支持 POST")
+		return
+	}
+	var req proto.FinishRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "请求 JSON 无效")
+		return
+	}
+	if req.BootNonce != s.bootNonce {
+		writeError(w, http.StatusConflict, "boot_nonce_mismatch", "boot_nonce 不匹配（可能已换板或重启），请刷新后重试")
+		return
+	}
+	action := strings.TrimSpace(req.Action)
+	if action == "" {
+		action = "none"
+	}
+	switch action {
+	case "none", "poweroff", "reboot":
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_action", "action 仅支持 none / poweroff / reboot")
+		return
+	}
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	ctx := r.Context()
+	curStage, _, err := s.CheckAllowed(ctx)
+	if err != nil {
+		writeError(w, http.StatusForbidden, "shipped", err.Error())
+		return
+	}
+	if req.ExpectedStage != curStage || curStage != "aging-pass" {
+		writeError(w, http.StatusConflict, "stage_mismatch",
+			fmt.Sprintf("出货收尾仅允许在 aging-pass 执行，当前阶段为 %q（预期 %q）", curStage, req.ExpectedStage))
+		return
+	}
+	prof := s.detectProfile(ctx)
+	if prof.OSFamily == "ipc-os" && !req.QCConfirmed {
+		writeError(w, http.StatusBadRequest, "qc_required", "ipc-os 出货前必须先确认 factory-qc 感官复检通过")
+		return
+	}
+
+	// 显式传 --no-poweroff，先确保完整回传 HTTP 200 JSON 响应再异步退出并按 action 关机/重启
+	if out, stderr, err := s.exec.Run(ctx, s.ctlBin, "finish", "--no-poweroff"); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "finish_failed", firstNonEmpty(stderr, out, err.Error()))
+		return
+	}
+
+	writeJSON(w, http.StatusOK, proto.FinishResponse{
+		OK:     true,
+		Stage:  "shipped",
+		Action: action,
+	})
+	if fl, ok := w.(http.Flusher); ok {
+		fl.Flush()
+	}
+	if s.onFinish != nil {
+		go s.onFinish(action)
+	}
+}
+
+func (s *Server) detectProfile(ctx context.Context) board.Profile {
+	raw := s.readTrimmed(DefaultBoardFile)
+	if raw != "" {
+		return board.DetectProfile(raw)
+	}
+	resOut, _, _ := s.exec.Run(ctx, s.ctlBin, "result")
+	summary := board.ParseResult(resOut)
+	return board.DetectProfile(summary.Board)
+}
+
+func (s *Server) readDeviceSN(ctx context.Context) string {
+	if resOut, _, err := s.exec.Run(ctx, s.ctlBin, "result"); err == nil {
+		if sn := board.ParseResult(resOut).SN; sn != "" {
+			return sn
+		}
+	}
+	if raw := s.readTrimmed(DefaultDTSerialFile); len(raw) == 16 {
+		return raw
+	}
+	return ""
+}
+
+func (s *Server) readTrimmed(path string) string {
+	b, err := s.readFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(strings.ReplaceAll(string(b), "\x00", ""))
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, proto.ErrorResponse{OK: false, Code: code, Message: msg})
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func extractJSONObject(s string) string {
+	start := strings.Index(s, "{")
+	end := strings.LastIndex(s, "}")
+	if start < 0 || end < start {
+		return ""
+	}
+	return strings.TrimSpace(s[start : end+1])
+}

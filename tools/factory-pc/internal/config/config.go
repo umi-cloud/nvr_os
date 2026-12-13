@@ -7,27 +7,26 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"umi-factory-pc/internal/proto"
 )
 
 const (
 	DefaultPKIURL       = "https://api.vis.chinac.net/api/v3/pki/factory/sign"
-	DefaultSSHUser      = "root"
-	DefaultSSHPort      = 22
 	DefaultListenAddr   = "127.0.0.1:18090"
 	DefaultLogDir       = "logs"
 	DefaultFinishAction = "none"
 	DefaultPollSec      = 2
 )
 
-// Config 为 PC 产测工装配置，对应 factory-pc.yaml。
-// FactoryToken 仅驻留内存，绝不写入日志或 CSV，也不经 SSH 传给主板。
+// Config 为方案 B（零 SSH 私钥）PC 产测工装配置，对应 factory-pc.yaml。
+// FactoryToken 仅驻留内存，绝不写入日志或 CSV，也不发往主板。
 type Config struct {
 	PKIURL       string   `yaml:"pki_url"`
 	PKICAPath    string   `yaml:"pki_ca_path"`
 	FactoryToken string   `yaml:"factory_token"`
-	SSHUser      string   `yaml:"ssh_user"`
-	SSHPort      int      `yaml:"ssh_port"`
-	SSHKeyPath   string   `yaml:"ssh_key_path"`
+	AgentPort    int      `yaml:"agent_port"`
+	FactoryKey   string   `yaml:"factory_key"`
 	TargetIP     string   `yaml:"target_ip"`
 	ScanCIDRs    []string `yaml:"scan_cidrs"`
 	ListenAddr   string   `yaml:"listen_addr"`
@@ -43,8 +42,7 @@ func Default() Config {
 	autoOpen := true
 	return Config{
 		PKIURL:       DefaultPKIURL,
-		SSHUser:      DefaultSSHUser,
-		SSHPort:      DefaultSSHPort,
+		AgentPort:    proto.DefaultAgentPort,
 		ListenAddr:   DefaultListenAddr,
 		LogDir:       DefaultLogDir,
 		FinishAction: DefaultFinishAction,
@@ -77,11 +75,8 @@ func (c *Config) applyDefaults() {
 	if strings.TrimSpace(c.PKIURL) == "" {
 		c.PKIURL = DefaultPKIURL
 	}
-	if strings.TrimSpace(c.SSHUser) == "" {
-		c.SSHUser = DefaultSSHUser
-	}
-	if c.SSHPort <= 0 {
-		c.SSHPort = DefaultSSHPort
+	if c.AgentPort <= 0 {
+		c.AgentPort = proto.DefaultAgentPort
 	}
 	if strings.TrimSpace(c.ListenAddr) == "" {
 		c.ListenAddr = DefaultListenAddr
@@ -101,7 +96,7 @@ func (c *Config) applyDefaults() {
 	}
 }
 
-// Validate 校验安全红线：Web 大屏禁止监听非回环地址，finish_action 合法。
+// Validate 校验安全红线：Web 大屏禁止监听非回环地址，finish_action 与网段合法。
 func (c Config) Validate() error {
 	host, _, err := net.SplitHostPort(c.ListenAddr)
 	if err != nil {
@@ -109,6 +104,9 @@ func (c Config) Validate() error {
 	}
 	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
 		return fmt.Errorf("安全红线：listen_addr 仅允许回环地址（127.0.0.1 / localhost），当前为 %q", c.ListenAddr)
+	}
+	if c.AgentPort <= 0 || c.AgentPort > 65535 {
+		return fmt.Errorf("无效 agent_port: %d", c.AgentPort)
 	}
 	switch c.FinishAction {
 	case "none", "poweroff", "reboot":

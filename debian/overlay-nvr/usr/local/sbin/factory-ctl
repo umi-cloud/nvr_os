@@ -19,6 +19,8 @@ RESULTS=$FACTORY_RUN/results.jsonl
 SUMMARY=$FACTORY_RUN/summary.json
 SCREEN=$FACTORY_RUN/screen      # 屏幕列表数据源,每行 item|status|seconds|message
 AG=$FACTORY_RUN/aging           # 老化各路负载的轮数、失败标记与最后一轮输出
+AGENT_BIN=/usr/local/sbin/factory-agent
+AGENT_PID=$FACTORY_RUN/agent.pid
 AGING_RESULT=/userdata/.factory-ctl-aging.json   # /run 重启即清空,老化结论另存;finish 时删除
 # 老化失败记录:老化架没有显示器,失败板断电后换工位接显示器看原因,所以失败细节存 userdata,
 # 下次开机直接显示、不再重跑老化(重跑会冲掉现场)。stage set 或 finish 时删除
@@ -425,6 +427,27 @@ aging_run() {
 
 # ---------- 命令 ----------
 
+agent_start() {
+	local pid
+	[ -x "$AGENT_BIN" ] || return 0
+	if [ -f "$AGENT_PID" ]; then
+		pid=$(cat "$AGENT_PID" 2>/dev/null || true)
+		[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && return 0
+	fi
+	"$AGENT_BIN" >>"$FACTORY_RUN/agent.log" 2>&1 &
+	echo $! > "$AGENT_PID"
+}
+
+agent_stop() {
+	local pid
+	[ -f "$AGENT_PID" ] || return 0
+	pid=$(cat "$AGENT_PID" 2>/dev/null || true)
+	rm -f "$AGENT_PID"
+	# 若 finish 正由 factory-agent 自身发起(PPID==agent),留给 agent 刷完 HTTP 200 回执后自行退出
+	[ -n "$pid" ] && [ "$pid" != "$$" ] && [ "$pid" != "${PPID:-}" ] || return 0
+	kill "$pid" 2>/dev/null || true
+}
+
 cmd_boot() {
 	local st mode i
 	mkdir -p $FACTORY_RUN
@@ -447,12 +470,16 @@ cmd_boot() {
 		esac
 	fi
 	echo "$mode" > $FACTORY_RUN/mode
-	[ "$mode" = normal ] || touch $ACTIVE
+	if [ "$mode" != normal ]; then
+		touch $ACTIVE
+		agent_start
+	fi
 	echo "stage=${st:-<empty>} mode=$mode"
 }
 
 cmd_auto() {
 	local n
+	in_factory && agent_start
 	TERM=linux setterm --blank 0 --powerdown 0 --cursor off > $TTY 2>/dev/null
 	# 上一行向 tty1 输出,fbcon 随之接管,接管之后才能切画面
 	fb_show
@@ -738,6 +765,8 @@ cmd_finish() {
 	# 每台设备唯一的身份,下次开机重新生成(与镜像构建期的处理一致,见 mk-rootfs-bookworm.sh)
 	: > /etc/machine-id || { echo "failed to clear /etc/machine-id" >&2; return 1; }
 	rm -f /etc/ssh/ssh_host_* || { echo "failed to remove ssh host keys" >&2; return 1; }
+	# 置 shipped 前停掉受限产测代理并清理 PID 文件,确保外场设备零监听端口
+	agent_stop
 	stage_set shipped || return 1
 	sync
 	echo "finished, stage -> shipped"

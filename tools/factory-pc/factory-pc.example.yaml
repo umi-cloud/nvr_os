@@ -1,21 +1,22 @@
-# UMI 产线 PC 产测工装配置示例（复制为 factory-pc.yaml 使用，严禁将含真实令牌的文件提交进 Git）
+# UMI 产线 PC 产测工装配置示例（方案 B：零 SSH 私钥，仅 HTTP 通讯）
+# 复制为 factory-pc.yaml 使用，严禁将含真实令牌的文件提交进 Git
 
 # 平台产测签发地址（默认生产地址，按需覆盖）
 pki_url: "https://api.vis.chinac.net/api/v3/pki/factory/sign"
 # 可选：自定义私有根 CA 证书路径（内网测试环境用，生产公网 HTTPS 留空即可）
 pki_ca_path: ""
 
-# 当批产测令牌：建议留空，启动后在本地浏览器顶部输入（仅驻留内存，绝不落盘、绝不传给主板）
+# 当批产测令牌：建议留空，启动后在本地浏览器顶部输入（仅驻留内存，绝不落盘、绝不发往主板）
 factory_token: ""
 
-# 主板 SSH 连接参数（内置 SSH 客户端，自动忽略 known_hosts 防换板冲突）
-ssh_user: "root"
-ssh_port: 22
-ssh_key_path: "nvr_device"
+# 主板 factory-agent HTTP 端口（默认 18080，无需 SSH 与私钥）
+agent_port: 18080
+# 可选：车间防误触 Header（与主板 FACTORY_AGENT_KEY 一致时填写，留空表示不启用）
+factory_key: ""
 
 # 主板发现方式（二选一）：
 # 1. 点对点直连：填写固定 target_ip（如 "192.168.137.2"）
-# 2. 产线路由器/交换机 DHCP：target_ip 留空，填写 scan_cidrs 自动扫描开放 22 端口的设备
+# 2. 产线路由器/交换机 DHCP：target_ip 留空，填写 scan_cidrs 自动扫描 18080 端口
 target_ip: ""
 scan_cidrs:
   - "192.168.10.0/24"
@@ -26,7 +27,7 @@ listen_addr: "127.0.0.1:18090"
 # 当日台账 CSV 输出目录（自动生成 factory-log-YYYYMMDD.csv，不含令牌）
 log_dir: "logs"
 
-# aging-pass 出货收尾动作：none（推荐，传 --no-poweroff 确保回执完整）| poweroff | reboot
+# aging-pass 出货收尾动作：none（推荐，确保回执完整）| poweroff | reboot
 finish_action: "none"
 
 # 默认操作员工号/姓名（可在界面随时修改）

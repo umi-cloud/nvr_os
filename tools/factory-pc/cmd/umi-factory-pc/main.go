@@ -13,10 +13,10 @@ import (
 	"syscall"
 	"time"
 
+	"umi-factory-pc/internal/agentclient"
 	"umi-factory-pc/internal/config"
 	"umi-factory-pc/internal/ledger"
 	"umi-factory-pc/internal/pki"
-	"umi-factory-pc/internal/sshclient"
 	"umi-factory-pc/internal/web"
 	"umi-factory-pc/internal/workflow"
 )
@@ -33,13 +33,13 @@ func main() {
 	if err != nil {
 		log.Fatalf("初始化 PKI 客户端失败: %v", err)
 	}
-	dialer := &sshclient.SSHDialer{
-		User:    cfg.SSHUser,
-		Port:    cfg.SSHPort,
-		KeyPath: cfg.SSHKeyPath,
-		Timeout: 5 * time.Second,
+	agentClient := &agentclient.HTTPClient{
+		Port:       cfg.AgentPort,
+		FactoryKey: cfg.FactoryKey,
+		Client:     &http.Client{Timeout: 30 * time.Second},
 	}
 	engine := &workflow.Engine{
+		Agent:  agentClient,
 		PKI:    pkiClient,
 		Ledger: &ledger.Writer{Dir: cfg.LogDir},
 	}
@@ -47,7 +47,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	srv := web.NewServer(cfg, dialer, engine)
+	srv := web.NewServer(cfg, engine)
 	srv.StartPolling(ctx)
 
 	httpSrv := &http.Server{
@@ -57,7 +57,7 @@ func main() {
 	}
 
 	url := "http://" + cfg.ListenAddr
-	log.Printf("UMI 产测工装已启动：%s（仅回环监听，PKI 上游：%s）", url, cfg.PKIURL)
+	log.Printf("UMI 产测工装已启动：%s（仅回环监听，板端端口：%d，PKI 上游：%s）", url, cfg.AgentPort, cfg.PKIURL)
 	if cfg.AutoOpenWeb != nil && *cfg.AutoOpenWeb {
 		go openBrowser(url)
 	}

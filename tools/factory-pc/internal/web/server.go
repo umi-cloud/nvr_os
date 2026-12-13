@@ -10,19 +10,18 @@ import (
 	"sync"
 	"time"
 
+	"umi-factory-pc/internal/agentclient"
 	"umi-factory-pc/internal/board"
 	"umi-factory-pc/internal/config"
-	"umi-factory-pc/internal/sshclient"
 	"umi-factory-pc/internal/workflow"
 )
 
 //go:embed static/*
 var staticFS embed.FS
 
-// Server 提供本地回环 Web 大屏与 HTTP JSON 接口，负责后台发现主板与执行工位操作。
+// Server 提供本地回环 Web 大屏与 HTTP JSON 接口，通过 HTTP :18080 轮询主板 factory-agent（零 SSH）。
 type Server struct {
 	Cfg    config.Config
-	Dialer sshclient.Dialer
 	Engine *workflow.Engine
 
 	mu          sync.RWMutex
@@ -38,10 +37,9 @@ type Server struct {
 }
 
 // NewServer 初始化本地 Web 服务。
-func NewServer(cfg config.Config, dialer sshclient.Dialer, engine *workflow.Engine) *Server {
+func NewServer(cfg config.Config, engine *workflow.Engine) *Server {
 	return &Server{
 		Cfg:      cfg,
-		Dialer:   dialer,
 		Engine:   engine,
 		token:    strings.TrimSpace(cfg.FactoryToken),
 		operator: strings.TrimSpace(cfg.Operator),
@@ -49,7 +47,7 @@ func NewServer(cfg config.Config, dialer sshclient.Dialer, engine *workflow.Engi
 	}
 }
 
-// StartPolling 启动后台轮询，自动发现并刷新主板测试状态。
+// StartPolling 启动后台轮询，自动发现并刷新主板状态。
 func (s *Server) StartPolling(ctx context.Context) {
 	interval := time.Duration(s.Cfg.PollInterval) * time.Second
 	if interval <= 0 {
@@ -83,7 +81,7 @@ func (s *Server) pollOnce(ctx context.Context) {
 	defer cancel()
 
 	if curIP == "" {
-		ips, err := sshclient.Discover(pollCtx, s.Cfg.TargetIP, s.Cfg.ScanCIDRs, s.Cfg.SSHPort)
+		ips, err := agentclient.Discover(pollCtx, s.Cfg.TargetIP, s.Cfg.ScanCIDRs, s.Cfg.AgentPort, s.Cfg.FactoryKey)
 		s.mu.Lock()
 		s.discovered = ips
 		if err != nil {
@@ -92,7 +90,7 @@ func (s *Server) pollOnce(ctx context.Context) {
 			return
 		}
 		if len(ips) == 0 {
-			s.snapshot = workflow.BoardSnapshot{Connected: false, Error: "等待主板接入（未发现开放 SSH 的设备）", UpdatedAtUTC: time.Now().UTC().Format(time.RFC3339)}
+			s.snapshot = workflow.BoardSnapshot{Connected: false, Error: "等待主板接入（未发现运行 factory-agent 的设备）", UpdatedAtUTC: time.Now().UTC().Format(time.RFC3339)}
 			s.mu.Unlock()
 			return
 		}
@@ -100,21 +98,7 @@ func (s *Server) pollOnce(ctx context.Context) {
 		s.mu.Unlock()
 	}
 
-	runner, err := s.Dialer.Dial(pollCtx, curIP)
-	if err != nil {
-		s.mu.Lock()
-		s.snapshot = workflow.BoardSnapshot{
-			IP:           curIP,
-			Connected:    false,
-			Error:        "等待主板上线：" + err.Error(),
-			UpdatedAtUTC: time.Now().UTC().Format(time.RFC3339),
-		}
-		s.mu.Unlock()
-		return
-	}
-	defer runner.Close()
-
-	snap, _ := s.Engine.Inspect(pollCtx, runner, curIP)
+	snap, _ := s.Engine.Inspect(pollCtx, curIP)
 	s.mu.Lock()
 	s.snapshot = snap
 	s.mu.Unlock()
@@ -140,6 +124,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.RUnlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pki_url":       s.Cfg.PKIURL,
+		"agent_port":    s.Cfg.AgentPort,
 		"token_set":     s.token != "",
 		"operator":      s.operator,
 		"target_ip":     s.targetIP,
@@ -223,7 +208,7 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 	}
 	ip, tok, op, ok := s.beginAction()
 	if !ok {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有操作正在执行，请稍候"})
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有操作正在执行或未连接主板"})
 		return
 	}
 	defer s.endAction()
@@ -231,21 +216,13 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 
-	runner, err := s.Dialer.Dial(ctx, ip)
-	if err != nil {
-		s.setOutcome("", "SSH 连接主板失败："+err.Error(), nil)
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "SSH 连接主板失败：" + err.Error()})
-		return
-	}
-	defer runner.Close()
-
-	snap, err := s.Engine.Inspect(ctx, runner, ip)
+	snap, err := s.Engine.Inspect(ctx, ip)
 	if err != nil {
 		s.setOutcome("", err.Error(), nil)
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
-	res, err := s.Engine.ProvisionAndSign(ctx, runner, snap, workflow.ProvisionRequest{
+	res, err := s.Engine.ProvisionAndSign(ctx, snap, workflow.ProvisionRequest{
 		SN:       body.SN,
 		MAC1:     body.MAC1,
 		MAC2:     body.MAC2,
@@ -257,7 +234,7 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error(), "result": res})
 		return
 	}
-	snapAfter, _ := s.Engine.Inspect(ctx, runner, ip)
+	snapAfter, _ := s.Engine.Inspect(ctx, ip)
 	s.mu.Lock()
 	s.snapshot = snapAfter
 	s.mu.Unlock()
@@ -272,7 +249,7 @@ func (s *Server) handleResign(w http.ResponseWriter, r *http.Request) {
 	}
 	ip, tok, op, ok := s.beginAction()
 	if !ok {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有操作正在执行，请稍候"})
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有操作正在执行或未连接主板"})
 		return
 	}
 	defer s.endAction()
@@ -280,27 +257,19 @@ func (s *Server) handleResign(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 
-	runner, err := s.Dialer.Dial(ctx, ip)
-	if err != nil {
-		s.setOutcome("", "SSH 连接主板失败："+err.Error(), nil)
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "SSH 连接主板失败：" + err.Error()})
-		return
-	}
-	defer runner.Close()
-
-	snap, err := s.Engine.Inspect(ctx, runner, ip)
+	snap, err := s.Engine.Inspect(ctx, ip)
 	if err != nil {
 		s.setOutcome("", err.Error(), nil)
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
-	res, err := s.Engine.ResignPCBA(ctx, runner, snap, tok, op)
+	res, err := s.Engine.ResignPCBA(ctx, snap, tok, op)
 	if err != nil {
 		s.setOutcome("", err.Error(), &res)
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 		return
 	}
-	snapAfter, _ := s.Engine.Inspect(ctx, runner, ip)
+	snapAfter, _ := s.Engine.Inspect(ctx, ip)
 	s.mu.Lock()
 	s.snapshot = snapAfter
 	s.mu.Unlock()
@@ -325,7 +294,7 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 
 	ip, _, op, ok := s.beginAction()
 	if !ok {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有操作正在执行，请稍候"})
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有操作正在执行或未连接主板"})
 		return
 	}
 	defer s.endAction()
@@ -333,21 +302,13 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 
-	runner, err := s.Dialer.Dial(ctx, ip)
-	if err != nil {
-		s.setOutcome("", "SSH 连接主板失败："+err.Error(), nil)
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "SSH 连接主板失败：" + err.Error()})
-		return
-	}
-	defer runner.Close()
-
-	snap, err := s.Engine.Inspect(ctx, runner, ip)
+	snap, err := s.Engine.Inspect(ctx, ip)
 	if err != nil {
 		s.setOutcome("", err.Error(), nil)
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
-	ledgerFile, err := s.Engine.Finish(ctx, runner, snap, workflow.FinishRequest{
+	ledgerFile, err := s.Engine.Finish(ctx, snap, workflow.FinishRequest{
 		FinishAction: action,
 		QCConfirmed:  body.QCConfirmed,
 		Operator:     op,
@@ -357,12 +318,9 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 		return
 	}
-	if action == "none" {
-		snapAfter, _ := s.Engine.Inspect(ctx, runner, ip)
-		s.mu.Lock()
-		s.snapshot = snapAfter
-		s.mu.Unlock()
-	}
+	s.mu.Lock()
+	s.snapshot.Stage = "shipped"
+	s.mu.Unlock()
 	s.setOutcome("出货收尾完成（stage → shipped），可打包出货", "", nil)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ledger_file": ledgerFile})
 }

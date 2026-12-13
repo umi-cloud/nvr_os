@@ -86,6 +86,12 @@ sudo rm -rf $TARGET_ROOTFS_DIR/etc/NetworkManager
 # 只内置 nvr-edge 一个组件,sidecar/ffmpeg/ffprobe/go2rtc 与引擎 .so、模型均远程下发
 if [ -x overlay-nvr/usr/local/lib/nvr/nvr-edge ]; then
 	sudo cp -rpf overlay-nvr/* $TARGET_ROOTFS_DIR/
+	# 若宿主机已预先通过 tools/factory-pc/build.sh 编译出静态 arm64 factory-agent,一并装入镜像(二进制不入 git)
+	if [ -f ../tools/factory-pc/dist/factory-agent-linux-arm64 ]; then
+		sudo install -m 755 -o root -g root ../tools/factory-pc/dist/factory-agent-linux-arm64 \
+			$TARGET_ROOTFS_DIR/usr/local/sbin/factory-agent
+		echo -e "\033[36m factory-agent(linux/arm64) 已装入 /usr/local/sbin/factory-agent \033[0m"
+	fi
 	# cp -p 连属主一起保留,装进镜像就成了构建机的 UID 1000(builder/song)。
 	# 设备上 1000 可能是别的用户甚至不存在,系统文件必须归 root。
 	sudo chown -R root:root $TARGET_ROOTFS_DIR/usr/local $TARGET_ROOTFS_DIR/etc/nvr \
