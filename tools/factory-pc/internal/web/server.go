@@ -23,8 +23,9 @@ var staticFS embed.FS
 
 // Server 提供本地回环 Web 大屏与 HTTP JSON 接口，支持单板操作与多板老化架并发监控（零 SSH）。
 type Server struct {
-	Cfg    config.Config
-	Engine *workflow.Engine
+	Cfg        config.Config
+	Engine     *workflow.Engine
+	OnShutdown func() // 可选优雅退出回调（网页点击“退出工装”时触发，供无黑窗 GUI 模式使用）
 
 	mu          sync.RWMutex
 	token       string // 仅驻留内存，绝不回传明文或落盘
@@ -160,7 +161,29 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/resign", s.handleResign)
 	mux.HandleFunc("/api/finish", s.handleFinish)
 	mux.HandleFunc("/api/refresh", s.handleRefresh)
+	mux.HandleFunc("/api/shutdown", s.handleShutdown)
 	return mux
+}
+
+func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "仅支持 POST"})
+		return
+	}
+	s.mu.RLock()
+	busy := s.busy
+	s.mu.RUnlock()
+	if busy {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "当前有写号/签发/出货任务正在执行，禁止中途退出"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	if s.OnShutdown != nil {
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			s.OnShutdown()
+		}()
+	}
 }
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {

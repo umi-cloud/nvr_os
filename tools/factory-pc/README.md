@@ -25,5 +25,5 @@ go test -race -timeout 120s -v ./...
 ## 产线使用
 
 1. 将 `dist/factory-pc.exe` 与按 `factory-pc.example.yaml` 复制修改的 `factory-pc.yaml` 放在同一目录（无需任何 SSH 私钥）。
-2. 双击 `factory-pc.exe`，自动打开 `http://127.0.0.1:18090` 大屏。
+2. 双击 `factory-pc.exe`（Windows GUI 模式无黑框控制台），自动以系统 Edge / Chrome `--app=` 独立桌面窗口打开 `http://127.0.0.1:18090` 大屏（无地址栏与标签页；关闭窗口或点击右上角“退出工装”即干净退出；缺 Edge/Chrome 时自动回退系统默认浏览器，运行日志落 `<log_dir>/factory-pc.log`）。
 3. 在顶部输入当批 `factory_token`（仅驻留内存）与操作员工号，接入主板即可按 `stage` 自动切换 PCBA 写号发证 / `pcba-pass` 补签 / `aging` 监控 / `aging-pass` 出货收尾界面。

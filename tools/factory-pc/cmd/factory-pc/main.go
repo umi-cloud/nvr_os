@@ -4,12 +4,13 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"os/signal"
-	"runtime"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -21,17 +22,53 @@ import (
 	"factory-pc/internal/workflow"
 )
 
+func fatalStart(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	log.Print(msg)
+	showErrorDialog("UMI 产测工装启动失败", msg)
+	os.Exit(1)
+}
+
+func setupRuntimeLog(logDir string) *os.File {
+	if logDir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		return nil
+	}
+	f, err := os.OpenFile(filepath.Join(logDir, "factory-pc.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil
+	}
+	log.SetOutput(io.MultiWriter(os.Stderr, f))
+	return f
+}
+
+func isExistingInstance(url string) bool {
+	cli := &http.Client{Timeout: time.Second}
+	resp, err := cli.Get(url + "/api/state")
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
 func main() {
 	cfgPath := flag.String("config", "factory-pc.yaml", "配置文件路径")
 	flag.Parse()
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
-		log.Fatalf("配置错误: %v", err)
+		fatalStart("配置错误（%s）：%v", *cfgPath, err)
 	}
+	if lf := setupRuntimeLog(cfg.LogDir); lf != nil {
+		defer func() { _ = lf.Close() }()
+	}
+
 	pkiClient, err := pki.NewClient(cfg.PKIURL, cfg.PKICAPath)
 	if err != nil {
-		log.Fatalf("初始化 PKI 客户端失败: %v", err)
+		fatalStart("初始化 PKI 客户端失败：%v", err)
 	}
 	agentClient := &agentclient.HTTPClient{
 		Port:       cfg.AgentPort,
@@ -44,22 +81,31 @@ func main() {
 		Ledger: &ledger.Writer{Dir: cfg.LogDir},
 	}
 
+	url := "http://" + cfg.ListenAddr
+	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		if isExistingInstance(url) {
+			showInfoDialog("UMI 产测工装已在运行", fmt.Sprintf("产测工装已在运行（%s）。\n请切换至已打开的产测窗口，勿重复启动。", url))
+			return
+		}
+		fatalStart("监听本地端口 %s 失败：%v", cfg.ListenAddr, err)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	srv := web.NewServer(cfg, engine)
+	srv.OnShutdown = stop
 	srv.StartPolling(ctx)
 
 	httpSrv := &http.Server{
-		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	url := "http://" + cfg.ListenAddr
 	log.Printf("UMI 产测工装已启动：%s（仅回环监听，板端端口：%d，PKI 上游：%s）", url, cfg.AgentPort, cfg.PKIURL)
 	if cfg.AutoOpenWeb != nil && *cfg.AutoOpenWeb {
-		go openBrowser(url)
+		launchUI(ctx, url, stop)
 	}
 
 	go func() {
@@ -69,22 +115,8 @@ func main() {
 		_ = httpSrv.Shutdown(shutCtx)
 	}()
 
-	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("HTTP 服务异常退出: %v", err)
+	if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
+		fatalStart("HTTP 服务异常退出：%v", err)
 	}
-	fmt.Println("UMI 产测工装已退出")
-}
-
-func openBrowser(url string) {
-	time.Sleep(400 * time.Millisecond)
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
-	case "darwin":
-		cmd = exec.Command("open", url)
-	default:
-		cmd = exec.Command("xdg-open", url)
-	}
-	_ = cmd.Start()
+	log.Print("UMI 产测工装已退出")
 }

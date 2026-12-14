@@ -78,6 +78,7 @@
       <button class="gray" onclick="exportReport('json')">导出 JSON 报告</button>
       <button class="gray" onclick="exportReport('txt')">导出 TXT 报告</button>
       <button class="gray" onclick="copySummary()">一键复制摘要</button>
+      <button class="gray" onclick="shutdownApp()" title="安全停止本地工装服务并关闭窗口">退出工装</button>
     </span>
   </div>
 
@@ -545,6 +546,19 @@ async function submitFinish() {
 async function refreshNow() {
   state = await api("/api/refresh");
   render();
+}
+
+async function shutdownApp() {
+  if (!confirm("确认安全退出产测工装？")) return;
+  try {
+    await api("/api/shutdown", { method: "POST" });
+    document.getElementById("banner").className = "banner blue";
+    document.getElementById("bannerTitle").textContent = "产测工装已安全退出";
+    document.getElementById("bannerSub").textContent = "后台服务已停止，可直接关闭本窗口";
+    setTimeout(() => { window.close(); }, 120);
+  } catch (err) {
+    showOutcome("", err.message);
+  }
 }
 
 async function poll() {

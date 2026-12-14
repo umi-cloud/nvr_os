@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"factory-pc/internal/board"
 	"factory-pc/internal/config"
@@ -125,5 +126,37 @@ func TestReportExportJSONAndTXTNoTokenLeakAndT5Offline404(t *testing.T) {
 	}
 	if strings.Contains(rrOff.Body.String(), "UMI0000000000074") {
 		t.Fatal("T5 FAILED: offline report fell back to wrong board!")
+	}
+}
+
+func TestShutdownEndpointBusyGuardAndTrigger(t *testing.T) {
+	srv := NewServer(config.Config{ListenAddr: "127.0.0.1:18090"}, &workflow.Engine{})
+	called := make(chan struct{}, 1)
+	srv.OnShutdown = func() { called <- struct{}{} }
+	h := srv.Handler()
+
+	// 任务执行中严禁退出
+	srv.mu.Lock()
+	srv.busy = true
+	srv.mu.Unlock()
+	rrBusy := httptest.NewRecorder()
+	h.ServeHTTP(rrBusy, httptest.NewRequest(http.MethodPost, "/api/shutdown", nil))
+	if rrBusy.Code != http.StatusConflict {
+		t.Fatalf("busy shutdown status=%d, want 409", rrBusy.Code)
+	}
+
+	// 空闲时允许退出并触发回调
+	srv.mu.Lock()
+	srv.busy = false
+	srv.mu.Unlock()
+	rrOK := httptest.NewRecorder()
+	h.ServeHTTP(rrOK, httptest.NewRequest(http.MethodPost, "/api/shutdown", nil))
+	if rrOK.Code != http.StatusOK {
+		t.Fatalf("idle shutdown status=%d, want 200", rrOK.Code)
+	}
+	select {
+	case <-called:
+	case <-time.After(time.Second):
+		t.Fatal("OnShutdown callback not invoked")
 	}
 }
