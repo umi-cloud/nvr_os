@@ -8,7 +8,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"umi-factory-pc/internal/proto"
+	"factory-pc/internal/proto"
 )
 
 const (

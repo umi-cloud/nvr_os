@@ -18,8 +18,8 @@ import (
 	"sync"
 	"time"
 
-	"umi-factory-pc/internal/board"
-	"umi-factory-pc/internal/proto"
+	"factory-pc/internal/board"
+	"factory-pc/internal/proto"
 )
 
 const (

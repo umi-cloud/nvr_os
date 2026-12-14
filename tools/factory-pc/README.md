@@ -1,19 +1,19 @@
-# umi-factory-pc & factory-agent（方案 B · 零 SSH 私钥）
+# factory-pc & factory-agent（方案 B · 零 SSH 私钥）
 
 UMI 产线统一双二进制产测与发证工装，遵循 `nvr-contracts/docs/v3/shared/factory-test-pc-v3.md`，同时覆盖 `nvr-os`（RK3566 / RV1126B 双网口）与 `ipc-os`（RV1126B IPC 单网口）。
 
 ## 双入口与架构特点
 
 - **`cmd/factory-agent`**（Linux arm64 静态单文件，`nvr-os` 与 `ipc-os` 共用）：仅在产测态启动，暴露 5 个固定 HTTP 接口（默认 `:18080`），零 shell 拼接、`shipped` 硬锁拒启、`128-bit boot_nonce` 防串台、可选 `X-Factory-Key` 防误触。
-- **`cmd/umi-factory-pc`**（Windows amd64 单文件，内置 `go:embed` 回环 Web 大屏）：零 SSH 私钥、零外部依赖，通过 HTTP 与主板 `factory-agent` 通讯，由 PC 直连 `https://api.vis.chinac.net/api/v3/pki/factory/sign` 完成发证并追加当日 14 列 CSV 台账（`factory_token` 永不离开 PC）。
+- **`cmd/factory-pc`**（Windows amd64 单文件，内置 `go:embed` 回环 Web 大屏）：零 SSH 私钥、零外部依赖，通过 HTTP 与主板 `factory-agent` 通讯，由 PC 直连 `https://api.vis.chinac.net/api/v3/pki/factory/sign` 完成发证并追加当日 14 列 CSV 台账（`factory_token` 永不离开 PC）。
 
 ## 一键交叉编译双产物
 
 ```bash
 ./build.sh
 # 产物（不入 Git）：
-#   dist/umi-factory-pc.exe          (Windows amd64)
-#   dist/factory-agent-linux-arm64   (Linux arm64，供 nvr-os / ipc-os 镜像集成)
+#   dist/factory-pc.exe              (Windows amd64)
+#   dist/factory-agent               (Linux arm64，供 nvr-os / ipc-os 镜像集成)
 ```
 
 ## 运行单元测试
@@ -24,6 +24,6 @@ go test -race -timeout 120s -v ./...
 
 ## 产线使用
 
-1. 将 `dist/umi-factory-pc.exe` 与按 `factory-pc.example.yaml` 复制修改的 `factory-pc.yaml` 放在同一目录（无需任何 SSH 私钥）。
-2. 双击 `umi-factory-pc.exe`，自动打开 `http://127.0.0.1:18090` 大屏。
+1. 将 `dist/factory-pc.exe` 与按 `factory-pc.example.yaml` 复制修改的 `factory-pc.yaml` 放在同一目录（无需任何 SSH 私钥）。
+2. 双击 `factory-pc.exe`，自动打开 `http://127.0.0.1:18090` 大屏。
 3. 在顶部输入当批 `factory_token`（仅驻留内存）与操作员工号，接入主板即可按 `stage` 自动切换 PCBA 写号发证 / `pcba-pass` 补签 / `aging` 监控 / `aging-pass` 出货收尾界面。

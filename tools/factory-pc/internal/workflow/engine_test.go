@@ -16,11 +16,11 @@ import (
 	"testing"
 	"time"
 
-	"umi-factory-pc/internal/agent"
-	"umi-factory-pc/internal/agentclient"
-	"umi-factory-pc/internal/ledger"
-	"umi-factory-pc/internal/pki"
-	"umi-factory-pc/internal/proto"
+	"factory-pc/internal/agent"
+	"factory-pc/internal/agentclient"
+	"factory-pc/internal/ledger"
+	"factory-pc/internal/pki"
+	"factory-pc/internal/proto"
 )
 
 type mockExec struct {

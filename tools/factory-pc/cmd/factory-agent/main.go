@@ -15,8 +15,8 @@ import (
 	"syscall"
 	"time"
 
-	"umi-factory-pc/internal/agent"
-	"umi-factory-pc/internal/proto"
+	"factory-pc/internal/agent"
+	"factory-pc/internal/proto"
 )
 
 func main() {

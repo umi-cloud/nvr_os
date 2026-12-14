@@ -87,8 +87,8 @@ sudo rm -rf $TARGET_ROOTFS_DIR/etc/NetworkManager
 if [ -x overlay-nvr/usr/local/lib/nvr/nvr-edge ]; then
 	sudo cp -rpf overlay-nvr/* $TARGET_ROOTFS_DIR/
 	# 若宿主机已预先通过 tools/factory-pc/build.sh 编译出静态 arm64 factory-agent,一并装入镜像(二进制不入 git)
-	if [ -f ../tools/factory-pc/dist/factory-agent-linux-arm64 ]; then
-		sudo install -m 755 -o root -g root ../tools/factory-pc/dist/factory-agent-linux-arm64 \
+	if [ -f ../tools/factory-pc/dist/factory-agent ]; then
+		sudo install -m 755 -o root -g root ../tools/factory-pc/dist/factory-agent \
 			$TARGET_ROOTFS_DIR/usr/local/sbin/factory-agent
 		echo -e "\033[36m factory-agent(linux/arm64) 已装入 /usr/local/sbin/factory-agent \033[0m"
 	fi

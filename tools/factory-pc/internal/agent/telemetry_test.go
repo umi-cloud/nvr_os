@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"umi-factory-pc/internal/proto"
+	"factory-pc/internal/proto"
 )
 
 func TestParsePersistedAgingJSONDualOS(t *testing.T) {

@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"umi-factory-pc/internal/proto"
+	"factory-pc/internal/proto"
 )
 
 const (

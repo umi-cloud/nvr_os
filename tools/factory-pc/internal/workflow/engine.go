@@ -8,11 +8,11 @@ import (
 	"strings"
 	"time"
 
-	"umi-factory-pc/internal/agentclient"
-	"umi-factory-pc/internal/board"
-	"umi-factory-pc/internal/ledger"
-	"umi-factory-pc/internal/pki"
-	"umi-factory-pc/internal/proto"
+	"factory-pc/internal/agentclient"
+	"factory-pc/internal/board"
+	"factory-pc/internal/ledger"
+	"factory-pc/internal/pki"
+	"factory-pc/internal/proto"
 )
 
 // PKISigner 抽象平台直签接口，便于单测替换。

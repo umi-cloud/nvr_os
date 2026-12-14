@@ -12,10 +12,10 @@ import (
 	"sync"
 	"time"
 
-	"umi-factory-pc/internal/agentclient"
-	"umi-factory-pc/internal/board"
-	"umi-factory-pc/internal/config"
-	"umi-factory-pc/internal/workflow"
+	"factory-pc/internal/agentclient"
+	"factory-pc/internal/board"
+	"factory-pc/internal/config"
+	"factory-pc/internal/workflow"
 )
 
 //go:embed static/*

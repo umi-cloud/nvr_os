@@ -3,7 +3,7 @@ package proto
 import (
 	"encoding/json"
 
-	"umi-factory-pc/internal/board"
+	"factory-pc/internal/board"
 )
 
 const (

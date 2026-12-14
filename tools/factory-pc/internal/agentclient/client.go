@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"umi-factory-pc/internal/proto"
+	"factory-pc/internal/proto"
 )
 
 // APIError 表示板端 factory-agent 返回的结构化 HTTP 错误（如 409 Conflict）。

@@ -1,4 +1,4 @@
-module umi-factory-pc
+module factory-pc
 
 go 1.27.0
 

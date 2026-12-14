@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"umi-factory-pc/internal/board"
-	"umi-factory-pc/internal/config"
-	"umi-factory-pc/internal/proto"
-	"umi-factory-pc/internal/workflow"
+	"factory-pc/internal/board"
+	"factory-pc/internal/config"
+	"factory-pc/internal/proto"
+	"factory-pc/internal/workflow"
 )
 
 type spyAgent struct {
