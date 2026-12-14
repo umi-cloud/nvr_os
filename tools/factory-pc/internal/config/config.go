@@ -31,6 +31,7 @@ type Config struct {
 	ScanCIDRs    []string `yaml:"scan_cidrs"`
 	ListenAddr   string   `yaml:"listen_addr"`
 	LogDir       string   `yaml:"log_dir"`
+	PoolFile     string   `yaml:"pool_file"`
 	FinishAction string   `yaml:"finish_action"`
 	Operator     string   `yaml:"operator"`
 	PollInterval int      `yaml:"poll_interval_sec"`

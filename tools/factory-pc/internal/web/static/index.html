@@ -55,6 +55,14 @@
   .pill.ok { background:#15803d; }
   .pill.err { background:#b91c1c; }
   .pill.warn { background:#b45309; }
+  .mode-tabs { display:flex; gap:8px; margin-bottom:10px; align-items:center; flex-wrap:wrap; }
+  .mode-tabs button { background:#374151; }
+  .mode-tabs button.active { background:#2563eb; }
+  .pool-box { background:#0f172a; border:1px solid #334155; border-radius:8px; padding:10px 12px; margin-bottom:10px; font-size:13px; }
+  .pool-box .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .pool-next { background:#052e16; border:1px solid #22c55e; border-radius:8px; padding:10px 12px; margin:8px 0; }
+  .pool-next.warn { background:#451a03; border-color:#f59e0b; }
+  .pool-next .big { font-family:ui-monospace,Consolas,monospace; font-size:18px; font-weight:700; color:#86efac; }
 </style>
 </head>
 <body>
@@ -127,15 +135,42 @@
       <h2><span id="stationTitle">工位操作</span><span id="stageTag" class="pill">-</span></h2>
 
       <div id="pcbaPanel">
+        <div class="mode-tabs">
+          <button id="tabModeScan" class="active" onclick="setInputMode('scan')">扫码枪模式</button>
+          <button id="tabModePool" onclick="setInputMode('pool')">号池自动取号</button>
+          <span id="poolBadge" class="pill" style="margin-left:auto;">未导入号池</span>
+        </div>
+
+        <div id="poolControls" class="pool-box" style="display:none;">
+          <div class="row">
+            <input id="poolFileInput" type="file" accept=".csv,text/csv" style="display:none" onchange="onPoolFileSelected(event)">
+            <button onclick="document.getElementById('poolFileInput').click()">导入 CSV 号池</button>
+            <button class="gray" onclick="window.open('/api/pool/export?template=1','_blank')">下载 CSV 模板</button>
+            <button id="btnPoolExport" class="gray" onclick="window.open('/api/pool/export','_blank')" disabled>导出号池状态</button>
+            <button id="btnPoolClear" class="gray" onclick="clearPool()" disabled>清空号池</button>
+          </div>
+          <div id="poolStatsLine" style="margin-top:8px;color:var(--muted);">尚未导入编排号池 CSV（格式：sn,mac1,mac2）</div>
+          <div id="poolNoticeBox" style="margin-top:6px;color:#fcd34d;display:none;"></div>
+          <details id="poolPreviewDet" style="display:none;margin-top:8px;">
+            <summary>查看后续待用号码（最多 8 条）</summary>
+            <table style="margin-top:6px;">
+              <thead><tr><th>#</th><th>SN</th><th>MAC1</th><th>MAC2</th><th>状态</th></tr></thead>
+              <tbody id="poolPreviewBody"></tbody>
+            </table>
+          </details>
+        </div>
+
         <input id="scanInput" class="scan-box" placeholder="全项 PASS 后直接扫码（合码或 SN → MAC1 → MAC2）" autocomplete="off">
         <div class="kv">
           <div class="k">SN</div><div id="vSN" class="v">-</div>
           <div class="k">MAC1</div><div id="vM1" class="v">-</div>
           <div class="k" id="kM2">MAC2</div><div id="vM2" class="v">-</div>
         </div>
-        <div style="display:flex;gap:10px;flex-wrap:wrap;">
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
           <button id="btnProvision" class="green" onclick="submitProvision()" disabled>写号 + 平台直签发证</button>
-          <button class="gray" onclick="clearScan()">清空重扫</button>
+          <button id="btnClearScan" class="gray" onclick="clearScan()">清空重扫</button>
+          <button id="btnPoolSkip" class="amber" onclick="skipPoolEntry()" style="display:none;" disabled>跳过当前号</button>
+          <button id="btnPoolRelease" class="gray" onclick="releasePoolEntry()" style="display:none;" disabled>释放保留号</button>
         </div>
       </div>
 
@@ -169,6 +204,8 @@
 let state = null;
 let scan = { sn: "", m1: "", m2: "" };
 let activeNonce = "";
+let inputMode = "scan"; // "scan" | "pool"
+let userChoseMode = false;
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -218,19 +255,92 @@ function showOutcome(okMsg, errMsg) {
   else box.innerHTML = "";
 }
 
-function renderScan() {
+function setInputMode(mode) {
+  userChoseMode = true;
+  inputMode = mode === "pool" ? "pool" : "scan";
+  if (inputMode === "scan") {
+    scan = { sn: "", m1: "", m2: "" };
+  }
+  renderPoolAndScan();
+}
+
+function renderPoolAndScan() {
+  const pool = (state && state.pool) || {};
+  const snap = (state && state.snapshot) || {};
+  // 若已加载号池且用户未显式切换模式，默认进入号池自动取号模式
+  if (!userChoseMode && pool.loaded) {
+    inputMode = "pool";
+  }
+
+  document.getElementById("tabModeScan").className = inputMode === "scan" ? "active" : "";
+  document.getElementById("tabModePool").className = inputMode === "pool" ? "active" : "";
+  document.getElementById("poolControls").style.display = inputMode === "pool" ? "" : "none";
+  document.getElementById("scanInput").style.display = inputMode === "scan" ? "" : "none";
+  document.getElementById("btnClearScan").style.display = inputMode === "scan" ? "" : "none";
+  document.getElementById("btnPoolSkip").style.display = inputMode === "pool" ? "" : "none";
+  document.getElementById("btnPoolRelease").style.display = inputMode === "pool" ? "" : "none";
+
+  const badge = document.getElementById("poolBadge");
+  if (pool.loaded) {
+    badge.textContent = `号池剩余 ${pool.pending || 0} / ${pool.total || 0}`;
+    badge.className = "pill " + ((pool.pending || 0) > 0 ? "ok" : "warn");
+  } else {
+    badge.textContent = "未导入号池";
+    badge.className = "pill";
+  }
+
+  document.getElementById("btnPoolExport").disabled = !pool.loaded;
+  document.getElementById("btnPoolClear").disabled = !pool.loaded || !!(state && state.busy);
+
+  const statsEl = document.getElementById("poolStatsLine");
+  if (pool.loaded) {
+    statsEl.textContent = `文件：${pool.source_name || "-"} | 总计 ${pool.total} | 待用 ${pool.pending} | 保留 ${pool.reserved} | 已用 ${pool.used} | 跳过 ${pool.skipped}`;
+  } else {
+    statsEl.textContent = "尚未导入编排号池 CSV（格式：sn,mac1,mac2，导入后自动按顺序预填并防重号）";
+  }
+
+  const noticeEl = document.getElementById("poolNoticeBox");
+  if (pool.loaded && pool.next_notice) {
+    noticeEl.style.display = "";
+    noticeEl.textContent = "提示：" + pool.next_notice;
+  } else {
+    noticeEl.style.display = "none";
+    noticeEl.textContent = "";
+  }
+
+  const prevDet = document.getElementById("poolPreviewDet");
+  const prevList = pool.preview || [];
+  prevDet.style.display = (pool.loaded && prevList.length > 0) ? "" : "none";
+  document.getElementById("poolPreviewBody").innerHTML = prevList.map(e =>
+    `<tr><td>${e.index}</td><td><code>${esc(e.sn)}</code></td><td><code>${esc(e.mac1)}</code></td><td><code>${esc(e.mac2 || "-")}</code></td><td>${esc(e.status)}</td></tr>`
+  ).join("");
+
+  const next = (inputMode === "pool" && pool.loaded) ? pool.next_entry : null;
+  if (inputMode === "pool") {
+    scan = next ? { sn: next.sn || "", m1: next.mac1 || "", m2: next.mac2 || "" } : { sn: "", m1: "", m2: "" };
+  }
+
   document.getElementById("vSN").textContent = scan.sn || "-";
   document.getElementById("vM1").textContent = scan.m1 || "-";
   document.getElementById("vM2").textContent = scan.m2 || "-";
-  const snap = state && state.snapshot;
   const need2 = !snap || !snap.profile || snap.profile.mac_count !== 1;
   document.getElementById("kM2").style.display = need2 ? "" : "none";
   document.getElementById("vM2").style.display = need2 ? "" : "none";
+
   const readyIdentity = !!scan.sn && !!scan.m1 && (!need2 || !!scan.m2);
   const canRetrySameSN = snap && snap.stage === "pcba" && snap.sn && snap.sn === scan.sn;
   const canProvision = snap && snap.connected && (snap.stage === "" || snap.stage === "pcba") &&
-    ((snap.result && snap.result.full_pass) || canRetrySameSN) && readyIdentity && !state.busy;
-  document.getElementById("btnProvision").disabled = !canProvision;
+    ((snap.result && snap.result.full_pass) || canRetrySameSN) && readyIdentity && !(state && state.busy);
+  const btn = document.getElementById("btnProvision");
+  btn.disabled = !canProvision;
+  btn.textContent = inputMode === "pool" ? "确认写号并签发（Enter）" : "写号 + 平台直签发证";
+
+  document.getElementById("btnPoolSkip").disabled = !next || !!(state && state.busy);
+  document.getElementById("btnPoolRelease").disabled = !next || next.status !== "reserved" || !!(state && state.busy);
+}
+
+function renderScan() {
+  renderPoolAndScan();
 }
 
 function clearScan() {
@@ -389,9 +499,13 @@ function render() {
     document.getElementById("pcbaPanel").style.display = "";
     const res = snap.result || {};
     if (res.full_pass) {
-      setBanner("green", "单板测试全项 PASS — 请扫码写号发证", "扫码枪直接扫码即可自动提交", meta);
-      const inp = document.getElementById("scanInput");
-      if (!["tokenInput","opInput","ipInput"].includes(document.activeElement && document.activeElement.id)) inp.focus();
+      if (inputMode === "pool") {
+        setBanner("green", "单板测试全项 PASS — 请核对预填号并确认写号", "核对下方预填 SN / MAC 后按回车或点击「确认写号并签发」", meta);
+      } else {
+        setBanner("green", "单板测试全项 PASS — 请扫码写号发证", "扫码枪直接扫码即可自动提交", meta);
+        const inp = document.getElementById("scanInput");
+        if (!["tokenInput","opInput","ipInput"].includes(document.activeElement && document.activeElement.id)) inp.focus();
+      }
     } else if (res.status === "FAIL") {
       setBanner("red", "单板测试失败 — 请送修", "失败项: " + (res.failed || []).join(", "), meta);
     } else if (snap.stage === "pcba" && snap.sn) {
@@ -499,10 +613,17 @@ async function saveSession() {
 async function submitProvision() {
   showOutcome("正在执行写号 + 盒内生密 + 平台直签 + 证书验签...", "");
   try {
+    const need2 = !(state && state.snapshot && state.snapshot.profile && state.snapshot.profile.mac_count === 1);
     await api("/api/provision", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...expectedPayload(), sn: scan.sn, mac1: scan.m1, mac2: scan.m2 })
+      body: JSON.stringify({
+        ...expectedPayload(),
+        sn: scan.sn,
+        mac1: scan.m1,
+        mac2: need2 ? scan.m2 : "",
+        from_pool: inputMode === "pool"
+      })
     });
     resetPendingInputs();
   } catch (err) {
@@ -511,6 +632,78 @@ async function submitProvision() {
   }
   await poll();
 }
+
+async function onPoolFileSelected(evt) {
+  const input = evt.target;
+  const file = input.files && input.files[0];
+  input.value = "";
+  if (!file) return;
+  try {
+    const text = await file.text();
+    await api("/api/pool/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ filename: file.name, csv: text })
+    });
+    setInputMode("pool");
+    await poll();
+  } catch (err) {
+    showOutcome("", "导入号池失败：" + err.message);
+  }
+}
+
+async function skipPoolEntry() {
+  if (!scan.sn) return;
+  const reason = prompt(`确认跳过号码 ${scan.sn}？可填写原因（如：条码贴纸破损）`, "人工跳过");
+  if (reason === null) return;
+  try {
+    await api("/api/pool/skip", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sn: scan.sn, reason })
+    });
+    await poll();
+  } catch (err) {
+    showOutcome("", err.message);
+  }
+}
+
+async function releasePoolEntry() {
+  if (!scan.sn) return;
+  if (!confirm(`确认将保留号码 ${scan.sn} 释放回待用状态？仅在确认原主板未写入该 SN 时操作。`)) return;
+  try {
+    await api("/api/pool/release", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sn: scan.sn })
+    });
+    await poll();
+  } catch (err) {
+    showOutcome("", err.message);
+  }
+}
+
+async function clearPool() {
+  if (!confirm("确认清空当前本地 SN/MAC 号池？清空前建议先「导出号池状态」。")) return;
+  try {
+    await api("/api/pool/clear", { method: "POST" });
+    await poll();
+  } catch (err) {
+    showOutcome("", err.message);
+  }
+}
+
+// 号池模式下按回车一键确认写号（焦点不在输入框时生效）
+document.addEventListener("keydown", async (e) => {
+  if (e.key !== "Enter" || inputMode !== "pool") return;
+  const tag = (document.activeElement && document.activeElement.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+  const btn = document.getElementById("btnProvision");
+  if (btn && !btn.disabled && document.getElementById("pcbaPanel").style.display !== "none") {
+    e.preventDefault();
+    await submitProvision();
+  }
+});
 
 async function submitResign() {
   showOutcome("正在执行幂等补签（--reuse）...", "");

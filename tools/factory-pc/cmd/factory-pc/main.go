@@ -18,6 +18,7 @@ import (
 	"factory-pc/internal/config"
 	"factory-pc/internal/ledger"
 	"factory-pc/internal/pki"
+	"factory-pc/internal/pool"
 	"factory-pc/internal/web"
 	"factory-pc/internal/workflow"
 )
@@ -91,10 +92,21 @@ func main() {
 		fatalStart("监听本地端口 %s 失败：%v", cfg.ListenAddr, err)
 	}
 
+	poolStore, err := pool.Open(cfg.LogDir)
+	if err != nil {
+		fatalStart("加载 SN/MAC 号池失败：%v", err)
+	}
+	if res, imported, err := poolStore.ImportFileIfEmpty(cfg.PoolFile); err != nil {
+		fatalStart("导入配置号池失败：%v", err)
+	} else if imported {
+		log.Printf("已从配置自动导入号池 %s：共 %d 条（待用 %d，历史台账已用 %d）", res.SourceName, res.Total, res.Pending, res.AlreadyUsed)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	srv := web.NewServer(cfg, engine)
+	srv.Pool = poolStore
 	srv.OnShutdown = stop
 	srv.StartPolling(ctx)
 

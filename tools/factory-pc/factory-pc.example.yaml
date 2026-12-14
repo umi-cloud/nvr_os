@@ -26,6 +26,9 @@ listen_addr: "127.0.0.1:18090"
 
 # 当日台账 CSV 输出目录（自动生成 factory-log-YYYYMMDD.csv，不含令牌）
 log_dir: "logs"
+# 可选：启动时自动导入的编排 SN/MAC 号池 CSV（格式 sn,mac1,mac2；也可在网页大屏随时导入）
+# 导入后的断点进度持久化在 <log_dir>/identity-pool.json，重启不丢、不重号
+pool_file: ""
 
 # aging-pass 出货收尾动作：none（推荐，确保回执完整）| poweroff | reboot
 finish_action: "none"

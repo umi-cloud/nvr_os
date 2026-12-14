@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"factory-pc/internal/agentclient"
 	"factory-pc/internal/board"
 	"factory-pc/internal/config"
+	"factory-pc/internal/pool"
 	"factory-pc/internal/workflow"
 )
 
@@ -25,7 +27,8 @@ var staticFS embed.FS
 type Server struct {
 	Cfg        config.Config
 	Engine     *workflow.Engine
-	OnShutdown func() // 可选优雅退出回调（网页点击“退出工装”时触发，供无黑窗 GUI 模式使用）
+	Pool       *pool.Store // 可选本地持久化 SN/MAC 号池（支持 CSV 导入、断点续传与防重号）
+	OnShutdown func()      // 可选优雅退出回调（网页点击“退出工装”时触发，供无黑窗 GUI 模式使用）
 
 	mu          sync.RWMutex
 	token       string // 仅驻留内存，绝不回传明文或落盘
@@ -162,6 +165,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/finish", s.handleFinish)
 	mux.HandleFunc("/api/refresh", s.handleRefresh)
 	mux.HandleFunc("/api/shutdown", s.handleShutdown)
+	mux.HandleFunc("/api/pool/import", s.handlePoolImport)
+	mux.HandleFunc("/api/pool/skip", s.handlePoolSkip)
+	mux.HandleFunc("/api/pool/release", s.handlePoolRelease)
+	mux.HandleFunc("/api/pool/clear", s.handlePoolClear)
+	mux.HandleFunc("/api/pool/export", s.handlePoolExport)
 	return mux
 }
 
@@ -195,6 +203,15 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Slice(boardList, func(i, j int) bool { return boardList[i].IP < boardList[j].IP })
 
+	var poolSummary pool.Summary
+	if s.Pool != nil {
+		macCount := s.snapshot.Profile.MACCount
+		if !s.snapshot.Connected || macCount <= 0 {
+			macCount = 2
+		}
+		poolSummary = s.Pool.Summary(s.snapshot.SN, s.snapshot.Device.ChipSerial, macCount)
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pki_url":       s.Cfg.PKIURL,
 		"agent_port":    s.Cfg.AgentPort,
@@ -207,6 +224,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		"finish_action": s.Cfg.FinishAction,
 		"busy":          s.busy,
 		"snapshot":      s.snapshot,
+		"pool":          poolSummary,
 		"last_message":  s.lastMessage,
 		"last_error":    s.lastError,
 		"last_result":   s.lastResult,
@@ -367,9 +385,10 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		expectedIdentity
-		SN   string `json:"sn"`
-		MAC1 string `json:"mac1"`
-		MAC2 string `json:"mac2"`
+		SN       string `json:"sn"`
+		MAC1     string `json:"mac1"`
+		MAC2     string `json:"mac2"`
+		FromPool bool   `json:"from_pool"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求 JSON 无效"})
@@ -409,6 +428,26 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	poolReserved := false
+	if body.FromPool {
+		if s.Pool == nil || !s.Pool.Loaded() {
+			msg := "当前未导入号池，请先导入 CSV 号池或切换为扫码枪模式"
+			s.setOutcome("", msg, nil)
+			writeJSON(w, http.StatusConflict, map[string]string{"error": msg, "code": "pool_empty"})
+			return
+		}
+		if err := s.Pool.Reserve(body.SN, body.MAC1, body.MAC2, snap.Device.ChipSerial, body.ExpectedIP, snap.BootNonce); err != nil {
+			s.setOutcome("", err.Error(), nil)
+			code := http.StatusInternalServerError
+			if errors.Is(err, pool.ErrConflict) {
+				code = http.StatusConflict
+			}
+			writeJSON(w, code, map[string]string{"error": err.Error(), "code": "pool_conflict"})
+			return
+		}
+		poolReserved = true
+	}
+
 	res, err := s.Engine.ProvisionAndSign(ctx, snap, workflow.ProvisionRequest{
 		SN:       body.SN,
 		MAC1:     body.MAC1,
@@ -417,17 +456,34 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 		Operator: op,
 	})
 	if err != nil {
+		// 仅当回查确认主板未写入该 SN 时释放保留号码；否则维持 reserved 绑定原板以便续办防重号
+		if poolReserved && s.Pool != nil {
+			if snapCheck, ierr := s.Engine.Inspect(ctx, body.ExpectedIP); ierr == nil && snapCheck.Connected && strings.TrimSpace(snapCheck.SN) == "" {
+				_ = s.Pool.Release(body.SN)
+			}
+		}
 		s.setOutcome("", err.Error(), &res)
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": err.Error(), "result": res})
 		return
+	}
+	var poolMarkErr error
+	if s.Pool != nil {
+		poolMarkErr = s.Pool.MarkUsed(res.SN, res.CertSN, snap.Profile.Board, op)
 	}
 	snapAfter, _ := s.Engine.Inspect(ctx, body.ExpectedIP)
 	s.mu.Lock()
 	s.snapshot = snapAfter
 	s.boards[body.ExpectedIP] = snapAfter
 	s.mu.Unlock()
-	if res.NeedsReconcile {
-		warn := "板端写号发证已完成（" + res.SN + "），但台账写盘失败，请人工核对台账：" + res.LedgerError
+	if res.NeedsReconcile || poolMarkErr != nil {
+		warnParts := []string{}
+		if res.NeedsReconcile {
+			warnParts = append(warnParts, "台账写盘失败（"+res.LedgerError+"）")
+		}
+		if poolMarkErr != nil {
+			warnParts = append(warnParts, "号池状态写盘失败（"+poolMarkErr.Error()+"）")
+		}
+		warn := "板端写号发证已完成（" + res.SN + "），但" + strings.Join(warnParts, "且") + "，请人工核对"
 		s.setOutcome("", warn, &res)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "needs_reconcile": true, "ledger_error": res.LedgerError, "result": res})
 		return
