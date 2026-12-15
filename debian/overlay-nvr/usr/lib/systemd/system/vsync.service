@@ -49,6 +49,8 @@ ProtectHome=yes
 # userdata:工作目录(含运行体自更新写入的 .new/.backup)与 logs/
 # vcache:同步下发内容的部署目录
 ReadWritePaths=/userdata /vcache
+# 屏蔽 OP-TEE 设备与密钥/证书目录(前缀 - 避免首启目录未建或无 TEE 板型触发 226/NAMESPACE)
+InaccessiblePaths=-/dev/tee0 -/dev/teepriv0 -/usr/bin/nvr-tee-seal -/userdata/nvr/secrets -/userdata/nvr/certs
 
 [Install]
 WantedBy=multi-user.target
