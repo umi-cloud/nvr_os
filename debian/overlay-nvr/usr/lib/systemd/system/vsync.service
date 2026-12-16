@@ -43,6 +43,11 @@ Nice=10
 CPUWeight=20
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
+# 当前内核启用 cgroup v1(MemoryHigh 不生效),MemoryMax 会映射到 memory.limit_in_bytes,
+# 将 vsync 及 PCDN 子进程的 RSS 与页缓存严格限制在 1G 内,超限仅在组内 OOM 不波及 nvr-edge/sidecar;
+# 整机内存吃紧时通过 OOMScoreAdjust=500 优先牺牲本组保住 NVR 主业务。
+MemoryMax=1G
+OOMScoreAdjust=500
 
 ProtectSystem=full
 ProtectHome=yes
