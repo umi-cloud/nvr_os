@@ -21,7 +21,9 @@ func buildAppWindowArgs(url, profileDir string) []string {
 		"--no-default-browser-check",
 		"--disable-extensions",
 		"--disable-sync",
-		"--window-size=1360,860",
+		// 最大化启动，固定尺寸在 768 高的屏上会伸出屏幕；window-size 只作还原后的大小
+		"--start-maximized",
+		"--window-size=1280,720",
 	}
 	if profileDir != "" {
 		args = append(args, "--user-data-dir="+profileDir)

@@ -25,6 +25,7 @@ func TestBuildAppWindowArgs(t *testing.T) {
 		"--no-first-run",
 		"--no-default-browser-check",
 		"--disable-extensions",
+		"--start-maximized",
 	} {
 		if !slices.Contains(args, want) {
 			t.Fatalf("missing arg %q in %v", want, args)

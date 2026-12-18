@@ -74,6 +74,8 @@
   }
   input::placeholder { color:var(--text-3); }
   input:focus, select:focus { border-color:var(--primary); box-shadow:0 0 0 3px var(--info-bg); }
+  #tokenInput { width:170px; }
+  #opInput { width:92px; }
   input[type="checkbox"] { width:16px; height:16px; accent-color:var(--primary-strong); margin:0; }
 
   button {
@@ -139,8 +141,7 @@
   }
   .hw-strip span b { font-family:var(--font); color:var(--text-3); font-weight:500; margin-right:6px; }
 
-  .grid { display:grid; grid-template-columns:1.15fr 1fr; gap:14px; align-items:start; }
-  @media (max-width:960px) { .grid { grid-template-columns:1fr; } }
+  .grid { display:grid; grid-template-columns:minmax(0, 1.15fr) minmax(0, 1fr); gap:14px; align-items:start; }
 
   /* 表格：表头浅底，行左侧色条标出通过/失败 */
   table { width:100%; border-collapse:separate; border-spacing:0; font-size:13px; }
@@ -160,6 +161,7 @@
   tr.rack-row.active > td:first-child { box-shadow:inset 3px 0 0 var(--primary); }
   td.empty, td[colspan] { color:var(--text-3); text-align:center; padding:18px 10px; }
   .table-gap { margin-top:12px; }
+  .scroll-x { overflow-x:auto; }
 
   /* 扫码框与核对区：操作员要逐位核对 SN / MAC，字号放大 */
   .scan-box {
@@ -217,6 +219,46 @@
   .today-summary .title::before { content:"▸"; display:inline-block; margin-right:8px; color:var(--text-3); transition:transform 0.15s; }
   details[open] > .today-summary .title::before { transform:rotate(90deg); }
   .today-summary .push { margin-left:auto; }
+
+  /* 屏幕最低支持 768：1366 宽起顶栏收成一行 */
+  @media (max-width:1400px) {
+    .toolbar { gap:8px; padding:10px 12px; }
+    .toolbar .group { gap:6px; }
+    .toolbar .sep { margin:0; }
+    .toolbar button:not(.dot-btn) { padding:0 10px; }
+    .toolbar .dot-btn { padding:0 10px; }
+    #tokenInput { width:130px; }
+    #opInput { width:80px; }
+  }
+
+  /* 单列时工位操作排在测试项前面，写号按钮不用滚动就能点到 */
+  @media (max-width:960px) {
+    .grid { grid-template-columns:minmax(0, 1fr); }
+    .grid > .station-card { order:-1; }
+  }
+
+  /* 768 高的屏扣掉任务栏和标题栏约剩 688：压缩留白，让写号、结果提示和老化进度留在第一屏 */
+  @media (max-height:760px) {
+    .banner { padding:8px 20px; }
+    .banner-title { font-size:24px; gap:12px; }
+    .banner-title::before { width:30px; height:30px; font-size:17px; }
+    .banner-sub { font-size:13px; margin:2px 0 0 42px; }
+    .banner-meta { font-size:12px; line-height:1.55; padding:4px 10px; }
+    .wrap { margin:10px auto; padding-bottom:16px; gap:10px; }
+    .toolbar { padding-top:6px; padding-bottom:6px; }
+    .card { padding:10px 14px; }
+    .card h2 { margin-bottom:8px; padding-bottom:7px; }
+    .card h2.sub { margin-top:10px; }
+    .hw-strip { padding:6px 14px; }
+    th, td { padding-top:5px; padding-bottom:5px; }
+    .scan-box { height:46px; font-size:18px; }
+    .kv { margin:10px 0; padding:8px 14px; }
+    .kv .v { font-size:18px; }
+    .mode-tabs, .pool-box { margin-bottom:10px; }
+    .pool-box { padding:8px 12px; }
+    .hint { margin-bottom:8px; }
+    .prog-wrap { margin:6px 0 8px; }
+  }
 </style>
 </head>
 <body>
@@ -239,8 +281,8 @@
     </div>
     <span class="sep"></span>
     <div class="group">
-      <label>令牌 <input id="tokenInput" type="password" placeholder="输入产测令牌" style="width:170px"></label>
-      <label>操作员 <input id="opInput" type="text" placeholder="工号/姓名" style="width:92px"></label>
+      <label>令牌 <input id="tokenInput" type="password" placeholder="输入产测令牌"></label>
+      <label>操作员 <input id="opInput" type="text" placeholder="工号/姓名"></label>
       <button onclick="saveSession()">保存</button>
       <button class="gray" onclick="refreshNow()">刷新</button>
     </div>
@@ -330,7 +372,7 @@
     </div>
 
     <!-- 右栏：工位操作，老化阶段在这里看老化进度 -->
-    <div class="card">
+    <div class="card station-card">
       <h2><span id="stationTitle">写号与发证</span><span id="stageTag" class="pill">-</span></h2>
 
       <div id="pcbaPanel">
@@ -352,7 +394,7 @@
           </div>
           <div id="poolStatsLine" class="pool-stats">格式：sn,mac1,mac2</div>
           <div id="poolNoticeBox" class="pool-notice" style="display:none;"></div>
-          <details id="poolPreviewDet" style="display:none;margin-top:8px;">
+          <details id="poolPreviewDet" class="scroll-x" style="display:none;margin-top:8px;">
             <summary>待用号码预览</summary>
             <table class="table-gap">
               <thead><tr><th>#</th><th>SN</th><th>MAC1</th><th>MAC2</th><th>状态</th></tr></thead>
