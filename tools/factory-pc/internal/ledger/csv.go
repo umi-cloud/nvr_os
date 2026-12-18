@@ -57,15 +57,16 @@ type Record struct {
 type Writer struct {
 	Dir string
 	Now func() time.Time
-	mu  sync.Mutex
+	// Location 决定按哪个时区划分「当日」台账文件，默认本机时区；时间列仍写 UTC
+	Location *time.Location
+	mu       sync.Mutex
 
-	cacheValid  bool
-	cachePath   string
-	cacheMod    time.Time
-	cacheSize   int64
-	cacheMax    int
-	cacheSum    TodaySummary
-	cachePassed map[string]bool
+	cacheValid bool
+	cachePath  string
+	cacheMod   time.Time
+	cacheSize  int64
+	cacheMax   int
+	cacheSum   TodaySummary
 }
 
 // CheckWritable 在触碰主板写操作前预检台账目录可写，避免写完板端才发现磁盘不可写。
@@ -116,7 +117,7 @@ func (w *Writer) Append(rec Record, secretTokens ...string) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", fmt.Errorf("创建台账目录失败: %w", err)
 	}
-	filename := filepath.Join(dir, fmt.Sprintf("factory-log-%s.csv", now.Format("20060102")))
+	filename := filepath.Join(dir, fmt.Sprintf("factory-log-%s.csv", w.localTime(now).Format("20060102")))
 	needHeader := false
 	if info, err := os.Stat(filename); os.IsNotExist(err) || (err == nil && info.Size() == 0) {
 		needHeader = true
@@ -193,7 +194,15 @@ type TodaySummary struct {
 	Recent    []RecentItem `json:"recent"`
 }
 
-// TodayFilePath 返回当日 UTC 台账 CSV 路径。
+// localTime 把时间换到台账时区：产线按本地日期交接班，按 UTC 分文件会让「今日记录」在北京时间 8 点清零。
+func (w *Writer) localTime(t time.Time) time.Time {
+	if w.Location != nil {
+		return t.In(w.Location)
+	}
+	return t.Local()
+}
+
+// TodayFilePath 返回当日（台账时区）台账 CSV 路径。
 func (w *Writer) TodayFilePath() string {
 	nowFn := w.Now
 	if nowFn == nil {
@@ -203,7 +212,7 @@ func (w *Writer) TodayFilePath() string {
 	if strings.TrimSpace(dir) == "" {
 		dir = "."
 	}
-	return filepath.Join(dir, fmt.Sprintf("factory-log-%s.csv", nowFn().UTC().Format("20060102")))
+	return filepath.Join(dir, fmt.Sprintf("factory-log-%s.csv", w.localTime(nowFn()).Format("20060102")))
 }
 
 // ReadTodayFile 线程安全读取当日台账原始 CSV 字节及文件名。
@@ -215,20 +224,16 @@ func (w *Writer) ReadTodayFile() ([]byte, string, error) {
 	return data, fp, err
 }
 
-func cloneTodaySummary(sum TodaySummary, passed map[string]bool) (TodaySummary, map[string]bool) {
-	outSum := sum
-	outSum.Recent = make([]RecentItem, len(sum.Recent))
-	copy(outSum.Recent, sum.Recent)
-	outPassed := make(map[string]bool, len(passed))
-	for k, v := range passed {
-		outPassed[k] = v
-	}
-	return outSum, outPassed
+func cloneTodaySummary(sum TodaySummary) TodaySummary {
+	out := sum
+	out.Recent = make([]RecentItem, len(sum.Recent))
+	copy(out.Recent, sum.Recent)
+	return out
 }
 
 // ReadTodaySummary 线程安全读取当日台账统计与最近 maxRecent 条记录（倒序，最新在前），
 // 并按 (filepath, modTime, size) 缓存结果避免高频轮询重复读盘。
-func (w *Writer) ReadTodaySummary(maxRecent int) (TodaySummary, map[string]bool) {
+func (w *Writer) ReadTodaySummary(maxRecent int) TodaySummary {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -239,28 +244,27 @@ func (w *Writer) ReadTodaySummary(maxRecent int) (TodaySummary, map[string]bool)
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	dateStr := nowFn().UTC().Format("2006-01-02")
+	dateStr := w.localTime(nowFn()).Format("2006-01-02")
 	fp := w.TodayFilePath()
 	sum := TodaySummary{
 		Date:     dateStr,
 		FilePath: fp,
 		Recent:   []RecentItem{},
 	}
-	passedSNs := make(map[string]bool)
 
 	info, err := os.Stat(fp)
 	if err != nil {
 		w.cacheValid = false
-		return sum, passedSNs
+		return sum
 	}
 	if w.cacheValid && w.cachePath == fp && w.cacheMax == maxRecent &&
 		w.cacheSize == info.Size() && w.cacheMod.Equal(info.ModTime()) {
-		return cloneTodaySummary(w.cacheSum, w.cachePassed)
+		return cloneTodaySummary(w.cacheSum)
 	}
 
 	f, err := os.Open(fp)
 	if err != nil {
-		return sum, passedSNs
+		return sum
 	}
 	defer f.Close()
 
@@ -273,8 +277,8 @@ func (w *Writer) ReadTodaySummary(maxRecent int) (TodaySummary, map[string]bool)
 		w.cacheMod = info.ModTime()
 		w.cacheSize = info.Size()
 		w.cacheMax = maxRecent
-		w.cacheSum, w.cachePassed = cloneTodaySummary(sum, passedSNs)
-		return sum, passedSNs
+		w.cacheSum = cloneTodaySummary(sum)
+		return sum
 	}
 
 	var all []RecentItem
@@ -299,9 +303,6 @@ func (w *Writer) ReadTodaySummary(maxRecent int) (TodaySummary, map[string]bool)
 		resUp := strings.ToUpper(strings.TrimSpace(item.Result))
 		if resUp == "PASS" || resUp == "OK" || resUp == "SUCCESS" {
 			sum.PassCount++
-			if item.DeviceSN != "" && (item.Station == "pcba" || item.Station == "provision") {
-				passedSNs[item.DeviceSN] = true
-			}
 		} else {
 			sum.FailCount++
 		}
@@ -316,6 +317,6 @@ func (w *Writer) ReadTodaySummary(maxRecent int) (TodaySummary, map[string]bool)
 	w.cacheMod = info.ModTime()
 	w.cacheSize = info.Size()
 	w.cacheMax = maxRecent
-	w.cacheSum, w.cachePassed = cloneTodaySummary(sum, passedSNs)
-	return sum, passedSNs
+	w.cacheSum = cloneTodaySummary(sum)
+	return sum
 }

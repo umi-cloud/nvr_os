@@ -398,7 +398,7 @@
 
       <div id="outcomeBox"></div>
       <div id="agingBox" style="display:none;">
-        <h2 class="sub"><span>老化状态</span><span id="agingBadge" class="pill">-</span></h2>
+        <h2 id="agingHead" class="sub"><span>老化状态</span><span id="agingBadge" class="pill">-</span></h2>
         <div id="agingStats" class="aging-stats"></div>
         <div class="prog-wrap"><div id="agingProg" class="prog-bar" style="width:0%">0%</div></div>
         <table>
@@ -435,6 +435,8 @@ let state = null;
 const STAGE_LABELS = { "": "空板", "pcba": "待发证", "pcba-pass": "已写号", "aging": "老化中", "aging-pass": "老化通过", "shipped": "已出货" };
 const LOAD_STATUS_LABELS = { running: "运行中", pass: "通过", fail: "失败" };
 const STATION_TITLES = { "pcba-pass": "写号确认", "aging": "老化监控", "aging-pass": "出货收尾", "shipped": "出货状态" };
+const AGING_STAGE_LABELS = { running: "老化中", pass: "老化通过", fail: "老化失败" };
+const STATUS_TONES = { running: "warn", pass: "ok", fail: "err" };
 let scan = { sn: "", m1: "", m2: "" };
 let activeNonce = "";
 let inputMode = "scan";
@@ -658,6 +660,13 @@ function renderRack(boards, selectedIP) {
   }).join("");
 }
 
+// 老化结果以板端 aging.status 为准，aging_fail 有内容时也按失败处理
+function agingStatus(snap) {
+  const st = (snap.aging || {}).status;
+  if (st === "fail" || snap.aging_fail) return "fail";
+  return st === "pass" ? "pass" : "running";
+}
+
 function renderAging(snap) {
   const ag = snap.aging || {};
   const box = document.getElementById("agingBox");
@@ -665,9 +674,12 @@ function renderAging(snap) {
   box.style.display = show ? "" : "none";
   if (!show) return;
 
+  // 老化阶段卡片标题已是「老化监控」+ 状态胶囊，子标题只在出货收尾等阶段作为分节出现
+  document.getElementById("agingHead").style.display = snap.stage === "aging" ? "none" : "";
+  const status = agingStatus(snap);
   const badge = document.getElementById("agingBadge");
-  badge.textContent = ag.status === "pass" ? "通过" : (ag.status === "fail" ? "失败" : "运行中");
-  badge.className = "pill " + (ag.status === "pass" ? "ok" : (ag.status === "fail" ? "err" : "warn"));
+  badge.textContent = LOAD_STATUS_LABELS[status];
+  badge.className = "pill " + STATUS_TONES[status];
 
   const elMin = Math.floor((ag.elapsed_s || 0) / 60);
   const tgtMin = Math.floor((ag.target_s || 0) / 60);
@@ -677,7 +689,7 @@ function renderAging(snap) {
   const bar = document.getElementById("agingProg");
   bar.style.width = pct + "%";
   bar.textContent = pct + "%";
-  bar.className = "prog-bar " + (ag.status === "pass" ? "pass" : (ag.status === "fail" ? "fail" : ""));
+  bar.className = "prog-bar " + (status === "running" ? "" : status);
 
   const loads = ag.loads || [];
   document.getElementById("agingLoadsBody").innerHTML = loads.length
@@ -759,7 +771,15 @@ function render() {
   }
 
   document.getElementById("boardTag").textContent = prof.board || "未连接";
-  document.getElementById("stageTag").textContent = snap.connected ? (STAGE_LABELS[snap.stage] || snap.stage) : "-";
+  const stageTag = document.getElementById("stageTag");
+  if (snap.connected && snap.stage === "aging") {
+    const status = agingStatus(snap);
+    stageTag.textContent = AGING_STAGE_LABELS[status];
+    stageTag.className = "pill " + STATUS_TONES[status];
+  } else {
+    stageTag.textContent = snap.connected ? (STAGE_LABELS[snap.stage] || snap.stage) : "-";
+    stageTag.className = "pill";
+  }
   document.getElementById("stationTitle").textContent = (snap.connected && STATION_TITLES[snap.stage]) || "写号与发证";
 
   const meta = snap.connected
@@ -872,12 +892,13 @@ document.getElementById("scanInput").addEventListener("keydown", async (e) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ raw })
     });
-    if (parsed.duplicate_today && parsed.sn) {
+    if (parsed.duplicate) {
+      // 重号一旦写进主板只能返修，这里直接拦截、不给确认重刷的出口
+      scan = { sn: "", m1: "", m2: "" };
+      renderScan();
       playTone("err");
-      if (!confirm(`SN ${parsed.sn} 今日已有写号通过记录，确认是否重刷？`)) {
-        showOutcome("", `已拦截重复 SN：${parsed.sn}`);
-        return;
-      }
+      showOutcome("", `已拦截重号：${parsed.duplicate_reason}`);
+      return;
     }
     const need2 = !(state && state.snapshot && state.snapshot.profile && state.snapshot.profile.mac_count === 1);
     if (parsed.sn) {

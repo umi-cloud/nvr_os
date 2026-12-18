@@ -226,7 +226,7 @@ func TestEndToEndPlanBProvisionIdempotentAnd409Guards(t *testing.T) {
 	eng := &Engine{
 		Agent:  agCli,
 		PKI:    &pki.Client{URL: pkiSrv.URL, HTTPClient: pkiSrv.Client()},
-		Ledger: &ledger.Writer{Dir: logDir, Now: func() time.Time { return pcNow }},
+		Ledger: &ledger.Writer{Dir: logDir, Now: func() time.Time { return pcNow }, Location: time.UTC},
 		Now:    func() time.Time { return pcNow },
 	}
 
@@ -393,7 +393,7 @@ func TestT4LedgerUnwritablePrecheckAndNoSwallow(t *testing.T) {
 	eng := &Engine{
 		Agent:  agCli,
 		PKI:    &pki.Client{URL: pkiSrv.URL, HTTPClient: pkiSrv.Client()},
-		Ledger: &ledger.Writer{Dir: logDir, Now: func() time.Time { return pcNow }},
+		Ledger: &ledger.Writer{Dir: logDir, Now: func() time.Time { return pcNow }, Location: time.UTC},
 		Now:    func() time.Time { return pcNow },
 	}
 	res, err := eng.ProvisionAndSign(context.Background(), snap, ProvisionRequest{

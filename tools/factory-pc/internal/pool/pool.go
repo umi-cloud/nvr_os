@@ -47,25 +47,25 @@ type Entry struct {
 
 // Snapshot 为持久化到 <log_dir>/identity-pool.json 的完整号池状态。
 type Snapshot struct {
-	SourceName   string  `json:"source_name"`
-	ImportedAt   string  `json:"imported_at_utc"`
-	UpdatedAt    string  `json:"updated_at_utc"`
-	Entries      []Entry `json:"entries"`
+	SourceName string  `json:"source_name"`
+	ImportedAt string  `json:"imported_at_utc"`
+	UpdatedAt  string  `json:"updated_at_utc"`
+	Entries    []Entry `json:"entries"`
 }
 
 // Summary 为前端状态栏与预览区使用的轻量化号池摘要。
 type Summary struct {
-	Loaded      bool    `json:"loaded"`
-	SourceName  string  `json:"source_name,omitempty"`
-	ImportedAt  string  `json:"imported_at_utc,omitempty"`
-	Total       int     `json:"total"`
-	Pending     int     `json:"pending"`
-	Reserved    int     `json:"reserved"`
-	Used        int     `json:"used"`
-	Skipped     int     `json:"skipped"`
-	NextEntry   *Entry  `json:"next_entry,omitempty"`
-	NextNotice  string  `json:"next_notice,omitempty"`
-	Preview     []Entry `json:"preview,omitempty"`
+	Loaded     bool    `json:"loaded"`
+	SourceName string  `json:"source_name,omitempty"`
+	ImportedAt string  `json:"imported_at_utc,omitempty"`
+	Total      int     `json:"total"`
+	Pending    int     `json:"pending"`
+	Reserved   int     `json:"reserved"`
+	Used       int     `json:"used"`
+	Skipped    int     `json:"skipped"`
+	NextEntry  *Entry  `json:"next_entry,omitempty"`
+	NextNotice string  `json:"next_notice,omitempty"`
+	Preview    []Entry `json:"preview,omitempty"`
 }
 
 // ImportResult 描述一次 CSV 导入的统计结果。
@@ -513,6 +513,47 @@ func (s *Store) Reserve(sn, mac1, mac2, chipSerial, ip, bootNonce string) error 
 		return err
 	}
 	s.snap = next
+	return nil
+}
+
+// CheckScanSN 扫码模式写号前的防重号检查：号池里已用、已跳过或被别的板保留的号码，
+// 以及历史台账里写号通过的 SN 一律拒绝，返回的错误都是可直接展示的重号原因。
+// 必须在碰主板之前调用：重号一旦写进板端就只能返修。
+func (s *Store) CheckScanSN(sn, chipSerial string) error {
+	if s == nil {
+		return nil
+	}
+	sn = strings.TrimSpace(sn)
+	if sn == "" {
+		return nil
+	}
+	s.mu.Lock()
+	idx := s.findIndexLocked(sn)
+	var entry Entry
+	if idx >= 0 {
+		entry = s.snap.Entries[idx]
+	}
+	s.mu.Unlock()
+
+	if idx >= 0 {
+		chip := strings.TrimSpace(chipSerial)
+		switch entry.Status {
+		case StatusUsed:
+			return fmt.Errorf("SN %s 在号池中已标记使用，严禁重复写号", sn)
+		case StatusSkipped:
+			return fmt.Errorf("SN %s 已在号池中手动跳过，禁止写号", sn)
+		case StatusReserved:
+			if entry.ReservedChipSerial != "" && chip != "" && entry.ReservedChipSerial != chip {
+				return fmt.Errorf("SN %s 已被另一块主板（chip=%s）保留，禁止重复分配", sn, entry.ReservedChipSerial)
+			}
+		}
+	}
+	if certSN, used := scanUsedLedgerSNs(s.Dir)[sn]; used {
+		if certSN != "" {
+			return fmt.Errorf("SN %s 在历史台账中已写号通过（证书 %s），严禁重复写号", sn, certSN)
+		}
+		return fmt.Errorf("SN %s 在历史台账中已写号通过，严禁重复写号", sn)
+	}
 	return nil
 }
 

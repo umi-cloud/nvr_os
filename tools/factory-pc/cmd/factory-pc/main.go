@@ -155,7 +155,7 @@ func main() {
 	srv.StartPolling(ctx)
 
 	httpSrv := &http.Server{
-		Handler:           srv.Handler(),
+		Handler:           web.GuardLocal(srv.Handler()),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

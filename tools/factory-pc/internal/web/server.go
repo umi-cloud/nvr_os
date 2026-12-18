@@ -330,7 +330,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		poolSummary = s.Pool.Summary(snap.SN, snap.Device.ChipSerial, macCount)
 	}
 
-	todaySum, _ := s.readTodaySummary()
+	todaySum := s.readTodaySummary()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pki_url":       s.Cfg.PKIURL,
@@ -481,15 +481,23 @@ func (s *Server) handleParseBarcode(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	dupToday := false
+	duplicateReason := ""
 	if sn != "" {
-		_, passedSNs := s.readTodaySummary()
-		dupToday = passedSNs[sn]
+		s.mu.RLock()
+		current := s.snapshot
+		s.mu.RUnlock()
+		// 当前板已写入同一 SN 属于续办重试（板端复用密钥、平台返回同一证书），不算重号
+		if strings.TrimSpace(current.SN) != sn {
+			if err := s.Pool.CheckScanSN(sn, current.Device.ChipSerial); err != nil {
+				duplicateReason = err.Error()
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"sn":              sn,
-		"macs":            macs,
-		"duplicate_today": dupToday,
+		"sn":               sn,
+		"macs":             macs,
+		"duplicate":        duplicateReason != "",
+		"duplicate_reason": duplicateReason,
 	})
 }
 
@@ -500,7 +508,7 @@ func (s *Server) ledgerWriter() *ledger.Writer {
 	return &ledger.Writer{Dir: s.Cfg.LogDir}
 }
 
-func (s *Server) readTodaySummary() (ledger.TodaySummary, map[string]bool) {
+func (s *Server) readTodaySummary() ledger.TodaySummary {
 	return s.ledgerWriter().ReadTodaySummary(15)
 }
 
@@ -687,6 +695,15 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 		s.setOutcome("", err.Error(), nil)
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "board_identity_changed"})
 		return
+	}
+
+	// 扫码模式没有号池保留这道锁，写号前在服务端核重：同板续办（板端已是该 SN）放行
+	if !body.FromPool && strings.TrimSpace(snap.SN) != strings.TrimSpace(body.SN) {
+		if err := s.Pool.CheckScanSN(body.SN, snap.Device.ChipSerial); err != nil {
+			s.setOutcome("", err.Error(), nil)
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "sn_duplicate"})
+			return
+		}
 	}
 
 	poolReserved := false

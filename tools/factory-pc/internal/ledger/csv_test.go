@@ -2,6 +2,7 @@ package ledger
 
 import (
 	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -26,16 +27,15 @@ func TestReadTodaySummaryConcurrentAndCache(t *testing.T) {
 	}
 
 	// 首次读取 + 缓存命中返回独立拷贝（修改返回值不得污染缓存）
-	sum1, passed1 := w.ReadTodaySummary(10)
-	if sum1.PassCount != 1 || sum1.FailCount != 0 || !passed1["UMI0000000000001"] {
-		t.Fatalf("unexpected sum1: %+v passed=%v", sum1, passed1)
+	sum1 := w.ReadTodaySummary(10)
+	if sum1.PassCount != 1 || sum1.FailCount != 0 {
+		t.Fatalf("unexpected sum1: %+v", sum1)
 	}
-	passed1["MUTATED"] = true
 	sum1.Recent[0].DeviceSN = "MUTATED"
 
-	sum2, passed2 := w.ReadTodaySummary(10)
-	if passed2["MUTATED"] || sum2.Recent[0].DeviceSN != "UMI0000000000001" {
-		t.Fatalf("cache copy isolation broken: sum2=%+v passed2=%v", sum2, passed2)
+	sum2 := w.ReadTodaySummary(10)
+	if sum2.Recent[0].DeviceSN != "UMI0000000000001" {
+		t.Fatalf("cache copy isolation broken: sum2=%+v", sum2)
 	}
 
 	// 并发写入与读取在 -race 下必须无竞争，且缓存随 Append 失效更新
@@ -60,14 +60,42 @@ func TestReadTodaySummaryConcurrentAndCache(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _ = w.ReadTodaySummary(15)
+			_ = w.ReadTodaySummary(15)
 			_, _, _ = w.ReadTodayFile()
 		}()
 	}
 	wg.Wait()
 
-	sumFinal, passedFinal := w.ReadTodaySummary(15)
-	if sumFinal.PassCount != 7 || len(passedFinal) != 7 {
-		t.Fatalf("expected 7 passed records after concurrent writes, got pass=%d map=%d", sumFinal.PassCount, len(passedFinal))
+	sumFinal := w.ReadTodaySummary(15)
+	if sumFinal.PassCount != 7 {
+		t.Fatalf("expected 7 passed records after concurrent writes, got pass=%d", sumFinal.PassCount)
+	}
+}
+
+// 台账按本地日期分文件：北京时间 12-14 07:30（UTC 12-13 23:30）应落入 20261214，时间列仍写 UTC。
+func TestAppendUsesLocalDate(t *testing.T) {
+	dir := t.TempDir()
+	utcNow := time.Date(2026, 12, 13, 23, 30, 0, 0, time.UTC)
+	w := &Writer{
+		Dir:      dir,
+		Now:      func() time.Time { return utcNow },
+		Location: time.FixedZone("CST", 8*3600),
+	}
+	path, err := w.Append(Record{Station: "pcba", DeviceSN: "UMI0000000000001", Result: "PASS"})
+	if err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	if got, want := filepath.Base(path), "factory-log-20261214.csv"; got != want {
+		t.Fatalf("ledger file = %s, want %s", got, want)
+	}
+	if got := filepath.Base(w.TodayFilePath()); got != "factory-log-20261214.csv" {
+		t.Fatalf("TodayFilePath = %s", got)
+	}
+	sum := w.ReadTodaySummary(5)
+	if sum.Date != "2026-12-14" || sum.PassCount != 1 {
+		t.Fatalf("unexpected summary: %+v", sum)
+	}
+	if sum.Recent[0].TimestampUTC != "2026-12-13T23:30:00Z" {
+		t.Fatalf("timestamp column must stay UTC, got %s", sum.Recent[0].TimestampUTC)
 	}
 }

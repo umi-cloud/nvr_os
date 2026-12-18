@@ -132,3 +132,68 @@ func TestPoolPersistenceLedgerDedupReserveAndRecovery(t *testing.T) {
 		t.Fatalf("final summary=%+v, want pending=0 skipped=1 used=2", sumFinal)
 	}
 }
+
+func TestCheckScanSN(t *testing.T) {
+	dir := t.TempDir()
+	lw := &ledger.Writer{Dir: dir, Location: time.UTC, Now: func() time.Time { return time.Date(2026, 12, 10, 3, 0, 0, 0, time.UTC) }}
+	if _, err := lw.Append(ledger.Record{
+		Station: "pcba", DeviceSN: "UMI0000000000900", CertSN: "CERT900",
+		StageAfter: "pcba-pass", Result: "PASS",
+	}); err != nil {
+		t.Fatalf("append ledger: %v", err)
+	}
+	// 失败记录不算占号
+	if _, err := lw.Append(ledger.Record{Station: "pcba", DeviceSN: "UMI0000000000901", Result: "FAIL"}); err != nil {
+		t.Fatalf("append ledger: %v", err)
+	}
+
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := st.ImportCSV("batch.csv", "sn,mac1\n"+
+		"UMI0000000000001,aa:bb:cc:dd:00:01\n"+
+		"UMI0000000000002,aa:bb:cc:dd:00:02\n"+
+		"UMI0000000000003,aa:bb:cc:dd:00:03\n"+
+		"UMI0000000000004,aa:bb:cc:dd:00:04\n"); err != nil {
+		t.Fatalf("ImportCSV: %v", err)
+	}
+	if err := st.Reserve("UMI0000000000002", "aa:bb:cc:dd:00:02", "", "CHIP-A", "192.168.10.2", "nonce-a"); err != nil {
+		t.Fatalf("Reserve: %v", err)
+	}
+	if err := st.MarkUsed("UMI0000000000003", "CERT003", "rv1126b", "OP1"); err != nil {
+		t.Fatalf("MarkUsed: %v", err)
+	}
+	if err := st.Skip("UMI0000000000004", "标签损坏"); err != nil {
+		t.Fatalf("Skip: %v", err)
+	}
+
+	cases := []struct {
+		sn, chip string
+		blocked  bool
+		reason   string
+	}{
+		{"UMI0000000000001", "CHIP-B", false, ""},
+		{"UMI0000000000002", "CHIP-A", false, ""},
+		{"UMI0000000000002", "CHIP-B", true, "另一块主板"},
+		{"UMI0000000000003", "CHIP-B", true, "已标记使用"},
+		{"UMI0000000000004", "CHIP-B", true, "手动跳过"},
+		{"UMI0000000000900", "CHIP-B", true, "CERT900"},
+		{"UMI0000000000901", "CHIP-B", false, ""},
+		{"UMI0000000000999", "CHIP-B", false, ""},
+	}
+	for _, tc := range cases {
+		err := st.CheckScanSN(tc.sn, tc.chip)
+		if (err != nil) != tc.blocked {
+			t.Fatalf("CheckScanSN(%s, %s) err=%v, blocked want %v", tc.sn, tc.chip, err, tc.blocked)
+		}
+		if err != nil && !strings.Contains(err.Error(), tc.reason) {
+			t.Fatalf("CheckScanSN(%s) reason=%q, want contains %q", tc.sn, err.Error(), tc.reason)
+		}
+	}
+
+	var nilStore *Store
+	if err := nilStore.CheckScanSN("UMI0000000000900", "CHIP-B"); err != nil {
+		t.Fatalf("nil store should skip check, got %v", err)
+	}
+}

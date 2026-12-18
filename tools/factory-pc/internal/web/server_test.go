@@ -216,7 +216,7 @@ func TestPoolImportProvisionReserveMarkUsedAndRelease(t *testing.T) {
 	srv.snapshot = workflow.BoardSnapshot{
 		IP: "192.168.10.20", Connected: true,
 		Profile: board.Profile{Board: "rv1126b-sata", OSFamily: "nvr-os", MACCount: 2},
-		Stage: "", SN: "", BootNonce: "nonce-pool-1",
+		Stage:   "", SN: "", BootNonce: "nonce-pool-1",
 		Device: proto.DeviceInfo{ChipSerial: "CHIP-POOL-01"},
 	}
 	h := srv.Handler()
@@ -459,5 +459,85 @@ func TestUIPrefsConcurrentSafetyAndDHCPConnectGatewayGuard(t *testing.T) {
 	s.handleDHCPConnect(rec, httptest.NewRequest(http.MethodPost, "/api/dhcp/connect", bytes.NewReader(raw)))
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("expected 409 from /api/dhcp/connect on gateway NIC, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestScanModeBlocksUsedSNBeforeTouchingBoard(t *testing.T) {
+	dir := t.TempDir()
+	lw := &ledger.Writer{Dir: dir, Location: time.UTC, Now: func() time.Time { return time.Date(2026, 12, 10, 3, 0, 0, 0, time.UTC) }}
+	if _, err := lw.Append(ledger.Record{
+		Station: "pcba", DeviceSN: "UMI0000000000201", CertSN: "CERT-OLD-201",
+		StageAfter: "pcba-pass", Result: "PASS",
+	}); err != nil {
+		t.Fatalf("append ledger: %v", err)
+	}
+	poolStore, err := pool.Open(dir)
+	if err != nil {
+		t.Fatalf("pool.Open: %v", err)
+	}
+	agent := &spyAgent{
+		status: proto.StatusResponse{
+			OK: true, OSFamily: "nvr-os", Board: "rv1126b-sata", MACCount: 1,
+			BootNonce: "nonce-scan-1", FullPass: true, Overall: "PASS",
+			UTCTime: "2026-12-14T12:00:00Z",
+			Device:  proto.DeviceInfo{ChipSerial: "CHIP-SCAN-02"},
+		},
+	}
+	cfg := config.Default()
+	cfg.FactoryToken = "tok-scan"
+	cfg.LogDir = dir
+	eng := &workflow.Engine{
+		Agent:  agent,
+		PKI:    fakePKISigner{certSN: "CERT-SCAN-01"},
+		Ledger: &ledger.Writer{Dir: dir},
+	}
+	srv := NewServer(cfg, eng)
+	srv.Pool = poolStore
+	srv.snapshot = workflow.BoardSnapshot{
+		IP: "192.168.10.30", Connected: true,
+		Profile:   board.Profile{Board: "rv1126b-sata", OSFamily: "nvr-os", MACCount: 1},
+		BootNonce: "nonce-scan-1",
+		Device:    proto.DeviceInfo{ChipSerial: "CHIP-SCAN-02"},
+	}
+	h := srv.Handler()
+
+	// 扫码解析即提示重号，前端据此硬拦截
+	rrParse := httptest.NewRecorder()
+	h.ServeHTTP(rrParse, httptest.NewRequest(http.MethodPost, "/api/parse-barcode", strings.NewReader(`{"raw":"UMI0000000000201"}`)))
+	var parsed struct {
+		Duplicate       bool   `json:"duplicate"`
+		DuplicateReason string `json:"duplicate_reason"`
+	}
+	if err := json.Unmarshal(rrParse.Body.Bytes(), &parsed); err != nil || !parsed.Duplicate || !strings.Contains(parsed.DuplicateReason, "CERT-OLD-201") {
+		t.Fatalf("parse-barcode should flag duplicate: %d %s", rrParse.Code, rrParse.Body.String())
+	}
+
+	// 绕过前端直接提交也必须 409，且不得碰主板
+	prov := `{"expected_ip":"192.168.10.30","expected_boot_nonce":"nonce-scan-1","expected_stage":"","expected_sn":"","sn":"UMI0000000000201","mac1":"02:aa:bb:cc:20:01"}`
+	rrProv := httptest.NewRecorder()
+	h.ServeHTTP(rrProv, httptest.NewRequest(http.MethodPost, "/api/provision", strings.NewReader(prov)))
+	if rrProv.Code != http.StatusConflict || !strings.Contains(rrProv.Body.String(), "sn_duplicate") {
+		t.Fatalf("scan-mode duplicate SN expected 409 sn_duplicate, got %d: %s", rrProv.Code, rrProv.Body.String())
+	}
+	if agent.provisionCalls != 0 {
+		t.Fatalf("board must not be touched on duplicate SN, provision calls=%d", agent.provisionCalls)
+	}
+
+	// 未用过的新号正常写入
+	provNew := `{"expected_ip":"192.168.10.30","expected_boot_nonce":"nonce-scan-1","expected_stage":"","expected_sn":"","sn":"UMI0000000000202","mac1":"02:aa:bb:cc:20:02"}`
+	rrNew := httptest.NewRecorder()
+	h.ServeHTTP(rrNew, httptest.NewRequest(http.MethodPost, "/api/provision", strings.NewReader(provNew)))
+	if rrNew.Code != http.StatusOK {
+		t.Fatalf("fresh SN provision failed: %d %s", rrNew.Code, rrNew.Body.String())
+	}
+
+	// 同一块板已是 202 时再扫 202 属于续办，不算重号
+	srv.mu.Lock()
+	srv.snapshot.SN = "UMI0000000000202"
+	srv.mu.Unlock()
+	rrRetry := httptest.NewRecorder()
+	h.ServeHTTP(rrRetry, httptest.NewRequest(http.MethodPost, "/api/parse-barcode", strings.NewReader(`{"raw":"UMI0000000000202"}`)))
+	if strings.Contains(rrRetry.Body.String(), `"duplicate":true`) {
+		t.Fatalf("same-board retry must not be flagged: %s", rrRetry.Body.String())
 	}
 }
