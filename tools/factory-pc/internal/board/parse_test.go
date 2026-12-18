@@ -75,4 +75,12 @@ func TestParseBarcodeAndValidateIdentity(t *testing.T) {
 	if err := ValidateIdentity(DetectProfile("rv1126b-ipc"), sn, macs[0], ""); err != nil {
 		t.Fatalf("ValidateIdentity IPC 1-MAC failed: %v", err)
 	}
+	// 全角字符与控制符归一化（防 Windows 中文输入法干扰扫码枪）
+	snFW, macsFW, err := ParseBarcode("ＵＭＩ００００００００００００２\u3000０２：ＡＡ：ＢＢ：ＣＣ：ＤＤ：０１\x07")
+	if err != nil {
+		t.Fatalf("ParseBarcode fullwidth failed: %v", err)
+	}
+	if snFW != "UMI0000000000002" || len(macsFW) != 1 || macsFW[0] != "02:aa:bb:cc:dd:01" {
+		t.Fatalf("unexpected fullwidth parse: sn=%q macs=%v", snFW, macsFW)
+	}
 }

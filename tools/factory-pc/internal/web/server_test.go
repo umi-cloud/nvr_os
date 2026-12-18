@@ -1,16 +1,20 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"factory-pc/internal/board"
 	"factory-pc/internal/config"
+	"factory-pc/internal/dhcpserver"
 	"factory-pc/internal/ledger"
 	"factory-pc/internal/pki"
 	"factory-pc/internal/pool"
@@ -279,5 +283,181 @@ func TestPoolImportProvisionReserveMarkUsedAndRelease(t *testing.T) {
 	h.ServeHTTP(rrExp, httptest.NewRequest(http.MethodGet, "/api/pool/export", nil))
 	if rrExp.Code != http.StatusOK || !strings.Contains(rrExp.Body.String(), "CERT-POOL-01") {
 		t.Fatalf("pool export failed: %d %s", rrExp.Code, rrExp.Body.String())
+	}
+}
+
+func TestDedupeBoardsByBootNonce(t *testing.T) {
+	ips := []string{
+		"192.168.10.102",
+		"192.168.10.101",
+		"192.168.10.105",
+		"192.168.10.110",
+		"192.168.10.111",
+	}
+	boards := map[string]workflow.BoardSnapshot{
+		"192.168.10.102": {IP: "192.168.10.102", BootNonce: "nonce-A", Connected: true},
+		"192.168.10.101": {IP: "192.168.10.101", BootNonce: "nonce-A", Connected: true},
+		"192.168.10.105": {IP: "192.168.10.105", BootNonce: "nonce-B", Connected: true},
+		"192.168.10.110": {IP: "192.168.10.110", BootNonce: "", Connected: true},
+		"192.168.10.111": {IP: "192.168.10.111", BootNonce: "", Connected: true},
+	}
+
+	gotIPs, gotBoards := dedupeBoardsByBootNonce(ips, boards, "")
+	if len(gotIPs) != 4 || len(gotBoards) != 4 {
+		t.Fatalf("expected 4 boards after dedupe, got ips=%v boards=%d", gotIPs, len(gotBoards))
+	}
+	if _, ok := gotBoards["192.168.10.101"]; !ok {
+		t.Fatalf("expected lexicographically smaller IP 192.168.10.101, got %v", gotIPs)
+	}
+	if _, ok := gotBoards["192.168.10.102"]; ok {
+		t.Fatalf("expected duplicate IP 192.168.10.102 to be dropped, got %v", gotIPs)
+	}
+
+	gotSelIPs, gotSelBoards := dedupeBoardsByBootNonce(ips, boards, "192.168.10.102")
+	if len(gotSelIPs) != 4 || len(gotSelBoards) != 4 {
+		t.Fatalf("expected 4 boards with selectedIP, got %v", gotSelIPs)
+	}
+	if _, ok := gotSelBoards["192.168.10.102"]; !ok {
+		t.Fatalf("expected selectedIP 192.168.10.102 to win, got %v", gotSelIPs)
+	}
+}
+
+func TestHandleDHCPStartGatewayBlockedReturns409(t *testing.T) {
+	mgr := dhcpserver.NewManager(dhcpserver.Options{})
+	mgr.ListNICsFn = func() ([]dhcpserver.NICInfo, error) {
+		return []dhcpserver.NICInfo{
+			{
+				Name:       "Ethernet",
+				Index:      7,
+				IPv4s:      []string{"192.168.10.1"},
+				HasGateway: true,
+				Gateways:   []string{"192.168.1.1"},
+				Up:         true,
+			},
+		}, nil
+	}
+
+	s := &Server{DHCP: mgr}
+	raw, _ := json.Marshal(map[string]any{
+		"interface":   "Ethernet",
+		"server_ip":   "192.168.10.1",
+		"subnet_mask": "255.255.255.0",
+		"pool_start":  "192.168.10.100",
+		"pool_end":    "192.168.10.200",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/dhcp/start", bytes.NewReader(raw))
+	rec := httptest.NewRecorder()
+	s.handleDHCPStart(rec, req)
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("invalid JSON response: %v", err)
+	}
+	if resp["code"] != "gateway_blocked" {
+		t.Fatalf("expected code=gateway_blocked, got %+v", resp)
+	}
+}
+
+func TestHandleDHCPSetupNICGatewayBlocked409(t *testing.T) {
+	setupCalls := 0
+	mgr := dhcpserver.NewManager(dhcpserver.Options{})
+	mgr.ListNICsFn = func() ([]dhcpserver.NICInfo, error) {
+		return []dhcpserver.NICInfo{
+			{Name: "Wi-Fi", Index: 9, Up: true, IPv4s: []string{"10.0.0.5/24"}, HasGateway: true, Gateways: []string{"10.0.0.1"}},
+		}, nil
+	}
+	mgr.SetupNICFn = func(nic, ip, mask string) dhcpserver.SetupResult {
+		setupCalls++
+		return dhcpserver.SetupResult{OK: true, Steps: []string{"ok"}}
+	}
+	s := &Server{DHCP: mgr}
+
+	// 1. 未确认时必须 409 拦截且不得触发 SetupNICFn
+	rawBlocked, _ := json.Marshal(map[string]any{
+		"interface":   "Wi-Fi",
+		"server_ip":   "192.168.10.1",
+		"subnet_mask": "255.255.255.0",
+	})
+	rec1 := httptest.NewRecorder()
+	s.handleDHCPSetupNIC(rec1, httptest.NewRequest(http.MethodPost, "/api/dhcp/setup-nic", bytes.NewReader(rawBlocked)))
+	if rec1.Code != http.StatusConflict || setupCalls != 0 {
+		t.Fatalf("expected 409 and 0 setup calls, got code=%d calls=%d body=%s", rec1.Code, setupCalls, rec1.Body.String())
+	}
+	if !strings.Contains(rec1.Body.String(), `"gateway_blocked"`) {
+		t.Fatalf("expected gateway_blocked code, got %s", rec1.Body.String())
+	}
+
+	// 2. 显式 force_allow_gateway=true 时放行
+	rawForce, _ := json.Marshal(map[string]any{
+		"interface":           "Wi-Fi",
+		"server_ip":           "192.168.10.1",
+		"subnet_mask":         "255.255.255.0",
+		"force_allow_gateway": true,
+	})
+	rec2 := httptest.NewRecorder()
+	s.handleDHCPSetupNIC(rec2, httptest.NewRequest(http.MethodPost, "/api/dhcp/setup-nic", bytes.NewReader(rawForce)))
+	if rec2.Code != http.StatusOK || setupCalls != 1 {
+		t.Fatalf("expected 200 and 1 setup call with force_allow_gateway, got code=%d calls=%d body=%s", rec2.Code, setupCalls, rec2.Body.String())
+	}
+}
+
+func TestUIPrefsConcurrentSafetyAndDHCPConnectGatewayGuard(t *testing.T) {
+	dir := t.TempDir()
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			on := i%2 == 0
+			p := UIPrefs{
+				Operator:      fmt.Sprintf("OP-%02d", i),
+				InputMode:     "scan",
+				SoundEnabled:  &on,
+				DHCPAutoStart: true,
+				DHCP: dhcpserver.Options{
+					Interface:  "Ethernet 2",
+					ServerIP:   "192.168.10.1",
+					SubnetMask: "255.255.255.0",
+					PoolStart:  "192.168.10.100",
+					PoolEnd:    "192.168.10.200",
+					LeaseSec:   3600,
+				},
+			}
+			if err := SavePrefs(dir, p); err != nil {
+				t.Errorf("concurrent SavePrefs(%d): %v", i, err)
+			}
+			_ = LoadPrefs(dir)
+		}()
+	}
+	wg.Wait()
+
+	out := LoadPrefs(dir)
+	if out.InputMode != "scan" || out.DHCP.Interface != "Ethernet 2" || !strings.HasPrefix(out.Operator, "OP-") {
+		t.Fatalf("LoadPrefs after concurrent writes invalid: %+v", out)
+	}
+
+	// 验证 /api/dhcp/connect 对含网关网卡先做 409 拦截，绝不先改 IP
+	mgr := dhcpserver.NewManager(dhcpserver.Options{})
+	mgr.ListNICsFn = func() ([]dhcpserver.NICInfo, error) {
+		return []dhcpserver.NICInfo{
+			{Name: "Wi-Fi", Index: 9, Up: true, IPv4s: []string{"10.0.0.5/24"}, HasGateway: true, Gateways: []string{"10.0.0.1"}},
+		}, nil
+	}
+	s := &Server{DHCP: mgr}
+	raw, _ := json.Marshal(map[string]any{
+		"interface":   "Wi-Fi",
+		"server_ip":   "192.168.10.1",
+		"subnet_mask": "255.255.255.0",
+		"pool_start":  "192.168.10.100",
+		"pool_end":    "192.168.10.200",
+	})
+	rec := httptest.NewRecorder()
+	s.handleDHCPConnect(rec, httptest.NewRequest(http.MethodPost, "/api/dhcp/connect", bytes.NewReader(raw)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 from /api/dhcp/connect on gateway NIC, got %d: %s", rec.Code, rec.Body.String())
 	}
 }

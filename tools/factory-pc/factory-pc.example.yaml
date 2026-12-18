@@ -41,3 +41,14 @@ poll_interval_sec: 2
 
 # 启动后自动打开本机浏览器
 auto_open_web: true
+
+# 可选：直通网卡内置 DHCPv4 服务（无路由器/双网口直连主板或工位小交换机时使用）
+# 默认关闭；也可在网页大屏顶部「直通网卡 / 内置 DHCP」面板内随时选网卡、一键配 IP 与防火墙并启停
+dhcp:
+  enabled: false
+  interface: ""
+  server_ip: "192.168.10.1"
+  subnet_mask: "255.255.255.0"
+  pool_start: "192.168.10.100"
+  pool_end: "192.168.10.200"
+  lease_sec: 3600

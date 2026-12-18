@@ -7,7 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -16,6 +20,8 @@ import (
 	"factory-pc/internal/agentclient"
 	"factory-pc/internal/board"
 	"factory-pc/internal/config"
+	"factory-pc/internal/dhcpserver"
+	"factory-pc/internal/ledger"
 	"factory-pc/internal/pool"
 	"factory-pc/internal/workflow"
 )
@@ -27,9 +33,12 @@ var staticFS embed.FS
 type Server struct {
 	Cfg        config.Config
 	Engine     *workflow.Engine
-	Pool       *pool.Store // 可选本地持久化 SN/MAC 号池（支持 CSV 导入、断点续传与防重号）
-	OnShutdown func()      // 可选优雅退出回调（网页点击“退出工装”时触发，供无黑窗 GUI 模式使用）
+	Pool       *pool.Store         // 可选本地持久化 SN/MAC 号池（支持 CSV 导入、断点续传与防重号）
+	DHCP       *dhcpserver.Manager // 可选内置单网卡 DHCPv4 管理器（直通网卡发 IP 与秒级发现）
+	Prefs      UIPrefs             // 本地界面偏好（操作员、提示音、直连网卡自动开启等，绝不含令牌）
+	OnShutdown func()              // 可选优雅退出回调（网页点击“退出工装”时触发，供无黑窗 GUI 模式使用）
 
+	baseCtx     context.Context
 	mu          sync.RWMutex
 	token       string // 仅驻留内存，绝不回传明文或落盘
 	operator    string
@@ -49,6 +58,7 @@ func NewServer(cfg config.Config, engine *workflow.Engine) *Server {
 	return &Server{
 		Cfg:      cfg,
 		Engine:   engine,
+		Prefs:    defaultPrefs(),
 		token:    strings.TrimSpace(cfg.FactoryToken),
 		operator: strings.TrimSpace(cfg.Operator),
 		targetIP: strings.TrimSpace(cfg.TargetIP),
@@ -58,6 +68,7 @@ func NewServer(cfg config.Config, engine *workflow.Engine) *Server {
 
 // StartPolling 启动后台轮询，自动发现并并发刷新全部在线主板状态。
 func (s *Server) StartPolling(ctx context.Context) {
+	s.baseCtx = ctx
 	interval := time.Duration(s.Cfg.PollInterval) * time.Second
 	if interval <= 0 {
 		interval = 2 * time.Second
@@ -90,7 +101,31 @@ func (s *Server) pollOnce(ctx context.Context) {
 	pollCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
-	ips, err := agentclient.Discover(pollCtx, curTarget, s.Cfg.ScanCIDRs, s.Cfg.AgentPort, s.Cfg.FactoryKey)
+	var priorityIPs []string
+	scanCIDRs := s.Cfg.ScanCIDRs
+	if curTarget == "" && s.DHCP != nil {
+		if leases := s.DHCP.ActiveIPs(); len(leases) > 0 {
+			priorityIPs = leases
+		}
+		if dhcpCIDR := s.DHCP.SubnetCIDR(); dhcpCIDR != "" {
+			if len(scanCIDRs) == 0 {
+				scanCIDRs = []string{dhcpCIDR}
+			} else {
+				has := false
+				for _, c := range scanCIDRs {
+					if strings.TrimSpace(c) == dhcpCIDR {
+						has = true
+						break
+					}
+				}
+				if !has {
+					scanCIDRs = append(append([]string(nil), scanCIDRs...), dhcpCIDR)
+				}
+			}
+		}
+	}
+
+	ips, err := agentclient.DiscoverWithPriority(pollCtx, curTarget, priorityIPs, scanCIDRs, s.Cfg.AgentPort, s.Cfg.FactoryKey)
 	if err != nil {
 		s.mu.Lock()
 		s.discovered = nil
@@ -102,8 +137,9 @@ func (s *Server) pollOnce(ctx context.Context) {
 	if len(ips) == 0 {
 		s.mu.Lock()
 		s.discovered = nil
+		s.selectedIP = ""
 		s.boards = make(map[string]workflow.BoardSnapshot)
-		s.snapshot = workflow.BoardSnapshot{Connected: false, Error: "等待主板接入（未发现运行 factory-agent 的设备）", UpdatedAtUTC: time.Now().UTC().Format(time.RFC3339)}
+		s.snapshot = workflow.BoardSnapshot{Connected: false, Error: "等待主板接入", UpdatedAtUTC: time.Now().UTC().Format(time.RFC3339)}
 		s.mu.Unlock()
 		return
 	}
@@ -125,6 +161,9 @@ func (s *Server) pollOnce(ctx context.Context) {
 	}
 	wg.Wait()
 
+	// 同板双网口（如 end0 + usbeth 同接工位交换机）返回相同 BootNonce 时自动去重，避免单板被当成两台
+	ips, nextBoards = dedupeBoardsByBootNonce(ips, nextBoards, curSel)
+
 	selected := curSel
 	var activeSnap workflow.BoardSnapshot
 	if selected == "" {
@@ -132,12 +171,16 @@ func (s *Server) pollOnce(ctx context.Context) {
 		activeSnap = nextBoards[selected]
 	} else if b, ok := nextBoards[selected]; ok {
 		activeSnap = b
+	} else if len(ips) == 1 {
+		// 单机连续换板场景：旧板已拔出且当前仅 1 台新板在线，自动切换至新板（前端按 boot_nonce 自动清空输入）
+		selected = ips[0]
+		activeSnap = nextBoards[selected]
 	} else {
-		// #2：当前选中板离线时不静默切到列表首板，防止操作员误对其他板提交写操作
+		// 多板在线且当前选中板离线时不静默切到列表首板，防止误对其他板提交写操作
 		activeSnap = workflow.BoardSnapshot{
 			IP:           selected,
 			Connected:    false,
-			Error:        "当前选中主板（" + selected + "）已离线，请确认接线或在上方列表切换目标板",
+			Error:        "当前选中主板（" + selected + "）已离线，请在上方列表切换目标板",
 			UpdatedAtUTC: time.Now().UTC().Format(time.RFC3339),
 		}
 	}
@@ -170,7 +213,70 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/pool/release", s.handlePoolRelease)
 	mux.HandleFunc("/api/pool/clear", s.handlePoolClear)
 	mux.HandleFunc("/api/pool/export", s.handlePoolExport)
+	mux.HandleFunc("/api/dhcp/nics", s.handleDHCPNICs)
+	mux.HandleFunc("/api/dhcp/status", s.handleDHCPStatus)
+	mux.HandleFunc("/api/dhcp/connect", s.handleDHCPConnect)
+	mux.HandleFunc("/api/dhcp/start", s.handleDHCPStart)
+	mux.HandleFunc("/api/dhcp/stop", s.handleDHCPStop)
+	mux.HandleFunc("/api/dhcp/setup-nic", s.handleDHCPSetupNIC)
+	mux.HandleFunc("/api/pki-check", s.handlePKICheck)
+	mux.HandleFunc("/api/ledger/today", s.handleLedgerToday)
+	mux.HandleFunc("/api/prefs", s.handlePrefs)
 	return mux
+}
+
+// dedupeBoardsByBootNonce 合并同一块主板双网口（非空 BootNonce 相同）的多余 IP：
+// 若其中之一是当前 selectedIP 则优先保留避免界面跳动，否则取排序靠前的 IP。
+func dedupeBoardsByBootNonce(ips []string, boards map[string]workflow.BoardSnapshot, curSel string) ([]string, map[string]workflow.BoardSnapshot) {
+	if len(ips) <= 1 {
+		return ips, boards
+	}
+	groups := make(map[string][]string)
+	for _, ip := range ips {
+		snap, ok := boards[ip]
+		if !ok || !snap.Connected {
+			continue
+		}
+		nonce := strings.TrimSpace(snap.BootNonce)
+		if nonce == "" {
+			continue
+		}
+		groups[nonce] = append(groups[nonce], ip)
+	}
+	drop := make(map[string]bool)
+	for _, list := range groups {
+		if len(list) <= 1 {
+			continue
+		}
+		sort.Strings(list)
+		keep := list[0]
+		for _, ip := range list {
+			if ip == curSel {
+				keep = ip
+				break
+			}
+		}
+		for _, ip := range list {
+			if ip != keep {
+				drop[ip] = true
+			}
+		}
+	}
+	if len(drop) == 0 {
+		return ips, boards
+	}
+	dedupIPs := make([]string, 0, len(ips)-len(drop))
+	dedupBoards := make(map[string]workflow.BoardSnapshot, len(boards)-len(drop))
+	for _, ip := range ips {
+		if drop[ip] {
+			continue
+		}
+		dedupIPs = append(dedupIPs, ip)
+		if b, ok := boards[ip]; ok {
+			dedupBoards[ip] = b
+		}
+	}
+	return dedupIPs, dedupBoards
 }
 
 func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
@@ -196,38 +302,55 @@ func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	boardList := make([]workflow.BoardSnapshot, 0, len(s.boards))
 	for _, b := range s.boards {
 		boardList = append(boardList, b)
 	}
+	tokenSet := s.token != ""
+	operator := s.operator
+	targetIP := s.targetIP
+	selectedIP := s.selectedIP
+	discovered := append([]string(nil), s.discovered...)
+	busy := s.busy
+	snap := s.snapshot
+	prefs := s.Prefs
+	lastMessage := s.lastMessage
+	lastError := s.lastError
+	lastResult := s.lastResult
+	s.mu.RUnlock()
+
 	sort.Slice(boardList, func(i, j int) bool { return boardList[i].IP < boardList[j].IP })
 
 	var poolSummary pool.Summary
 	if s.Pool != nil {
-		macCount := s.snapshot.Profile.MACCount
-		if !s.snapshot.Connected || macCount <= 0 {
+		macCount := snap.Profile.MACCount
+		if !snap.Connected || macCount <= 0 {
 			macCount = 2
 		}
-		poolSummary = s.Pool.Summary(s.snapshot.SN, s.snapshot.Device.ChipSerial, macCount)
+		poolSummary = s.Pool.Summary(snap.SN, snap.Device.ChipSerial, macCount)
 	}
+
+	todaySum, _ := s.readTodaySummary()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"pki_url":       s.Cfg.PKIURL,
 		"agent_port":    s.Cfg.AgentPort,
-		"token_set":     s.token != "",
-		"operator":      s.operator,
-		"target_ip":     s.targetIP,
-		"selected_ip":   s.selectedIP,
-		"discovered":    s.discovered,
+		"token_set":     tokenSet,
+		"operator":      operator,
+		"target_ip":     targetIP,
+		"selected_ip":   selectedIP,
+		"discovered":    discovered,
 		"boards":        boardList,
 		"finish_action": s.Cfg.FinishAction,
-		"busy":          s.busy,
-		"snapshot":      s.snapshot,
+		"busy":          busy,
+		"snapshot":      snap,
 		"pool":          poolSummary,
-		"last_message":  s.lastMessage,
-		"last_error":    s.lastError,
-		"last_result":   s.lastResult,
+		"dhcp":          s.dhcpStatus(),
+		"prefs":         prefs,
+		"today":         todaySum,
+		"last_message":  lastMessage,
+		"last_error":    lastError,
+		"last_result":   lastResult,
 	})
 }
 
@@ -312,18 +435,26 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求 JSON 无效"})
 		return
 	}
+	var savePrefs bool
+	var prefsCopy UIPrefs
 	s.mu.Lock()
 	if body.FactoryToken != nil {
 		s.token = strings.TrimSpace(*body.FactoryToken)
 	}
 	if body.Operator != nil {
 		s.operator = strings.TrimSpace(*body.Operator)
+		s.Prefs.Operator = s.operator
+		prefsCopy = s.Prefs
+		savePrefs = true
 	}
 	if body.TargetIP != nil {
 		s.targetIP = strings.TrimSpace(*body.TargetIP)
 		s.selectedIP = s.targetIP
 	}
 	s.mu.Unlock()
+	if savePrefs {
+		_ = SavePrefs(s.Cfg.LogDir, prefsCopy)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "token_set": s.hasToken()})
 }
 
@@ -350,7 +481,137 @@ func (s *Server) handleParseBarcode(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sn": sn, "macs": macs})
+	dupToday := false
+	if sn != "" {
+		_, passedSNs := s.readTodaySummary()
+		dupToday = passedSNs[sn]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sn":              sn,
+		"macs":            macs,
+		"duplicate_today": dupToday,
+	})
+}
+
+func (s *Server) ledgerWriter() *ledger.Writer {
+	if s.Engine != nil && s.Engine.Ledger != nil {
+		return s.Engine.Ledger
+	}
+	return &ledger.Writer{Dir: s.Cfg.LogDir}
+}
+
+func (s *Server) readTodaySummary() (ledger.TodaySummary, map[string]bool) {
+	return s.ledgerWriter().ReadTodaySummary(15)
+}
+
+func (s *Server) saveDHCPPrefs(opts dhcpserver.Options, autoStart *bool) {
+	s.mu.Lock()
+	s.Prefs.DHCP = dhcpserver.Options{
+		Interface:  opts.Interface,
+		ServerIP:   opts.ServerIP,
+		SubnetMask: opts.SubnetMask,
+		PoolStart:  opts.PoolStart,
+		PoolEnd:    opts.PoolEnd,
+		LeaseSec:   opts.LeaseSec,
+	}
+	if autoStart != nil {
+		s.Prefs.DHCPAutoStart = *autoStart
+	}
+	p := s.Prefs
+	s.mu.Unlock()
+	_ = SavePrefs(s.Cfg.LogDir, p)
+}
+
+func (s *Server) handlePrefs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "仅支持 POST"})
+		return
+	}
+	var body struct {
+		InputMode     *string `json:"input_mode"`
+		SoundEnabled  *bool   `json:"sound_enabled"`
+		DHCPAutoStart *bool   `json:"dhcp_auto_start"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求 JSON 无效"})
+		return
+	}
+	s.mu.Lock()
+	if body.InputMode != nil {
+		m := strings.TrimSpace(*body.InputMode)
+		if m == "scan" || m == "pool" {
+			s.Prefs.InputMode = m
+		}
+	}
+	if body.SoundEnabled != nil {
+		v := *body.SoundEnabled
+		s.Prefs.SoundEnabled = &v
+	}
+	if body.DHCPAutoStart != nil {
+		s.Prefs.DHCPAutoStart = *body.DHCPAutoStart
+	}
+	p := s.Prefs
+	s.mu.Unlock()
+	_ = SavePrefs(s.Cfg.LogDir, p)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "prefs": p})
+}
+
+func (s *Server) handlePKICheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "仅支持 GET"})
+		return
+	}
+	rawURL := strings.TrimSpace(s.Cfg.PKIURL)
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "平台地址配置无效"})
+		return
+	}
+	host := u.Host
+	if _, _, err := net.SplitHostPort(host); err != nil {
+		if u.Scheme == "http" {
+			host = net.JoinHostPort(host, "80")
+		} else {
+			host = net.JoinHostPort(host, "443")
+		}
+	}
+	start := time.Now()
+	conn, err := net.DialTimeout("tcp", host, 3*time.Second)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":    false,
+			"host":  u.Host,
+			"error": "无法连接平台服务器",
+		})
+		return
+	}
+	_ = conn.Close()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"host":       u.Host,
+		"latency_ms": time.Since(start).Milliseconds(),
+	})
+}
+
+func (s *Server) handleLedgerToday(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "仅支持 GET"})
+		return
+	}
+	data, fp, err := s.ledgerWriter().ReadTodayFile()
+	if err != nil {
+		if os.IsNotExist(err) {
+			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(fp)))
+			_, _ = w.Write([]byte(strings.Join(ledger.Header, ",") + "\n"))
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "读取当日台账失败: " + err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(fp)))
+	_, _ = w.Write(data)
 }
 
 type expectedIdentity struct {

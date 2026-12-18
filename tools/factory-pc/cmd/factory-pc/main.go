@@ -16,6 +16,7 @@ import (
 
 	"factory-pc/internal/agentclient"
 	"factory-pc/internal/config"
+	"factory-pc/internal/dhcpserver"
 	"factory-pc/internal/ledger"
 	"factory-pc/internal/pki"
 	"factory-pc/internal/pool"
@@ -57,7 +58,16 @@ func isExistingInstance(url string) bool {
 
 func main() {
 	cfgPath := flag.String("config", "factory-pc.yaml", "配置文件路径")
+	setupNICHelper := flag.Bool("setup-nic-helper", false, "内部提权子命令：配置直通网卡静态 IP 与 Windows 防火墙")
+	helperNIC := flag.String("nic", "", "直通网卡名称")
+	helperIP := flag.String("ip", "", "直通网卡静态 IP")
+	helperMask := flag.String("mask", "", "直通网卡子网掩码")
+	helperResult := flag.String("result-file", "", "执行结果 JSON 输出路径")
 	flag.Parse()
+
+	if *setupNICHelper {
+		os.Exit(dhcpserver.RunSetupNICHelper(*helperNIC, *helperIP, *helperMask, *helperResult))
+	}
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
@@ -105,8 +115,42 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	prefs := web.LoadPrefs(cfg.LogDir)
+	if cfg.Operator == "" && prefs.Operator != "" {
+		cfg.Operator = prefs.Operator
+	}
+
+	initDHCP := dhcpserver.Options{
+		Interface:  cfg.DHCP.Interface,
+		ServerIP:   cfg.DHCP.ServerIP,
+		SubnetMask: cfg.DHCP.SubnetMask,
+		PoolStart:  cfg.DHCP.PoolStart,
+		PoolEnd:    cfg.DHCP.PoolEnd,
+		LeaseSec:   cfg.DHCP.LeaseSec,
+	}
+	autoStartDHCP := cfg.DHCP.Enabled
+	if initDHCP.Interface == "" && prefs.DHCP.Interface != "" {
+		initDHCP = prefs.DHCP
+		if !autoStartDHCP && prefs.DHCPAutoStart {
+			autoStartDHCP = true
+		}
+	}
+
+	dhcpMgr := dhcpserver.NewManager(initDHCP)
+	defer dhcpMgr.Stop()
+	if autoStartDHCP && initDHCP.Interface != "" {
+		if err := dhcpMgr.Start(ctx, initDHCP); err != nil {
+			log.Printf("自动启动内置 DHCP 失败（可在网页大屏手动配置后启动）：%v", err)
+		} else {
+			log.Printf("内置 DHCPv4 已自动启动：网卡 %s（%s，地址池 %s–%s）",
+				initDHCP.Interface, initDHCP.ServerIP, initDHCP.PoolStart, initDHCP.PoolEnd)
+		}
+	}
+
 	srv := web.NewServer(cfg, engine)
+	srv.Prefs = prefs
 	srv.Pool = poolStore
+	srv.DHCP = dhcpMgr
 	srv.OnShutdown = stop
 	srv.StartPolling(ctx)
 

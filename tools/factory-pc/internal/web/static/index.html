@@ -3,171 +3,372 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>UMI 产线产测与老化监控工装</title>
+<title>UMI 产线产测工装</title>
 <style>
-  :root { --bg:#111827; --card:#1f2937; --text:#f9fafb; --muted:#9ca3af; --green:#15803d; --red:#b91c1c; --blue:#1d4ed8; --amber:#b45309; }
+  /* 设计变量：颜色、圆角、间距只在这里定，下面统一引用 */
+  :root {
+    --bg:#0b1220; --surface:#131c2e; --surface-2:#0d1526; --surface-3:#1c2740;
+    --border:#243049; --border-strong:#33415f;
+    --text:#e8eef8; --text-2:#a3b1c6; --text-3:#6f7f99;
+    --primary:#3b82f6; --primary-strong:#2563eb; --info-bg:rgba(59,130,246,0.16);
+    --success:#22c55e; --success-strong:#16a34a; --success-text:#4ade80; --success-bg:rgba(34,197,94,0.14);
+    --danger:#ef4444; --danger-strong:#dc2626; --danger-text:#fca5a5; --danger-bg:rgba(239,68,68,0.16);
+    --warning:#f59e0b; --warning-strong:#d97706; --warning-text:#fcd34d; --warning-bg:rgba(245,158,11,0.16);
+    --banner-blue:#1d4ed8; --banner-green:#15803d; --banner-red:#b91c1c; --banner-amber:#b45309;
+    --radius-sm:6px; --radius:8px; --radius-lg:12px;
+    --control-h:32px;
+    --font:"Segoe UI","Microsoft YaHei UI","Microsoft YaHei",system-ui,-apple-system,sans-serif;
+    --mono:ui-monospace,"Cascadia Mono",Consolas,monospace;
+  }
   * { box-sizing:border-box; }
-  body { margin:0; font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif; background:var(--bg); color:var(--text); }
-  .banner { padding:18px 26px; font-size:26px; font-weight:700; display:flex; justify-content:space-between; align-items:center; }
-  .banner.blue { background:var(--blue); }
-  .banner.green { background:var(--green); }
-  .banner.red { background:var(--red); }
-  .banner.amber { background:var(--amber); }
-  .sub { font-size:14px; font-weight:400; opacity:0.92; margin-top:4px; }
-  .wrap { max-width:1360px; margin:16px auto; padding:0 16px 36px; display:grid; gap:14px; }
-  .bar { background:var(--card); border-radius:10px; padding:10px 14px; display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
-  .bar label { font-size:13px; color:var(--muted); display:flex; align-items:center; gap:6px; }
-  .bar input { background:#111827; border:1px solid #374151; color:#fff; border-radius:6px; padding:6px 10px; font-size:14px; }
-  button { background:#2563eb; color:#fff; border:0; border-radius:6px; padding:7px 14px; font-size:13px; font-weight:600; cursor:pointer; }
-  button:disabled { opacity:0.45; cursor:not-allowed; }
-  button.green { background:#16a34a; }
-  button.amber { background:#d97706; }
-  button.gray { background:#4b5563; }
-  .hw-strip { background:#0f172a; border:1px solid #334155; border-radius:8px; padding:10px 14px; display:flex; flex-wrap:wrap; gap:14px; font-size:13px; font-family:ui-monospace,Consolas,monospace; }
-  .hw-strip span b { color:#93c5fd; font-weight:600; }
-  .grid { display:grid; grid-template-columns:1.18fr 1fr; gap:14px; }
+  body {
+    margin:0; font-family:var(--font); font-size:14px; line-height:1.5;
+    background:var(--bg); color:var(--text); font-variant-numeric:tabular-nums;
+  }
+  code { font-family:var(--mono); font-size:0.92em; }
+
+  /* 状态横幅：产线最重要的信息，吸顶、带状态图标，进行中的状态轻微呼吸 */
+  .banner {
+    position:sticky; top:0; z-index:10;
+    padding:14px 24px; display:flex; justify-content:space-between; align-items:center; gap:24px;
+    box-shadow:0 1px 0 rgba(0,0,0,0.35), 0 6px 18px rgba(0,0,0,0.28);
+  }
+  .banner.blue { background:var(--banner-blue); }
+  .banner.green { background:var(--banner-green); }
+  .banner.red { background:var(--banner-red); }
+  .banner.amber { background:var(--banner-amber); }
+  .banner-title { font-size:28px; font-weight:700; line-height:1.2; display:flex; align-items:center; gap:14px; }
+  .banner-title::before {
+    flex:none; width:36px; height:36px; border-radius:50%;
+    display:inline-flex; align-items:center; justify-content:center;
+    background:rgba(255,255,255,0.2); font-size:20px; font-weight:800; content:"●";
+  }
+  .banner.green .banner-title::before { content:"✓"; }
+  .banner.red .banner-title::before { content:"✕"; }
+  .banner.amber .banner-title::before { content:"!"; }
+  .banner.blue .banner-title::before, .banner.amber .banner-title::before { animation:breathe 1.8s ease-in-out infinite; }
+  @keyframes breathe { 50% { background:rgba(255,255,255,0.34); } }
+  .banner-sub { font-size:14px; opacity:0.92; margin:4px 0 0 50px; }
+  .banner-meta:empty { display:none; }
+  .banner-meta {
+    text-align:right; font-size:13px; font-family:var(--mono); line-height:1.65; white-space:nowrap;
+    background:rgba(0,0,0,0.2); border-radius:var(--radius); padding:6px 12px;
+  }
+
+  .wrap { max-width:1600px; margin:16px auto; padding:0 20px 32px; display:grid; gap:14px; }
+
+  /* 顶栏：左侧三灯，中间会话，右侧工具 */
+  .toolbar {
+    background:var(--surface); border:1px solid var(--border); border-radius:var(--radius-lg);
+    padding:10px 14px; display:flex; flex-wrap:wrap; gap:10px; align-items:center;
+  }
+  .toolbar .group { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .toolbar .sep { width:1px; height:22px; background:var(--border-strong); margin:0 4px; }
+  .toolbar .right { margin-left:auto; display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+
+  label { font-size:13px; color:var(--text-2); display:inline-flex; align-items:center; gap:6px; }
+  input[type="text"], input[type="password"], input[type="number"], select {
+    height:var(--control-h); background:var(--surface-2); border:1px solid var(--border-strong); color:var(--text);
+    border-radius:var(--radius-sm); padding:0 10px; font:inherit; font-size:13px; outline:none;
+    transition:border-color 0.15s, box-shadow 0.15s;
+  }
+  input::placeholder { color:var(--text-3); }
+  input:focus, select:focus { border-color:var(--primary); box-shadow:0 0 0 3px var(--info-bg); }
+  input[type="checkbox"] { width:16px; height:16px; accent-color:var(--primary-strong); margin:0; }
+
+  button {
+    height:var(--control-h); display:inline-flex; align-items:center; justify-content:center; gap:6px;
+    background:var(--primary-strong); color:#fff; border:1px solid transparent; border-radius:var(--radius-sm);
+    padding:0 14px; font:inherit; font-size:13px; font-weight:600; cursor:pointer; white-space:nowrap;
+    transition:filter 0.15s, background 0.15s;
+  }
+  button:hover:not(:disabled) { filter:brightness(1.12); }
+  button:focus-visible { outline:2px solid var(--primary); outline-offset:2px; }
+  button.green { background:var(--success-strong); }
+  button.amber { background:var(--warning-strong); }
+  button.gray { background:var(--surface-3); border-color:var(--border-strong); color:var(--text); }
+  button.ghost { background:transparent; border-color:var(--border-strong); color:var(--text-2); }
+  button.ghost:hover:not(:disabled) { color:var(--text); background:var(--surface-3); filter:none; }
+  /* 禁用态统一成中性灰，不再是发灰的主色，一眼看出不能点 */
+  button:disabled { cursor:not-allowed; background:var(--surface-3); border-color:var(--border); color:var(--text-3); }
+  button.ghost:disabled { background:transparent; }
+  .btn-main { height:42px; padding:0 22px; font-size:15px; border-radius:var(--radius); }
+
+  .dot-btn {
+    height:30px; display:inline-flex; align-items:center; gap:7px; padding:0 12px;
+    border-radius:999px; font-size:12px; font-weight:600;
+    background:var(--surface-2); border:1px solid var(--border-strong); color:var(--text); cursor:pointer;
+  }
+  span.dot-btn { cursor:default; }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--text-3); display:inline-block; flex:none; }
+  .dot.ok { background:var(--success); box-shadow:0 0 0 3px var(--success-bg); }
+  .dot.err { background:var(--danger); box-shadow:0 0 0 3px var(--danger-bg); }
+  .dot.warn { background:var(--warning); box-shadow:0 0 0 3px var(--warning-bg); }
+
+  /* 状态胶囊：浅色底 + 亮色字 + 同色描边，四种语义色加中性灰 */
+  .pill {
+    display:inline-flex; align-items:center; padding:1px 10px; border-radius:999px; font-size:12px; font-weight:600;
+    line-height:20px; white-space:nowrap; background:var(--surface-3); color:var(--text-2); border:1px solid var(--border-strong);
+  }
+  .pill.ok { background:var(--success-bg); color:var(--success-text); border-color:rgba(34,197,94,0.4); }
+  .pill.err { background:var(--danger-bg); color:var(--danger-text); border-color:rgba(239,68,68,0.45); }
+  .pill.warn { background:var(--warning-bg); color:var(--warning-text); border-color:rgba(245,158,11,0.45); }
+
+  .card { background:var(--surface); border:1px solid var(--border); border-radius:var(--radius-lg); padding:16px 18px; }
+  .card h2 {
+    margin:0 0 12px; padding-bottom:10px; border-bottom:1px solid var(--border);
+    font-size:15px; font-weight:600; color:var(--text);
+    display:flex; justify-content:space-between; align-items:center; gap:8px;
+  }
+  .card h2.sub { margin-top:16px; }
+  .h2-actions { display:flex; gap:8px; align-items:center; }
+  .muted { color:var(--text-3); }
+
+  .dhcp-row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+  .dhcp-adv { margin-top:14px; padding-top:12px; border-top:1px solid var(--border); }
+  .dhcp-adv-grid { display:flex; flex-wrap:wrap; gap:10px 14px; align-items:center; margin-top:12px; }
+  .dhcp-warn {
+    background:var(--warning-bg); border:1px solid rgba(245,158,11,0.5); color:var(--warning-text);
+    border-radius:var(--radius); padding:9px 12px; margin-top:10px; font-size:13px;
+  }
+
+  /* 硬件信息条：标签用正文字体、值用等宽 */
+  .hw-strip {
+    background:var(--surface-2); border:1px solid var(--border); border-radius:var(--radius);
+    padding:9px 16px; display:flex; flex-wrap:wrap; gap:8px 22px; font-size:13px; font-family:var(--mono);
+  }
+  .hw-strip span b { font-family:var(--font); color:var(--text-3); font-weight:500; margin-right:6px; }
+
+  .grid { display:grid; grid-template-columns:1.15fr 1fr; gap:14px; align-items:start; }
   @media (max-width:960px) { .grid { grid-template-columns:1fr; } }
-  .card { background:var(--card); border-radius:10px; padding:14px 16px; }
-  .card h2 { margin:0 0 10px; font-size:16px; color:#e5e7eb; display:flex; justify-content:space-between; align-items:center; gap:8px; }
-  table { width:100%; border-collapse:collapse; font-size:13px; }
-  th, td { padding:6px 8px; border-bottom:1px solid #374151; text-align:left; }
-  tr.ok td:first-child { color:#4ade80; font-weight:700; }
-  tr.fail { background:rgba(185,28,28,0.28); }
-  tr.fail td:first-child { color:#fca5a5; font-weight:700; }
+
+  /* 表格：表头浅底，行左侧色条标出通过/失败 */
+  table { width:100%; border-collapse:separate; border-spacing:0; font-size:13px; }
+  th, td { padding:8px 10px; border-bottom:1px solid var(--border); text-align:left; vertical-align:middle; }
+  th { background:var(--surface-2); color:var(--text-3); font-weight:600; font-size:12px; white-space:nowrap; }
+  th:first-child { border-top-left-radius:var(--radius-sm); }
+  th:last-child { border-top-right-radius:var(--radius-sm); }
+  tbody tr:last-child td { border-bottom:0; }
+  tr.ok > td:first-child { box-shadow:inset 3px 0 0 var(--success); }
+  tr.fail { background:var(--danger-bg); }
+  tr.fail > td:first-child { box-shadow:inset 3px 0 0 var(--danger); color:var(--danger-text); font-weight:700; }
+  #itemsBody tr.ok > td:first-child { color:var(--success-text); font-weight:700; }
+  #itemsBody tr:not(.ok):not(.fail) td { color:var(--text-3); }
   tr.rack-row { cursor:pointer; }
-  tr.rack-row:hover { background:rgba(59,130,246,0.16); }
-  tr.rack-row.active { background:rgba(59,130,246,0.28); }
-  .scan-box { width:100%; font-size:19px; padding:11px 13px; background:#030712; color:#4ade80; border:2px solid #22c55e; border-radius:8px; outline:none; }
-  .kv { display:grid; grid-template-columns:86px 1fr; gap:6px; margin:10px 0; font-size:15px; }
-  .kv .k { color:var(--muted); }
-  .kv .v { font-family:ui-monospace,Consolas,monospace; font-weight:600; }
-  .msg { padding:10px 12px; border-radius:8px; margin-top:10px; font-size:14px; font-weight:600; }
-  .msg.ok { background:rgba(21,128,61,0.35); border:1px solid #22c55e; color:#bbf7d0; }
-  .msg.err { background:rgba(185,28,28,0.38); border:1px solid #ef4444; color:#fecaca; }
-  .prog-wrap { background:#030712; border-radius:8px; height:22px; overflow:hidden; margin:8px 0; border:1px solid #374151; }
-  .prog-bar { height:100%; background:#2563eb; transition:width 0.3s; display:flex; align-items:center; justify-content:center; font-size:12px; font-weight:700; }
-  .prog-bar.pass { background:#16a34a; }
-  .prog-bar.fail { background:#dc2626; }
-  pre { background:#030712; padding:10px; border-radius:6px; overflow:auto; max-height:220px; font-size:12px; color:#d1d5db; margin:6px 0 0; }
-  details { margin-top:10px; }
-  summary { cursor:pointer; font-size:13px; color:#93c5fd; font-weight:600; }
-  .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; background:#374151; }
-  .pill.ok { background:#15803d; }
-  .pill.err { background:#b91c1c; }
-  .pill.warn { background:#b45309; }
-  .mode-tabs { display:flex; gap:8px; margin-bottom:10px; align-items:center; flex-wrap:wrap; }
-  .mode-tabs button { background:#374151; }
-  .mode-tabs button.active { background:#2563eb; }
-  .pool-box { background:#0f172a; border:1px solid #334155; border-radius:8px; padding:10px 12px; margin-bottom:10px; font-size:13px; }
+  tr.rack-row:hover { background:var(--info-bg); }
+  tr.rack-row.active { background:rgba(59,130,246,0.24); }
+  tr.rack-row.active > td:first-child { box-shadow:inset 3px 0 0 var(--primary); }
+  td.empty, td[colspan] { color:var(--text-3); text-align:center; padding:18px 10px; }
+  .table-gap { margin-top:12px; }
+
+  /* 扫码框与核对区：操作员要逐位核对 SN / MAC，字号放大 */
+  .scan-box {
+    width:100%; height:54px; font:inherit; font-size:20px; padding:0 16px;
+    background:#050b16; color:#86efac; border:2px solid var(--success-strong);
+    border-radius:var(--radius); outline:none; transition:box-shadow 0.15s;
+  }
+  .scan-box::placeholder { color:#3f6b52; }
+  .scan-box:focus { border-color:var(--success); box-shadow:0 0 0 4px var(--success-bg); }
+  .kv {
+    display:grid; grid-template-columns:72px 1fr; gap:4px 14px; align-items:center; margin:14px 0;
+    background:var(--surface-2); border:1px solid var(--border); border-radius:var(--radius); padding:12px 16px;
+  }
+  .kv .k { color:var(--text-3); font-size:13px; }
+  .kv .v { font-family:var(--mono); font-size:19px; font-weight:600; letter-spacing:0.02em; word-break:break-all; }
+  .actions { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .hint { font-size:14px; color:var(--text-2); margin:0 0 12px; }
+
+  .msg { padding:10px 14px; border-radius:var(--radius); margin-top:10px; font-size:13px; font-weight:600; }
+  .msg.ok { background:var(--success-bg); border:1px solid rgba(34,197,94,0.5); color:#bbf7d0; }
+  .msg.err { background:var(--danger-bg); border:1px solid rgba(239,68,68,0.55); color:#fecaca; }
+
+  .aging-stats { font-size:13px; color:var(--text-2); margin-bottom:8px; }
+  .prog-wrap { background:var(--surface-2); border-radius:999px; height:22px; overflow:hidden; margin:8px 0 12px; border:1px solid var(--border); }
+  .prog-bar {
+    height:100%; background:var(--primary-strong); border-radius:999px; transition:width 0.3s;
+    display:flex; align-items:center; justify-content:center; font-size:12px; font-weight:700; min-width:36px;
+  }
+  .prog-bar.pass { background:var(--success-strong); }
+  .prog-bar.fail { background:var(--danger-strong); }
+
+  pre {
+    background:var(--surface-2); border:1px solid var(--border); padding:10px 12px; border-radius:var(--radius-sm);
+    overflow:auto; max-height:220px; font-family:var(--mono); font-size:12px; color:var(--text-2); margin:8px 0 0;
+  }
+  pre.fail-log { color:#fecaca; border-color:rgba(239,68,68,0.45); }
+  details { margin-top:12px; }
+  summary { cursor:pointer; font-size:13px; color:#93c5fd; font-weight:600; user-select:none; }
+  summary:hover { color:#bfdbfe; }
+
+  /* 扫码 / 号池切换：分段按钮 */
+  .mode-tabs { display:flex; gap:8px; margin-bottom:12px; align-items:center; flex-wrap:wrap; }
+  .mode-tabs .seg { display:inline-flex; padding:3px; gap:2px; background:var(--surface-2); border:1px solid var(--border); border-radius:var(--radius); }
+  .mode-tabs .seg button { height:28px; background:transparent; color:var(--text-2); border:0; }
+  .mode-tabs .seg button.active { background:var(--primary-strong); color:#fff; }
+  .mode-tabs .pill { margin-left:auto; }
+  .pool-box { background:var(--surface-2); border:1px solid var(--border); border-radius:var(--radius); padding:12px 14px; margin-bottom:12px; font-size:13px; }
   .pool-box .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
-  .pool-next { background:#052e16; border:1px solid #22c55e; border-radius:8px; padding:10px 12px; margin:8px 0; }
-  .pool-next.warn { background:#451a03; border-color:#f59e0b; }
-  .pool-next .big { font-family:ui-monospace,Consolas,monospace; font-size:18px; font-weight:700; color:#86efac; }
+  .pool-stats { margin-top:8px; color:var(--text-3); }
+  .pool-notice { margin-top:6px; color:var(--warning-text); }
+
+  .today-summary { display:flex; align-items:center; gap:10px; list-style:none; }
+  .today-summary::-webkit-details-marker { display:none; }
+  .today-summary .title { color:var(--text); font-size:14px; }
+  .today-summary .title::before { content:"▸"; display:inline-block; margin-right:8px; color:var(--text-3); transition:transform 0.15s; }
+  details[open] > .today-summary .title::before { transform:rotate(90deg); }
+  .today-summary .push { margin-left:auto; }
 </style>
 </head>
 <body>
+
 <div id="banner" class="banner blue">
   <div>
-    <div id="bannerTitle">等待主板连接...</div>
-    <div id="bannerSub" class="sub">请接通主板电源与网线（方案 B · 零 SSH 私钥）</div>
+    <div id="bannerTitle" class="banner-title">等待主板接入</div>
+    <div id="bannerSub" class="banner-sub">请接通主板电源与网线</div>
   </div>
-  <div id="bannerMeta" style="text-align:right;font-size:14px;font-weight:500;"></div>
+  <div id="bannerMeta" class="banner-meta"></div>
 </div>
 
 <div class="wrap">
-  <div class="bar">
-    <label>产测令牌 <input id="tokenInput" type="password" placeholder="输入当批 factory_token（仅存内存）" style="width:220px"></label>
-    <span id="tokenBadge" class="pill err">未配置令牌</span>
-    <label>操作员 <input id="opInput" type="text" placeholder="工号/姓名" style="width:100px"></label>
-    <label>目标 IP <input id="ipInput" type="text" placeholder="留空自动扫描" style="width:130px"></label>
-    <button onclick="saveSession()">保存配置</button>
-    <button class="gray" onclick="refreshNow()">立即刷新</button>
-    <span style="margin-left:auto;display:flex;gap:8px;">
-      <button class="gray" onclick="exportReport('json')">导出 JSON 报告</button>
-      <button class="gray" onclick="exportReport('txt')">导出 TXT 报告</button>
-      <button class="gray" onclick="copySummary()">一键复制摘要</button>
-      <button class="gray" onclick="shutdownApp()" title="安全停止本地工装服务并关闭窗口">退出工装</button>
-    </span>
+  <!-- 顶栏：三灯状态 + 令牌/操作员 + 常用工具 -->
+  <div class="toolbar">
+    <div class="group">
+      <span class="dot-btn" title="产测签发令牌状态"><span id="dotToken" class="dot err"></span><span id="lblToken">令牌未设</span></span>
+      <button class="dot-btn" onclick="checkPKI(true)" title="点击重新检测平台网络"><span id="dotPki" class="dot"></span><span id="lblPki">平台检测中</span></button>
+      <button class="dot-btn" onclick="toggleDHCPPanel()" title="点击展开/收起直连网卡设置"><span id="dotDhcp" class="dot"></span><span id="lblDhcp">直连未开启</span></button>
+    </div>
+    <span class="sep"></span>
+    <div class="group">
+      <label>令牌 <input id="tokenInput" type="password" placeholder="输入产测令牌" style="width:170px"></label>
+      <label>操作员 <input id="opInput" type="text" placeholder="工号/姓名" style="width:92px"></label>
+      <button onclick="saveSession()">保存</button>
+      <button class="gray" onclick="refreshNow()">刷新</button>
+    </div>
+    <div class="right">
+      <button id="btnSound" class="ghost" onclick="toggleSound()">提示音：开</button>
+      <button class="ghost" onclick="exportReport('json')">导出 JSON</button>
+      <button class="ghost" onclick="exportReport('txt')">导出 TXT</button>
+      <button class="ghost" onclick="copySummary()">复制摘要</button>
+      <button class="gray" onclick="shutdownApp()">退出</button>
+    </div>
   </div>
 
-  <!-- 多板老化架/工位概览（发现 >=2 台设备时自动显示） -->
+  <!-- 直连网卡设置面板（默认收起，主操作极简，网段参数折叠保留） -->
+  <div id="dhcpPanel" class="card" style="display:none;">
+    <h2>
+      <span>直连网卡设置</span>
+      <span class="h2-actions">
+        <span id="dhcpStatusBadge" class="pill">未开启</span>
+        <button class="ghost" onclick="toggleDHCPPanel(false)">收起</button>
+      </span>
+    </h2>
+    <div class="dhcp-row">
+      <label>直连网卡
+        <select id="dhcpNicSelect" onchange="onDhcpNicChange()" style="min-width:300px;"></select>
+      </label>
+      <button class="gray" onclick="loadDHCPNics()">刷新网卡</button>
+      <button id="btnDhcpConnect" class="green" onclick="connectDHCP(false)">开启直连</button>
+      <button id="btnDhcpStop" class="gray" onclick="stopDHCP()" disabled>停止</button>
+      <label style="cursor:pointer;">
+        <input id="dhcpAutoCheck" type="checkbox" checked onchange="saveAutoStartPref()"> 下次自动开启
+      </label>
+    </div>
+    <div id="dhcpGwWarn" class="dhcp-warn" style="display:none;"></div>
+    <div id="dhcpMsg"></div>
+
+    <details id="dhcpAdvDet" class="dhcp-adv">
+      <summary>网段参数与已分配设备（<span id="dhcpLeaseCount">0</span> 台）</summary>
+      <div class="dhcp-adv-grid">
+        <label>本机 IP <input id="dhcpServerIP" type="text" value="192.168.10.1" style="width:126px"></label>
+        <label>子网掩码 <input id="dhcpMask" type="text" value="255.255.255.0" style="width:126px"></label>
+        <label>起始 IP <input id="dhcpPoolStart" type="text" value="192.168.10.100" style="width:126px"></label>
+        <label>结束 IP <input id="dhcpPoolEnd" type="text" value="192.168.10.200" style="width:126px"></label>
+        <label>租期(秒) <input id="dhcpLeaseSec" type="number" value="3600" min="60" style="width:82px"></label>
+        <button id="btnDhcpSetupOnly" class="ghost" onclick="setupDHCPNicOnly(false)">配置网卡 IP 与防火墙</button>
+      </div>
+      <div class="dhcp-adv-grid">
+        <label>指定主板 IP <input id="ipInput" type="text" placeholder="留空自动发现" style="width:140px"></label>
+        <button class="ghost" onclick="saveSession()">应用目标 IP</button>
+      </div>
+      <table class="table-gap">
+        <thead><tr><th>分配 IP</th><th>MAC</th><th>主机名</th><th>到期时间</th></tr></thead>
+        <tbody id="dhcpLeaseBody"><tr><td colspan="4">暂无已分配设备</td></tr></tbody>
+      </table>
+    </details>
+  </div>
+
+  <!-- 多板监控概览（发现 >=2 台设备时自动显示，供老化架监控） -->
   <div id="rackCard" class="card" style="display:none;">
-    <h2><span>多板监控概览（点击切换当前查看主板）</span><span id="rackCount" class="pill">0 台</span></h2>
+    <h2><span>多板监控</span><span id="rackCount" class="pill">0 台</span></h2>
     <table>
-      <thead><tr><th>IP</th><th>SN</th><th>板型 / OS</th><th>阶段</th><th>老化进度</th><th>当前 / 峰值温度</th><th>状态</th></tr></thead>
+      <thead><tr><th>IP</th><th>SN</th><th>板型</th><th>阶段</th><th>老化进度</th><th>温度</th><th>状态</th></tr></thead>
       <tbody id="rackBody"></tbody>
     </table>
   </div>
 
-  <!-- 硬件与系统基础信息条 -->
+  <!-- 硬件基础信息条 -->
   <div id="hwStrip" class="hw-strip" style="display:none;"></div>
 
   <div class="grid">
+    <!-- 左栏：硬件测试项 -->
     <div class="card">
       <h2>
-        <span>单板硬件测试项与实时老化遥测</span>
+        <span>硬件测试项</span>
         <span id="boardTag" class="pill">-</span>
       </h2>
       <table>
-        <thead><tr><th style="width:58px">状态</th><th style="width:88px">项目</th><th style="width:52px">耗时</th><th>测量值 / 失败详情</th></tr></thead>
-        <tbody id="itemsBody"><tr><td colspan="4" style="color:var(--muted)">暂无数据</td></tr></tbody>
+        <thead><tr><th style="width:56px">状态</th><th style="width:88px">项目</th><th style="width:52px">耗时</th><th>详情</th></tr></thead>
+        <tbody id="itemsBody"><tr><td colspan="4">暂无数据</td></tr></tbody>
       </table>
 
-      <div id="agingBox" style="display:none;margin-top:14px;">
-        <h2><span>老化实时遥测</span><span id="agingBadge" class="pill">-</span></h2>
-        <div id="agingStats" style="font-size:14px;margin-bottom:6px;"></div>
-        <div class="prog-wrap"><div id="agingProg" class="prog-bar" style="width:0%">0%</div></div>
-        <table>
-          <thead><tr><th>负载</th><th>状态</th><th>轮次</th><th>说明</th></tr></thead>
-          <tbody id="agingLoadsBody"></tbody>
-        </table>
-        <pre id="agingFailPre" style="display:none;color:#fecaca;"></pre>
-      </div>
 
       <div id="qcFailBox" class="msg err" style="display:none;"></div>
       <details id="logDetails" style="display:none;">
-        <summary>展开最近产测日志（recent_log）</summary>
+        <summary>查看产测日志</summary>
         <pre id="recentLogPre"></pre>
       </details>
     </div>
 
+    <!-- 右栏：工位操作，老化阶段在这里看老化进度 -->
     <div class="card">
-      <h2><span id="stationTitle">工位操作</span><span id="stageTag" class="pill">-</span></h2>
+      <h2><span id="stationTitle">写号与发证</span><span id="stageTag" class="pill">-</span></h2>
 
       <div id="pcbaPanel">
         <div class="mode-tabs">
-          <button id="tabModeScan" class="active" onclick="setInputMode('scan')">扫码枪模式</button>
-          <button id="tabModePool" onclick="setInputMode('pool')">号池自动取号</button>
-          <span id="poolBadge" class="pill" style="margin-left:auto;">未导入号池</span>
+          <span class="seg">
+            <button id="tabModeScan" class="active" onclick="setInputMode('scan')">扫码模式</button>
+            <button id="tabModePool" onclick="setInputMode('pool')">号池模式</button>
+          </span>
+          <span id="poolBadge" class="pill">未导入号池</span>
         </div>
 
         <div id="poolControls" class="pool-box" style="display:none;">
           <div class="row">
             <input id="poolFileInput" type="file" accept=".csv,text/csv" style="display:none" onchange="onPoolFileSelected(event)">
             <button onclick="document.getElementById('poolFileInput').click()">导入 CSV 号池</button>
-            <button class="gray" onclick="window.open('/api/pool/export?template=1','_blank')">下载 CSV 模板</button>
-            <button id="btnPoolExport" class="gray" onclick="window.open('/api/pool/export','_blank')" disabled>导出号池状态</button>
-            <button id="btnPoolClear" class="gray" onclick="clearPool()" disabled>清空号池</button>
+            <button class="ghost" onclick="window.open('/api/pool/export?template=1','_blank')">下载模板</button>
+            <button id="btnPoolExport" class="ghost" onclick="window.open('/api/pool/export','_blank')" disabled>导出进度</button>
+            <button id="btnPoolClear" class="gray" onclick="clearPool()" disabled>清空</button>
           </div>
-          <div id="poolStatsLine" style="margin-top:8px;color:var(--muted);">尚未导入编排号池 CSV（格式：sn,mac1,mac2）</div>
-          <div id="poolNoticeBox" style="margin-top:6px;color:#fcd34d;display:none;"></div>
+          <div id="poolStatsLine" class="pool-stats">格式：sn,mac1,mac2</div>
+          <div id="poolNoticeBox" class="pool-notice" style="display:none;"></div>
           <details id="poolPreviewDet" style="display:none;margin-top:8px;">
-            <summary>查看后续待用号码（最多 8 条）</summary>
-            <table style="margin-top:6px;">
+            <summary>待用号码预览</summary>
+            <table class="table-gap">
               <thead><tr><th>#</th><th>SN</th><th>MAC1</th><th>MAC2</th><th>状态</th></tr></thead>
               <tbody id="poolPreviewBody"></tbody>
             </table>
           </details>
         </div>
 
-        <input id="scanInput" class="scan-box" placeholder="全项 PASS 后直接扫码（合码或 SN → MAC1 → MAC2）" autocomplete="off">
+        <input id="scanInput" class="scan-box" placeholder="测试通过后直接扫码（SN / MAC）" autocomplete="off">
         <div class="kv">
           <div class="k">SN</div><div id="vSN" class="v">-</div>
           <div class="k">MAC1</div><div id="vM1" class="v">-</div>
           <div class="k" id="kM2">MAC2</div><div id="vM2" class="v">-</div>
         </div>
-        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
-          <button id="btnProvision" class="green" onclick="submitProvision()" disabled>写号 + 平台直签发证</button>
+        <div class="actions">
+          <button id="btnProvision" class="green btn-main" onclick="submitProvision()" disabled>写号并签发证书</button>
           <button id="btnClearScan" class="gray" onclick="clearScan()">清空重扫</button>
           <button id="btnPoolSkip" class="amber" onclick="skipPoolEntry()" style="display:none;" disabled>跳过当前号</button>
           <button id="btnPoolRelease" class="gray" onclick="releasePoolEntry()" style="display:none;" disabled>释放保留号</button>
@@ -175,37 +376,109 @@
       </div>
 
       <div id="pcbaPassPanel" style="display:none;">
-        <p style="font-size:15px;">主板已完成写号（<code>pcba-pass</code>）。请确认证书状态后断电进入老化架。</p>
+        <p class="hint">主板已完成写号，确认证书正常后可断电进入老化。</p>
         <div id="certCheckInfo" class="msg ok"></div>
         <div style="margin-top:12px;">
-          <button id="btnResign" class="amber" onclick="submitResign()" style="display:none;">证书缺失：幂等补签（--reuse）</button>
+          <button id="btnResign" class="amber" onclick="submitResign()" style="display:none;">补签证书</button>
         </div>
       </div>
 
       <div id="finishPanel" style="display:none;">
-        <p style="font-size:15px;">老化已通过（<code>aging-pass</code>），可执行出货收尾（验签 + 清理现场 + 置 <code>shipped</code>）。</p>
+        <p class="hint">老化已通过，可执行出货收尾。</p>
         <pre id="agingSummaryPre"></pre>
-        <label id="qcWrap" style="display:none;margin:12px 0;font-size:15px;">
-          <input id="qcCheck" type="checkbox"> 已完成 IPC 感官复检（<code>factory-qc</code> 通过）
+        <label id="qcWrap" style="display:none;margin:12px 0;font-size:14px;">
+          <input id="qcCheck" type="checkbox"> 已完成外观与功能复检
         </label>
-        <button id="btnFinish" class="green" onclick="submitFinish()">一键出货收尾（finish）</button>
+        <button id="btnFinish" class="green btn-main" onclick="submitFinish()">出货收尾</button>
       </div>
 
       <div id="shippedPanel" style="display:none;">
-        <div class="msg err">该设备已出货（stage=shipped），请勿重复入站！</div>
+        <div class="msg err">该设备已出货，请勿重复操作。</div>
       </div>
 
       <div id="outcomeBox"></div>
+      <div id="agingBox" style="display:none;">
+        <h2 class="sub"><span>老化状态</span><span id="agingBadge" class="pill">-</span></h2>
+        <div id="agingStats" class="aging-stats"></div>
+        <div class="prog-wrap"><div id="agingProg" class="prog-bar" style="width:0%">0%</div></div>
+        <table>
+          <thead><tr><th>负载</th><th>状态</th><th>轮次</th><th>说明</th></tr></thead>
+          <tbody id="agingLoadsBody"></tbody>
+        </table>
+        <pre id="agingFailPre" class="fail-log" style="display:none;"></pre>
+      </div>
     </div>
+  </div>
+
+  <!-- 底部折叠：今日统计与最近记录 -->
+  <div class="card">
+    <details id="todayDet">
+      <summary class="today-summary">
+        <span class="title">今日记录</span>
+        <span id="todayPassPill" class="pill ok">通过 0</span>
+        <span id="todayFailPill" class="pill">失败 0</span>
+        <span class="push">
+          <button class="ghost" onclick="event.preventDefault();window.open('/api/ledger/today','_blank')">下载今日台账</button>
+        </span>
+      </summary>
+      <table class="table-gap">
+        <thead><tr><th>时间</th><th>工位</th><th>SN</th><th>MAC1</th><th>结果</th><th>操作员</th></tr></thead>
+        <tbody id="todayBody"><tr><td colspan="6">今日暂无记录</td></tr></tbody>
+      </table>
+    </details>
   </div>
 </div>
 
 <script>
 let state = null;
+// 仅用于显示：阶段与老化负载状态的中文叫法，未知取值原样显示
+const STAGE_LABELS = { "": "空板", "pcba": "待发证", "pcba-pass": "已写号", "aging": "老化中", "aging-pass": "老化通过", "shipped": "已出货" };
+const LOAD_STATUS_LABELS = { running: "运行中", pass: "通过", fail: "失败" };
+const STATION_TITLES = { "pcba-pass": "写号确认", "aging": "老化监控", "aging-pass": "出货收尾", "shipped": "出货状态" };
 let scan = { sn: "", m1: "", m2: "" };
 let activeNonce = "";
-let inputMode = "scan"; // "scan" | "pool"
+let inputMode = "scan";
 let userChoseMode = false;
+let soundEnabled = true;
+let prefsInited = false;
+let lastPassCueNonce = "";
+let dhcpNics = [];
+let dhcpInited = false;
+let dhcpBusy = false;
+let lastShownDhcpErr = "";
+let audioCtx = null;
+
+function playTone(kind) {
+  if (!soundEnabled) return;
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    if (!audioCtx) audioCtx = new Ctx();
+    if (audioCtx.state === "suspended") audioCtx.resume();
+    const beep = (freq, start, dur, type) => {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = type || "sine";
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.14, start);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + dur);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(start);
+      osc.stop(start + dur);
+    };
+    const now = audioCtx.currentTime;
+    if (kind === "pass") {
+      beep(880, now, 0.14, "sine");
+    } else if (kind === "ok") {
+      beep(880, now, 0.11, "sine");
+      beep(1320, now + 0.13, 0.16, "sine");
+    } else if (kind === "err") {
+      beep(240, now, 0.18, "sawtooth");
+      beep(200, now + 0.22, 0.22, "sawtooth");
+    }
+  } catch (_) {}
+}
 
 async function api(path, opts) {
   const r = await fetch(path, opts);
@@ -214,9 +487,14 @@ async function api(path, opts) {
     const err = new Error(data.error || ("HTTP " + r.status));
     err.status = r.status;
     err.code = data.code || "";
+    err.data = data;
     throw err;
   }
   return data;
+}
+
+function esc(s) {
+  return String(s || "").replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 }
 
 function expectedPayload() {
@@ -237,15 +515,10 @@ function resetPendingInputs() {
 }
 
 function setBanner(color, title, sub, meta) {
-  const b = document.getElementById("banner");
-  b.className = "banner " + color;
+  document.getElementById("banner").className = "banner " + color;
   document.getElementById("bannerTitle").textContent = title;
   document.getElementById("bannerSub").textContent = sub;
   document.getElementById("bannerMeta").innerHTML = meta || "";
-}
-
-function esc(s) {
-  return String(s || "").replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 }
 
 function showOutcome(okMsg, errMsg) {
@@ -255,22 +528,37 @@ function showOutcome(okMsg, errMsg) {
   else box.innerHTML = "";
 }
 
+function savePrefsPatch(patch) {
+  api("/api/prefs", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch)
+  }).catch(() => {});
+}
+
+function toggleSound() {
+  soundEnabled = !soundEnabled;
+  renderSoundBtn();
+  if (soundEnabled) playTone("pass");
+  savePrefsPatch({ sound_enabled: soundEnabled });
+}
+
+function renderSoundBtn() {
+  document.getElementById("btnSound").textContent = soundEnabled ? "提示音：开" : "提示音：关";
+}
+
 function setInputMode(mode) {
   userChoseMode = true;
   inputMode = mode === "pool" ? "pool" : "scan";
-  if (inputMode === "scan") {
-    scan = { sn: "", m1: "", m2: "" };
-  }
+  if (inputMode === "scan") scan = { sn: "", m1: "", m2: "" };
+  savePrefsPatch({ input_mode: inputMode });
   renderPoolAndScan();
 }
 
 function renderPoolAndScan() {
   const pool = (state && state.pool) || {};
   const snap = (state && state.snapshot) || {};
-  // 若已加载号池且用户未显式切换模式，默认进入号池自动取号模式
-  if (!userChoseMode && pool.loaded) {
-    inputMode = "pool";
-  }
+  if (!userChoseMode && pool.loaded) inputMode = "pool";
 
   document.getElementById("tabModeScan").className = inputMode === "scan" ? "active" : "";
   document.getElementById("tabModePool").className = inputMode === "pool" ? "active" : "";
@@ -282,7 +570,7 @@ function renderPoolAndScan() {
 
   const badge = document.getElementById("poolBadge");
   if (pool.loaded) {
-    badge.textContent = `号池剩余 ${pool.pending || 0} / ${pool.total || 0}`;
+    badge.textContent = `剩余 ${pool.pending || 0} / ${pool.total || 0}`;
     badge.className = "pill " + ((pool.pending || 0) > 0 ? "ok" : "warn");
   } else {
     badge.textContent = "未导入号池";
@@ -293,24 +581,20 @@ function renderPoolAndScan() {
   document.getElementById("btnPoolClear").disabled = !pool.loaded || !!(state && state.busy);
 
   const statsEl = document.getElementById("poolStatsLine");
-  if (pool.loaded) {
-    statsEl.textContent = `文件：${pool.source_name || "-"} | 总计 ${pool.total} | 待用 ${pool.pending} | 保留 ${pool.reserved} | 已用 ${pool.used} | 跳过 ${pool.skipped}`;
-  } else {
-    statsEl.textContent = "尚未导入编排号池 CSV（格式：sn,mac1,mac2，导入后自动按顺序预填并防重号）";
-  }
+  statsEl.textContent = pool.loaded
+    ? `${pool.source_name || "-"} | 待用 ${pool.pending} | 保留 ${pool.reserved} | 已用 ${pool.used} | 跳过 ${pool.skipped}`
+    : "格式：sn,mac1,mac2";
 
   const noticeEl = document.getElementById("poolNoticeBox");
   if (pool.loaded && pool.next_notice) {
     noticeEl.style.display = "";
-    noticeEl.textContent = "提示：" + pool.next_notice;
+    noticeEl.textContent = pool.next_notice;
   } else {
     noticeEl.style.display = "none";
-    noticeEl.textContent = "";
   }
 
-  const prevDet = document.getElementById("poolPreviewDet");
   const prevList = pool.preview || [];
-  prevDet.style.display = (pool.loaded && prevList.length > 0) ? "" : "none";
+  document.getElementById("poolPreviewDet").style.display = (pool.loaded && prevList.length > 0) ? "" : "none";
   document.getElementById("poolPreviewBody").innerHTML = prevList.map(e =>
     `<tr><td>${e.index}</td><td><code>${esc(e.sn)}</code></td><td><code>${esc(e.mac1)}</code></td><td><code>${esc(e.mac2 || "-")}</code></td><td>${esc(e.status)}</td></tr>`
   ).join("");
@@ -333,15 +617,13 @@ function renderPoolAndScan() {
     ((snap.result && snap.result.full_pass) || canRetrySameSN) && readyIdentity && !(state && state.busy);
   const btn = document.getElementById("btnProvision");
   btn.disabled = !canProvision;
-  btn.textContent = inputMode === "pool" ? "确认写号并签发（Enter）" : "写号 + 平台直签发证";
+  btn.textContent = inputMode === "pool" ? "确认写号并签发" : "写号并签发证书";
 
   document.getElementById("btnPoolSkip").disabled = !next || !!(state && state.busy);
   document.getElementById("btnPoolRelease").disabled = !next || next.status !== "reserved" || !!(state && state.busy);
 }
 
-function renderScan() {
-  renderPoolAndScan();
-}
+function renderScan() { renderPoolAndScan(); }
 
 function clearScan() {
   scan = { sn: "", m1: "", m2: "" };
@@ -360,19 +642,19 @@ function renderRack(boards, selectedIP) {
   document.getElementById("rackBody").innerHTML = boards.map(b => {
     const ag = b.aging || {};
     const prog = ag.target_s > 0 ? `${Math.floor(ag.elapsed_s/60)}/${Math.floor(ag.target_s/60)} min` : "-";
-    const temp = ag.max_temp_c > 0 ? `${ag.temp_c || (b.device && b.device.temp_c) || 0}°C / 峰值 ${ag.max_temp_c}°C`
+    const temp = ag.max_temp_c > 0 ? `${ag.temp_c || (b.device && b.device.temp_c) || 0}°C / ${ag.max_temp_c}°C`
       : ((b.device && b.device.temp_c) ? `${b.device.temp_c}°C` : "-");
     let pill = '<span class="pill">待命</span>';
     if (!b.connected) pill = '<span class="pill err">离线</span>';
     else if (ag.status === "fail" || b.aging_fail) pill = '<span class="pill err">老化失败</span>';
     else if (ag.status === "running") pill = '<span class="pill warn">老化中</span>';
     else if (b.stage === "aging-pass" || ag.status === "pass") pill = '<span class="pill ok">老化通过</span>';
-    else if (b.result && b.result.full_pass) pill = '<span class="pill ok">PCBA PASS</span>';
+    else if (b.result && b.result.full_pass) pill = '<span class="pill ok">测试通过</span>';
     const act = b.ip === selectedIP ? " active" : "";
     return `<tr class="rack-row${act}" onclick="selectBoard('${esc(b.ip)}')">
       <td>${esc(b.ip)}</td><td>${esc(b.sn || "-")}</td>
-      <td>${esc((b.profile && b.profile.board) || "-")} (${esc((b.profile && b.profile.os_family) || "-")})</td>
-      <td>${esc(b.stage || "<empty>")}</td><td>${prog}</td><td>${temp}</td><td>${pill}</td></tr>`;
+      <td>${esc((b.profile && b.profile.board) || "-")}</td>
+      <td>${esc(STAGE_LABELS[b.stage || ""] || b.stage)}</td><td>${prog}</td><td>${temp}</td><td>${pill}</td></tr>`;
   }).join("");
 }
 
@@ -384,14 +666,14 @@ function renderAging(snap) {
   if (!show) return;
 
   const badge = document.getElementById("agingBadge");
-  badge.textContent = ag.status || "idle";
+  badge.textContent = ag.status === "pass" ? "通过" : (ag.status === "fail" ? "失败" : "运行中");
   badge.className = "pill " + (ag.status === "pass" ? "ok" : (ag.status === "fail" ? "err" : "warn"));
 
   const elMin = Math.floor((ag.elapsed_s || 0) / 60);
   const tgtMin = Math.floor((ag.target_s || 0) / 60);
   const pct = ag.target_s > 0 ? Math.min(100, Math.round((ag.elapsed_s / ag.target_s) * 100)) : (ag.status === "pass" ? 100 : 0);
   document.getElementById("agingStats").textContent =
-    `进度：${elMin} / ${tgtMin} min   |   温度：当前 ${ag.temp_c || 0}°C / 峰值 ${ag.max_temp_c || 0}°C / 红线 ${ag.limit_temp_c || "-"}°C`;
+    `时长：${elMin} / ${tgtMin} 分钟  |  温度：${ag.temp_c || 0}°C（峰值 ${ag.max_temp_c || 0}°C）`;
   const bar = document.getElementById("agingProg");
   bar.style.width = pct + "%";
   bar.textContent = pct + "%";
@@ -399,8 +681,8 @@ function renderAging(snap) {
 
   const loads = ag.loads || [];
   document.getElementById("agingLoadsBody").innerHTML = loads.length
-    ? loads.map(l => `<tr class="${l.status === "fail" ? "fail" : "ok"}"><td>${esc(l.name)}</td><td>${esc(l.status)}</td><td>${l.rounds}</td><td>${esc(l.message)}</td></tr>`).join("")
-    : '<tr><td colspan="4" style="color:var(--muted)">暂无负载明细</td></tr>';
+    ? loads.map(l => `<tr class="${l.status === "fail" ? "fail" : "ok"}"><td>${esc(l.name)}</td><td>${esc(LOAD_STATUS_LABELS[l.status] || l.status)}</td><td>${l.rounds}</td><td>${esc(l.message)}</td></tr>`).join("")
+    : '<tr><td colspan="4">暂无负载明细</td></tr>';
 
   const failPre = document.getElementById("agingFailPre");
   const failText = snap.aging_fail || ag.fail_reason || "";
@@ -408,20 +690,55 @@ function renderAging(snap) {
   failPre.textContent = failText;
 }
 
+function renderToday(today) {
+  const t = today || {};
+  document.getElementById("todayPassPill").textContent = `通过 ${t.pass_count || 0}`;
+  const failEl = document.getElementById("todayFailPill");
+  failEl.textContent = `失败 ${t.fail_count || 0}`;
+  failEl.className = "pill " + ((t.fail_count || 0) > 0 ? "err" : "");
+
+  const rows = t.recent || [];
+  document.getElementById("todayBody").innerHTML = rows.length
+    ? rows.map(r => {
+        const tm = r.timestamp_utc ? new Date(r.timestamp_utc).toLocaleTimeString() : "-";
+        const ok = ["PASS","OK","SUCCESS"].includes((r.result || "").toUpperCase());
+        return `<tr class="${ok ? "ok" : "fail"}">
+          <td>${esc(tm)}</td><td>${esc(r.station || "-")}</td>
+          <td><code>${esc(r.device_sn || "-")}</code></td>
+          <td><code>${esc(r.mac1 || "-")}</code></td>
+          <td>${esc(r.result || "-")}${r.error_message ? " · " + esc(r.error_message) : ""}</td>
+          <td>${esc(r.operator || "-")}</td></tr>`;
+      }).join("")
+    : '<tr><td colspan="6">今日暂无记录</td></tr>';
+}
+
 function render() {
   if (!state) return;
   const snap = state.snapshot || {};
   const prof = snap.profile || {};
   const dev = snap.device || {};
-  // 板卡离线或更换（boot_nonce 变化）时自动清空待提交输入与勾选态，防误操作转移到新板
+
+  if (!prefsInited && state.prefs) {
+    prefsInited = true;
+    if (typeof state.prefs.sound_enabled === "boolean") soundEnabled = state.prefs.sound_enabled;
+    renderSoundBtn();
+    if (state.prefs.input_mode === "pool" || state.prefs.input_mode === "scan") {
+      inputMode = state.prefs.input_mode;
+      userChoseMode = true;
+    }
+    document.getElementById("dhcpAutoCheck").checked = !!state.prefs.dhcp_auto_start;
+  }
+
   const curNonce = snap.connected ? (snap.ip + "|" + (snap.boot_nonce || "")) : "";
   if (curNonce !== activeNonce) {
     activeNonce = curNonce;
     resetPendingInputs();
   }
 
-  document.getElementById("tokenBadge").textContent = state.token_set ? "令牌已就绪（内存）" : "未配置令牌";
-  document.getElementById("tokenBadge").className = "pill " + (state.token_set ? "ok" : "err");
+  // 三灯状态：令牌
+  document.getElementById("dotToken").className = "dot " + (state.token_set ? "ok" : "err");
+  document.getElementById("lblToken").textContent = state.token_set ? "令牌就绪" : "令牌未设";
+
   if (!document.getElementById("opInput").value && state.operator) document.getElementById("opInput").value = state.operator;
   if (!document.getElementById("ipInput").value && state.target_ip) document.getElementById("ipInput").value = state.target_ip;
 
@@ -431,24 +748,23 @@ function render() {
   if (snap.connected) {
     hw.style.display = "";
     hw.innerHTML = [
-      `<span><b>板型</b> ${esc(prof.board || "-")} (${esc(prof.os_family || "-")})</span>`,
-      `<span><b>固件</b> ${esc(dev.fw_version || "-")}</span>`,
-      `<span><b>槽位</b> ${esc(dev.slot || "-")}</span>`,
-      `<span><b>内核</b> ${esc(dev.kernel || "-")}</span>`,
-      `<span><b>温度</b> ${dev.temp_c || 0}°C</span>`,
-      `<span><b>内存</b> ${dev.mem_total_mb || 0} MB</span>`,
-      `<span><b>MAC</b> ${esc((dev.macs || []).join(", ") || "-")}</span>`
+      `<span><b>板型</b>${esc(prof.board || "-")}</span>`,
+      `<span><b>固件</b>${esc(dev.fw_version || "-")}</span>`,
+      `<span><b>温度</b>${dev.temp_c || 0}°C</span>`,
+      `<span><b>内存</b>${dev.mem_total_mb || 0} MB</span>`,
+      `<span><b>MAC</b>${esc((dev.macs || []).join(", ") || "-")}</span>`
     ].join("");
   } else {
     hw.style.display = "none";
   }
 
-  document.getElementById("boardTag").textContent = (prof.board || "未知板型") + " (" + (prof.os_family || "-") + ")";
-  document.getElementById("stageTag").textContent = snap.stage || "<empty>";
+  document.getElementById("boardTag").textContent = prof.board || "未连接";
+  document.getElementById("stageTag").textContent = snap.connected ? (STAGE_LABELS[snap.stage] || snap.stage) : "-";
+  document.getElementById("stationTitle").textContent = (snap.connected && STATION_TITLES[snap.stage]) || "写号与发证";
 
   const meta = snap.connected
-    ? `IP: ${esc(snap.ip)} &nbsp;|&nbsp; Nonce: ${esc((snap.boot_nonce || "").slice(0,8))}<br>SN: ${esc(snap.sn || "-")} &nbsp;|&nbsp; ${esc(snap.clock_note || "")}`
-    : `平台: ${esc(state.pki_url)}`;
+    ? `IP: ${esc(snap.ip)}<br>SN: ${esc(snap.sn || "-")}`
+    : "";
 
   document.getElementById("pcbaPanel").style.display = "none";
   document.getElementById("pcbaPassPanel").style.display = "none";
@@ -456,15 +772,14 @@ function render() {
   document.getElementById("shippedPanel").style.display = "none";
 
   if (!snap.connected) {
-    setBanner("blue", "等待主板连接...", snap.error || "请接通主板电源与网线", meta);
+    setBanner("blue", "等待主板接入", snap.error || "请接通主板电源与网线", meta);
     document.getElementById("pcbaPanel").style.display = "";
   } else if (snap.stage === "shipped") {
-    setBanner("red", "已出货设备 — 勿重复入站", `SN=${snap.sn || "-"} 已完成出货收尾`, meta);
+    setBanner("red", "已出货设备", `SN ${snap.sn || "-"} 已完成出货，勿重复操作`, meta);
     document.getElementById("shippedPanel").style.display = "";
   } else if (snap.stage === "aging-pass") {
     const ag = snap.aging || {};
-    setBanner("green", "老化通过 — 可执行出货收尾",
-      `SN=${snap.sn || "-"} | 时长 ${Math.floor((ag.elapsed_s||0)/60)} min | 峰值 ${ag.max_temp_c||0}°C`, meta);
+    setBanner("green", "老化通过 — 可出货收尾", `时长 ${Math.floor((ag.elapsed_s||0)/60)} 分钟 · 峰值 ${ag.max_temp_c||0}°C`, meta);
     document.getElementById("finishPanel").style.display = "";
     document.getElementById("agingSummaryPre").textContent = snap.aging_summary || JSON.stringify(ag, null, 2);
     document.getElementById("qcWrap").style.display = prof.os_family === "ipc-os" ? "block" : "none";
@@ -473,25 +788,23 @@ function render() {
     const ag = snap.aging || {};
     const failed = ag.status === "fail" || !!snap.aging_fail;
     setBanner(failed ? "red" : "amber",
-      failed ? "老化失败 — 请送修" : `老化运行中（${Math.floor((ag.elapsed_s||0)/60)}/${Math.floor((ag.target_s||0)/60)} min）`,
-      failed ? (ag.fail_reason || (snap.aging_fail || "").split("\n")[0]) : `当前 ${ag.temp_c||0}°C / 峰值 ${ag.max_temp_c||0}°C（禁止写号与出货）`, meta);
+      failed ? "老化失败 — 请送修" : `老化中（${Math.floor((ag.elapsed_s||0)/60)}/${Math.floor((ag.target_s||0)/60)} 分钟）`,
+      failed ? (ag.fail_reason || (snap.aging_fail || "").split("\n")[0]) : `当前 ${ag.temp_c||0}°C · 峰值 ${ag.max_temp_c||0}°C`, meta);
   } else if (snap.stage === "pcba-pass") {
-    // 真实板端在老化中与老化失败时 stage 均为 pcba-pass，按 失败 > 老化中 > 待进老化 优先级展示
     const ag = snap.aging || {};
     if (ag.status === "fail" || !!snap.aging_fail) {
-      setBanner("red", "老化失败 — 请送修",
-        ag.fail_reason || (snap.aging_fail || "").split("\n")[0] || "请导出报告排查老化失败原因", meta);
+      setBanner("red", "老化失败 — 请送修", ag.fail_reason || (snap.aging_fail || "").split("\n")[0] || "请导出报告排查", meta);
     } else if (ag.status === "running") {
-      setBanner("amber", `老化运行中（${Math.floor((ag.elapsed_s||0)/60)}/${Math.floor((ag.target_s||0)/60)} min）`,
-        `当前 ${ag.temp_c||0}°C / 峰值 ${ag.max_temp_c||0}°C（禁止写号与出货）`, meta);
+      setBanner("amber", `老化中（${Math.floor((ag.elapsed_s||0)/60)}/${Math.floor((ag.target_s||0)/60)} 分钟）`,
+        `当前 ${ag.temp_c||0}°C · 峰值 ${ag.max_temp_c||0}°C`, meta);
     } else {
       setBanner(snap.cert_verified ? "green" : "amber",
-        snap.cert_verified ? "已写号发证 — 请断电进老化" : "已写号但证书缺失/未通过校验",
-        `SN=${snap.sn || "-"}`, meta);
+        snap.cert_verified ? "写号发证完成 — 可断电进老化" : "已写号，证书待补签",
+        `SN ${snap.sn || "-"}`, meta);
       document.getElementById("pcbaPassPanel").style.display = "";
       const ci = document.getElementById("certCheckInfo");
       ci.className = "msg " + (snap.cert_verified ? "ok" : "err");
-      ci.textContent = snap.cert_note || (snap.cert_verified ? "证书校验通过" : "证书校验失败");
+      ci.textContent = snap.cert_note || (snap.cert_verified ? "证书正常" : "证书缺失或未通过校验");
       document.getElementById("btnResign").style.display = snap.cert_verified ? "none" : "";
       document.getElementById("btnResign").disabled = !!state.busy;
     }
@@ -499,19 +812,25 @@ function render() {
     document.getElementById("pcbaPanel").style.display = "";
     const res = snap.result || {};
     if (res.full_pass) {
+      if (curNonce && curNonce !== lastPassCueNonce) {
+        lastPassCueNonce = curNonce;
+        playTone("pass");
+      }
       if (inputMode === "pool") {
-        setBanner("green", "单板测试全项 PASS — 请核对预填号并确认写号", "核对下方预填 SN / MAC 后按回车或点击「确认写号并签发」", meta);
+        setBanner("green", "测试全部通过 — 请确认写号", "核对下方预填号码后按回车或点击确认", meta);
       } else {
-        setBanner("green", "单板测试全项 PASS — 请扫码写号发证", "扫码枪直接扫码即可自动提交", meta);
+        setBanner("green", "测试全部通过 — 请扫码写号", "直接扫描主板 SN / MAC 二维码", meta);
         const inp = document.getElementById("scanInput");
-        if (!["tokenInput","opInput","ipInput"].includes(document.activeElement && document.activeElement.id)) inp.focus();
+        const ae = document.activeElement;
+        const inDhcp = ae && ae.closest && ae.closest("#dhcpPanel");
+        if (!inDhcp && !["tokenInput","opInput","ipInput"].includes(ae && ae.id)) inp.focus();
       }
     } else if (res.status === "FAIL") {
-      setBanner("red", "单板测试失败 — 请送修", "失败项: " + (res.failed || []).join(", "), meta);
+      setBanner("red", "测试失败 — 请送修", "失败项：" + (res.failed || []).join(", "), meta);
     } else if (snap.stage === "pcba" && snap.sn) {
-      setBanner("amber", "已写 SN 待完成发证 — 请重扫同 SN 补签", `当前 SN=${snap.sn}，重扫同 SN 将自动复用密钥补签`, meta);
+      setBanner("amber", "已写 SN 待补签 — 请重扫同 SN", `当前 SN ${snap.sn}`, meta);
     } else {
-      setBanner("blue", "单板自动测试运行中...", "测试全项通过后自动解锁扫码写号", meta);
+      setBanner("blue", "单板测试中...", "全部通过后自动解锁扫码", meta);
     }
   }
 
@@ -519,22 +838,24 @@ function render() {
   document.getElementById("itemsBody").innerHTML = items.length
     ? items.map(it => {
         const cls = it.skip ? "" : (it.pass ? "ok" : "fail");
-        const st = it.skip ? "SKIP" : (it.pass ? "OK" : "FAIL");
+        const st = it.skip ? "跳过" : (it.pass ? "通过" : "失败");
         return `<tr class="${cls}"><td>${st}</td><td>${esc(it.item)}</td><td>${it.sec}s</td><td>${esc(it.msg)}</td></tr>`;
       }).join("")
-    : '<tr><td colspan="4" style="color:var(--muted)">暂无测试项记录</td></tr>';
+    : '<tr><td colspan="4">暂无测试数据</td></tr>';
 
   renderAging(snap);
 
   const qcBox = document.getElementById("qcFailBox");
   qcBox.style.display = snap.qc_fail ? "" : "none";
-  qcBox.textContent = snap.qc_fail ? "QC 失败记录：" + snap.qc_fail : "";
+  qcBox.textContent = snap.qc_fail ? "复检失败：" + snap.qc_fail : "";
 
   const logDet = document.getElementById("logDetails");
   logDet.style.display = snap.recent_log ? "" : "none";
   document.getElementById("recentLogPre").textContent = snap.recent_log || "";
 
   showOutcome(state.last_message, state.last_error);
+  renderDHCP(state.dhcp);
+  renderToday(state.today);
   renderScan();
 }
 
@@ -551,11 +872,19 @@ document.getElementById("scanInput").addEventListener("keydown", async (e) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ raw })
     });
+    if (parsed.duplicate_today && parsed.sn) {
+      playTone("err");
+      if (!confirm(`SN ${parsed.sn} 今日已有写号通过记录，确认是否重刷？`)) {
+        showOutcome("", `已拦截重复 SN：${parsed.sn}`);
+        return;
+      }
+    }
     const need2 = !(state && state.snapshot && state.snapshot.profile && state.snapshot.profile.mac_count === 1);
     if (parsed.sn) {
       scan.sn = parsed.sn; scan.m1 = ""; scan.m2 = "";
     } else if (!scan.sn) {
-      showOutcome("", "顺序错误：请先扫 16 位 SN，再扫 MAC");
+      playTone("err");
+      showOutcome("", "请先扫 16 位 SN，再扫 MAC");
       return;
     }
     for (const m of (parsed.macs || [])) {
@@ -563,7 +892,8 @@ document.getElementById("scanInput").addEventListener("keydown", async (e) => {
       else if (need2 && !scan.m2) scan.m2 = m;
       else {
         scan = { sn: "", m1: "", m2: "" };
-        showOutcome("", "扫入过多 MAC，已清空，请从 SN 重新开始");
+        playTone("err");
+        showOutcome("", "扫入过多 MAC，已清空，请重新扫码");
         renderScan();
         return;
       }
@@ -571,6 +901,7 @@ document.getElementById("scanInput").addEventListener("keydown", async (e) => {
     renderScan();
     if (!document.getElementById("btnProvision").disabled) await submitProvision();
   } catch (err) {
+    playTone("err");
     showOutcome("", err.message);
   }
 });
@@ -590,9 +921,8 @@ async function copySummary() {
     const ip = (state && state.snapshot && state.snapshot.ip) || "";
     const r = await fetch(`/api/report?format=txt&ip=${encodeURIComponent(ip)}`);
     if (!r.ok) throw new Error("当前无在线主板");
-    const txt = await r.text();
-    await navigator.clipboard.writeText(txt);
-    showOutcome("已复制单板完整产测与老化摘要到剪贴板", "");
+    await navigator.clipboard.writeText(await r.text());
+    showOutcome("已复制单板摘要", "");
   } catch (err) {
     showOutcome("", "复制失败：" + err.message);
   }
@@ -607,11 +937,12 @@ async function saveSession() {
   if (tok) payload.factory_token = tok;
   await api("/api/session", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(payload) });
   document.getElementById("tokenInput").value = "";
+  showOutcome("配置已保存", "");
   await refreshNow();
 }
 
 async function submitProvision() {
-  showOutcome("正在执行写号 + 盒内生密 + 平台直签 + 证书验签...", "");
+  showOutcome("正在写号并签发证书...", "");
   try {
     const need2 = !(state && state.snapshot && state.snapshot.profile && state.snapshot.profile.mac_count === 1);
     await api("/api/provision", {
@@ -625,8 +956,10 @@ async function submitProvision() {
         from_pool: inputMode === "pool"
       })
     });
+    playTone("ok");
     resetPendingInputs();
   } catch (err) {
+    playTone("err");
     if (err.status === 409) resetPendingInputs();
     showOutcome("", err.message);
   }
@@ -639,61 +972,45 @@ async function onPoolFileSelected(evt) {
   input.value = "";
   if (!file) return;
   try {
-    const text = await file.text();
     await api("/api/pool/import", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ filename: file.name, csv: text })
+      body: JSON.stringify({ filename: file.name, csv: await file.text() })
     });
     setInputMode("pool");
     await poll();
   } catch (err) {
-    showOutcome("", "导入号池失败：" + err.message);
+    showOutcome("", "导入失败：" + err.message);
   }
 }
 
 async function skipPoolEntry() {
   if (!scan.sn) return;
-  const reason = prompt(`确认跳过号码 ${scan.sn}？可填写原因（如：条码贴纸破损）`, "人工跳过");
+  const reason = prompt(`确认跳过号码 ${scan.sn}？`, "人工跳过");
   if (reason === null) return;
   try {
-    await api("/api/pool/skip", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sn: scan.sn, reason })
-    });
+    await api("/api/pool/skip", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ sn: scan.sn, reason }) });
     await poll();
-  } catch (err) {
-    showOutcome("", err.message);
-  }
+  } catch (err) { showOutcome("", err.message); }
 }
 
 async function releasePoolEntry() {
   if (!scan.sn) return;
-  if (!confirm(`确认将保留号码 ${scan.sn} 释放回待用状态？仅在确认原主板未写入该 SN 时操作。`)) return;
+  if (!confirm(`确认释放保留号码 ${scan.sn}？`)) return;
   try {
-    await api("/api/pool/release", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sn: scan.sn })
-    });
+    await api("/api/pool/release", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ sn: scan.sn }) });
     await poll();
-  } catch (err) {
-    showOutcome("", err.message);
-  }
+  } catch (err) { showOutcome("", err.message); }
 }
 
 async function clearPool() {
-  if (!confirm("确认清空当前本地 SN/MAC 号池？清空前建议先「导出号池状态」。")) return;
+  if (!confirm("确认清空当前号池？")) return;
   try {
     await api("/api/pool/clear", { method: "POST" });
     await poll();
-  } catch (err) {
-    showOutcome("", err.message);
-  }
+  } catch (err) { showOutcome("", err.message); }
 }
 
-// 号池模式下按回车一键确认写号（焦点不在输入框时生效）
 document.addEventListener("keydown", async (e) => {
   if (e.key !== "Enter" || inputMode !== "pool") return;
   const tag = (document.activeElement && document.activeElement.tagName || "").toUpperCase();
@@ -706,14 +1023,12 @@ document.addEventListener("keydown", async (e) => {
 });
 
 async function submitResign() {
-  showOutcome("正在执行幂等补签（--reuse）...", "");
+  showOutcome("正在补签证书...", "");
   try {
-    await api("/api/resign", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(expectedPayload())
-    });
+    await api("/api/resign", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(expectedPayload()) });
+    playTone("ok");
   } catch (err) {
+    playTone("err");
     if (err.status === 409) resetPendingInputs();
     showOutcome("", err.message);
   }
@@ -721,15 +1036,17 @@ async function submitResign() {
 }
 
 async function submitFinish() {
-  showOutcome("正在执行出货收尾（验签 + 清理现场 + 置 shipped）...", "");
+  showOutcome("正在执行出货收尾...", "");
   try {
     await api("/api/finish", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...expectedPayload(), qc_confirmed: document.getElementById("qcCheck").checked })
     });
+    playTone("ok");
     resetPendingInputs();
   } catch (err) {
+    playTone("err");
     if (err.status === 409) resetPendingInputs();
     showOutcome("", err.message);
   }
@@ -742,15 +1059,262 @@ async function refreshNow() {
 }
 
 async function shutdownApp() {
-  if (!confirm("确认安全退出产测工装？")) return;
+  if (!confirm("确认退出产测工装？")) return;
   try {
     await api("/api/shutdown", { method: "POST" });
-    document.getElementById("banner").className = "banner blue";
-    document.getElementById("bannerTitle").textContent = "产测工装已安全退出";
-    document.getElementById("bannerSub").textContent = "后台服务已停止，可直接关闭本窗口";
+    setBanner("blue", "工装已退出", "可直接关闭此窗口", "");
     setTimeout(() => { window.close(); }, 120);
   } catch (err) {
     showOutcome("", err.message);
+  }
+}
+
+async function checkPKI(manual) {
+  const dot = document.getElementById("dotPki");
+  const lbl = document.getElementById("lblPki");
+  if (manual) lbl.textContent = "检测中...";
+  try {
+    const res = await api("/api/pki-check");
+    if (res.ok) {
+      dot.className = "dot ok";
+      lbl.textContent = `平台正常 (${res.latency_ms}ms)`;
+    } else {
+      dot.className = "dot err";
+      lbl.textContent = "平台不通";
+    }
+  } catch (_) {
+    dot.className = "dot err";
+    lbl.textContent = "平台不通";
+  }
+}
+
+// ===== 直连网卡设置 =====
+function toggleDHCPPanel(forceOpen) {
+  const p = document.getElementById("dhcpPanel");
+  const open = typeof forceOpen === "boolean" ? forceOpen : (p.style.display === "none");
+  p.style.display = open ? "" : "none";
+  if (open) loadDHCPNics();
+}
+
+function showDhcpMsg(okMsg, errMsg) {
+  const box = document.getElementById("dhcpMsg");
+  if (errMsg) box.innerHTML = '<div class="msg err">' + esc(errMsg) + '</div>';
+  else if (okMsg) box.innerHTML = '<div class="msg ok">' + esc(okMsg) + '</div>';
+  else box.innerHTML = "";
+}
+
+function nicScore(n) {
+  // 无网关 + 已插线 最优，其次无网关未插线，最后带网关的外网口
+  if (!n.has_gateway && n.up) return 0;
+  if (!n.has_gateway) return 1;
+  if (n.up) return 2;
+  return 3;
+}
+
+async function loadDHCPNics() {
+  try {
+    const res = await api("/api/dhcp/nics");
+    dhcpNics = (res.nics || []).slice().sort((a, b) => nicScore(a) - nicScore(b));
+    const sel = document.getElementById("dhcpNicSelect");
+    const prev = sel.value || (state && state.dhcp && state.dhcp.interface) || (state && state.prefs && state.prefs.dhcp && state.prefs.dhcp.interface) || "";
+    if (!dhcpNics.length) {
+      sel.innerHTML = '<option value="">未检测到可用网卡</option>';
+    } else {
+      sel.innerHTML = dhcpNics.map(n => {
+        const ipTxt = (n.ipv4s && n.ipv4s.length) ? n.ipv4s[0] : "未设 IP";
+        const linkTxt = n.up ? "已插线" : "未插线";
+        const roleTxt = n.has_gateway ? "外网口·勿选" : "推荐直连";
+        return `<option value="${esc(n.name)}">${esc(n.name)} · ${linkTxt} · ${esc(ipTxt)} · ${roleTxt}</option>`;
+      }).join("");
+      if (prev && dhcpNics.some(n => n.name === prev)) {
+        sel.value = prev;
+      } else {
+        sel.value = dhcpNics[0].name;
+      }
+    }
+    onDhcpNicChange();
+  } catch (err) {
+    showDhcpMsg("", "获取网卡失败：" + err.message);
+  }
+}
+
+function onDhcpNicChange() {
+  const name = document.getElementById("dhcpNicSelect").value;
+  const nic = dhcpNics.find(n => n.name === name);
+  const warn = document.getElementById("dhcpGwWarn");
+  if (nic && nic.has_gateway) {
+    warn.style.display = "";
+    warn.textContent = `注意：「${nic.name}」为外网/办公网卡（网关 ${(nic.gateways || []).join(", ")}），请选择直连主板的独立网口。`;
+  } else {
+    warn.style.display = "none";
+  }
+}
+
+function renderDHCP(dhcp) {
+  const d = dhcp || {};
+  const running = !!d.running;
+  const leases = d.leases || [];
+  const lastErr = (!running && d.last_error) ? String(d.last_error) : "";
+
+  if (running) {
+    document.getElementById("dotDhcp").className = "dot ok";
+    document.getElementById("lblDhcp").textContent = `直连已开启（${d.interface || "-"}）`;
+  } else if (lastErr) {
+    document.getElementById("dotDhcp").className = "dot err";
+    document.getElementById("lblDhcp").textContent = "直连异常";
+    if (lastErr !== lastShownDhcpErr) {
+      lastShownDhcpErr = lastErr;
+      showDhcpMsg("", lastErr);
+    }
+  } else {
+    document.getElementById("dotDhcp").className = "dot warn";
+    document.getElementById("lblDhcp").textContent = "直连未开启";
+  }
+
+  const badge = document.getElementById("dhcpStatusBadge");
+  badge.textContent = running ? `已开启 · ${d.interface || "-"} (${d.server_ip || "-"})` : (lastErr ? "启动异常" : "未开启");
+  badge.className = "pill " + (running ? "ok" : (lastErr ? "err" : ""));
+
+  document.getElementById("btnDhcpConnect").disabled = running || dhcpBusy;
+  document.getElementById("btnDhcpStop").disabled = !running || dhcpBusy;
+  document.getElementById("btnDhcpSetupOnly").disabled = running || dhcpBusy;
+
+  if (!dhcpInited) {
+    const src = (d.server_ip ? d : (state && state.prefs && state.prefs.dhcp)) || {};
+    if (src.server_ip) {
+      dhcpInited = true;
+      document.getElementById("dhcpServerIP").value = src.server_ip;
+      if (src.subnet_mask) document.getElementById("dhcpMask").value = src.subnet_mask;
+      if (src.pool_start) document.getElementById("dhcpPoolStart").value = src.pool_start;
+      if (src.pool_end) document.getElementById("dhcpPoolEnd").value = src.pool_end;
+      if (src.lease_sec) document.getElementById("dhcpLeaseSec").value = src.lease_sec;
+    }
+  }
+
+  document.getElementById("dhcpLeaseCount").textContent = String(leases.length);
+  document.getElementById("dhcpLeaseBody").innerHTML = leases.length
+    ? leases.map(l => {
+        const exp = l.expires_at ? new Date(l.expires_at).toLocaleTimeString() : "-";
+        return `<tr><td><code>${esc(l.ip)}</code></td><td><code>${esc(l.mac)}</code></td><td>${esc(l.hostname || "-")}</td><td>${esc(exp)}</td></tr>`;
+      }).join("")
+    : '<tr><td colspan="4">暂无已分配设备</td></tr>';
+}
+
+function dhcpFormPayload(force) {
+  return {
+    interface: document.getElementById("dhcpNicSelect").value.trim(),
+    server_ip: document.getElementById("dhcpServerIP").value.trim(),
+    subnet_mask: document.getElementById("dhcpMask").value.trim(),
+    pool_start: document.getElementById("dhcpPoolStart").value.trim(),
+    pool_end: document.getElementById("dhcpPoolEnd").value.trim(),
+    lease_sec: parseInt(document.getElementById("dhcpLeaseSec").value, 10) || 3600,
+    auto_start: document.getElementById("dhcpAutoCheck").checked,
+    force_allow_gateway: !!force
+  };
+}
+
+function saveAutoStartPref() {
+  savePrefsPatch({ dhcp_auto_start: document.getElementById("dhcpAutoCheck").checked });
+}
+
+function setDhcpButtonsBusy(busy) {
+  dhcpBusy = busy;
+  const running = !!(state && state.dhcp && state.dhcp.running);
+  document.getElementById("btnDhcpConnect").disabled = running || busy;
+  document.getElementById("btnDhcpStop").disabled = !running || busy;
+  document.getElementById("btnDhcpSetupOnly").disabled = running || busy;
+}
+
+async function connectDHCP(force) {
+  if (dhcpBusy) return;
+  const payload = dhcpFormPayload(force);
+  if (!payload.interface) {
+    showDhcpMsg("", "请先选择直连网卡");
+    return;
+  }
+  setDhcpButtonsBusy(true);
+  showDhcpMsg("正在开启直连（如首次配置将弹出系统权限确认，请点「是」）...", "");
+  let retryForce = false;
+  try {
+    await api("/api/dhcp/connect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    lastShownDhcpErr = "";
+    showDhcpMsg(`直连已开启（${payload.interface} · ${payload.server_ip}）`, "");
+    await loadDHCPNics();
+    await poll();
+  } catch (err) {
+    if (err.status === 409 && err.code === "gateway_blocked" && !force) {
+      if (confirm(`${err.message}\n\n确认强制在该外网网卡上开启直连吗？（不推荐）`)) {
+        retryForce = true;
+      } else {
+        showDhcpMsg("", "已取消：" + err.message);
+      }
+    } else {
+      showDhcpMsg("", "开启失败：" + err.message);
+    }
+  } finally {
+    setDhcpButtonsBusy(false);
+  }
+  if (retryForce) {
+    await connectDHCP(true);
+  }
+}
+
+async function setupDHCPNicOnly(force) {
+  if (dhcpBusy) return;
+  const payload = dhcpFormPayload(force);
+  if (!payload.interface) {
+    showDhcpMsg("", "请先选择直连网卡");
+    return;
+  }
+  setDhcpButtonsBusy(true);
+  showDhcpMsg("正在配置网卡 IP 与防火墙...", "");
+  let retryForce = false;
+  try {
+    await api("/api/dhcp/setup-nic", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        interface: payload.interface,
+        server_ip: payload.server_ip,
+        subnet_mask: payload.subnet_mask,
+        force_allow_gateway: !!force
+      })
+    });
+    showDhcpMsg("网卡 IP 与防火墙配置完成", "");
+    await loadDHCPNics();
+  } catch (err) {
+    if (err.status === 409 && err.code === "gateway_blocked" && !force) {
+      if (confirm(`${err.message}\n\n确认强制修改该外网网卡配置吗？（不推荐）`)) {
+        retryForce = true;
+      } else {
+        showDhcpMsg("", "已取消：" + err.message);
+      }
+    } else {
+      showDhcpMsg("", "配置失败：" + err.message);
+    }
+  } finally {
+    setDhcpButtonsBusy(false);
+  }
+  if (retryForce) {
+    await setupDHCPNicOnly(true);
+  }
+}
+
+async function stopDHCP() {
+  if (dhcpBusy) return;
+  setDhcpButtonsBusy(true);
+  try {
+    await api("/api/dhcp/stop", { method: "POST" });
+    showDhcpMsg("直连已停止", "");
+    await poll();
+  } catch (err) {
+    showDhcpMsg("", "停止失败：" + err.message);
+  } finally {
+    setDhcpButtonsBusy(false);
   }
 }
 
@@ -762,7 +1326,9 @@ async function poll() {
 }
 
 poll();
+checkPKI(false);
 setInterval(poll, 1500);
+setInterval(() => checkPKI(false), 30000);
 </script>
 </body>
 </html>

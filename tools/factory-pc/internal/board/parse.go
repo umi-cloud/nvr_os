@@ -176,12 +176,35 @@ var (
 	reMulticast  = regexp.MustCompile(`^[0-9a-f][13579bdf]:`)
 )
 
+func normalizeBarcodeInput(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		switch {
+		case r == '\u3000': // 全角空格
+			b.WriteByte(' ')
+		case r >= 0xFF01 && r <= 0xFF5E: // 全角 ASCII（如 ：－０-９Ａ-Ｚａ-ｚ）
+			b.WriteRune(r - 0xFEE0)
+		case r == '—' || r == '–' || r == '－':
+			b.WriteByte('-')
+		case r == '\r' || r == '\n' || r == '\t':
+			b.WriteByte(' ')
+		case r < 0x20 || r == 0x7F: // 剥离不可见控制符
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
 // ParseBarcode 解析一次扫码输入，与 factory-ctl scan_fields 规则保持一致：
+// - 自动归一化全角字符与控制符（防 Windows 中文输入法干扰扫码枪）；
 // - 恰好 16 位字母数字串识别为 SN（出现多个则整条拒绝）；
 // - 其余十六进制段必须为合法单 MAC（12 位或 :/- 分隔）或双连写 MAC（24 位）；
 // - 拒绝组播 MAC（首字节最低位为 1）。
 func ParseBarcode(raw string) (sn string, macs []string, err error) {
-	s := strings.TrimSpace(strings.ReplaceAll(raw, "\r", ""))
+	s := normalizeBarcodeInput(raw)
 	if s == "" {
 		return "", nil, errors.New("扫码内容为空")
 	}

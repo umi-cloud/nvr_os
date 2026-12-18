@@ -140,22 +140,44 @@ func (c *HTTPClient) Finish(ctx context.Context, ip string, req proto.FinishRequ
 
 // Discover 发现运行 factory-agent 的主板 IP：优先返回 targetIP，否则扫描 scanCIDRs 端口并核验 /api/v1/status。
 func Discover(ctx context.Context, targetIP string, scanCIDRs []string, port int, factoryKey string) ([]string, error) {
+	return DiscoverWithPriority(ctx, targetIP, nil, scanCIDRs, port, factoryKey)
+}
+
+// DiscoverWithPriority 优先探测 priorityIPs（例如内置 DHCP 活跃租约 IP，实现秒级上线），
+// 同时合并扫描 scanCIDRs 中的其余地址并去重返回。
+func DiscoverWithPriority(ctx context.Context, targetIP string, priorityIPs []string, scanCIDRs []string, port int, factoryKey string) ([]string, error) {
 	if ip := strings.TrimSpace(targetIP); ip != "" {
 		return []string{ip}, nil
 	}
-	if len(scanCIDRs) == 0 {
+	if len(priorityIPs) == 0 && len(scanCIDRs) == 0 {
 		return nil, errors.New("未配置 target_ip 或 scan_cidrs")
 	}
 	if port <= 0 {
 		port = proto.DefaultAgentPort
 	}
+	seen := make(map[string]struct{}, len(priorityIPs)+256)
 	var candidates []string
+	for _, raw := range priorityIPs {
+		ip := strings.TrimSpace(raw)
+		if ip == "" {
+			continue
+		}
+		if _, ok := seen[ip]; !ok {
+			seen[ip] = struct{}{}
+			candidates = append(candidates, ip)
+		}
+	}
 	for _, cidr := range scanCIDRs {
 		ips, err := expandCIDR(strings.TrimSpace(cidr))
 		if err != nil {
 			return nil, err
 		}
-		candidates = append(candidates, ips...)
+		for _, ip := range ips {
+			if _, ok := seen[ip]; !ok {
+				seen[ip] = struct{}{}
+				candidates = append(candidates, ip)
+			}
+		}
 	}
 
 	probeClient := &HTTPClient{
