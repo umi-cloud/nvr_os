@@ -525,6 +525,9 @@ fi
 if [ -f /lib/systemd/system/nvr.service ]; then
 	systemctl enable nvr.service
 fi
+if [ -f /lib/systemd/system/led-watch.service ]; then
+	systemctl enable led-watch.service
+fi
 
 # vsync 同步插件(32 位 ARM 静态二进制,依赖内核 CONFIG_COMPAT=y)
 if [ -f /lib/systemd/system/vsync.service ]; then

@@ -201,7 +201,7 @@ scan_fields() {
 	s=$(printf '%s' "$1" | tr -d '\r')
 	t=$(printf '%s' "$s" | grep -oE '[0-9A-Za-z]+' | grep -xE '.{16}')
 	[ "$(printf '%s' "$t" | grep -c .)" -le 1 ] || return 1
-	[ -n "$t" ] && { sn=$t; s=${s/$sn/ }; }
+	[ -n "$t" ] && { s=${s/$t/ }; sn=$(printf '%s' "$t" | tr 'a-z' 'A-Z'); }
 	for run in $(printf '%s' "$s" | grep -oE '[0-9A-Fa-f:-]+'); do
 		hex=$(printf '%s' "$run" | tr -d ':-')
 		[ -n "$hex" ] || continue
@@ -498,6 +498,9 @@ cmd_boot() {
 	if [ "$mode" != normal ]; then
 		touch $ACTIVE
 		agent_start
+	else
+		# 正常出货开机早期即切 heartbeat，打破 DTS 默认 default-on 假象，待 led-watch.service 确认就绪后再常亮
+		[ -d "$LED" ] && echo heartbeat > "$LED/trigger" 2>/dev/null || true
 	fi
 	echo "stage=${st:-<empty>} mode=$mode"
 }
@@ -525,9 +528,10 @@ cmd_auto() {
 		;;
 	finish)
 		# 组装后上电:默认 FACTORY_AUTO_FINISH=1 自动 3 秒免 PC 出货;设为 0 时等待 PC 工装触发 finish
-		led pass
 		: > "$SCREEN"
 		if [ "${FACTORY_AUTO_FINISH:-1}" = 1 ]; then
+			# 0.1s 快闪提示正在做证书复验与清场、勿断电
+			led busy
 			draw 42 "FINISHING   SN=$(sn_get)" \
 				"factory flow complete - rebooting into normal mode   $(tr -d '{}"' < $AGING_RESULT 2>/dev/null | tr ',' ' ')"
 			sleep 3
@@ -538,6 +542,7 @@ cmd_auto() {
 					"$(head -1 "$FACTORY_RUN/finish.err" | tr -cd '[:print:]' | cut -c1-80) - send to repair"
 			fi
 		else
+			led pass
 			draw 42 "AGING PASS   SN=$(sn_get)" \
 				"waiting for PC tool to trigger finish   $(tr -d '{}"' < $AGING_RESULT 2>/dev/null | tr ',' ' ')"
 		fi
@@ -814,6 +819,15 @@ cmd_finish() {
 				exit 1
 			fi
 		fi
+		# 5.5 出厂前确认当前 A/B 槽位 successful_boot=1,防止客户重启约 14 次后耗尽 tries_remaining 变砖
+		if [ -x /usr/local/sbin/bootctl ] && [ -e /dev/disk/by-partlabel/misc ]; then
+			local cur_slot
+			cur_slot=$(/usr/local/sbin/bootctl get-current 2>/dev/null || echo A)
+			/usr/local/sbin/bootctl set-state "$cur_slot" good >/dev/null || {
+				echo "failed to mark slot $cur_slot good via bootctl" >&2
+				exit 1
+			}
+		fi
 		# 6. 先落 shipped 并 sync,再停受限产测代理与清 ACTIVE(避免 stage_set 失败时提前杀代理导致失联)
 		stage_set shipped || exit 1
 		sync
@@ -824,7 +838,13 @@ cmd_finish() {
 	) 9>"$FACTORY_RUN/finish.lock" || return 1
 	case "$action" in
 	--no-poweroff) ;;
-	--reboot) systemctl reboot ;;
+	--reboot)
+		# 重启前先灭灯，让收尾重启切换一目了然
+		if [ -d "$LED" ]; then
+			{ echo none > "$LED/trigger"; echo 0 > "$LED/brightness"; } 2>/dev/null || true
+		fi
+		systemctl reboot
+		;;
 	*) systemctl poweroff ;;
 	esac
 }

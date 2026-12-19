@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"factory-pc/internal/agentclient"
@@ -39,6 +40,7 @@ type Server struct {
 	OnShutdown func()              // 可选优雅退出回调（网页点击“退出工装”时触发，供无黑窗 GUI 模式使用）
 
 	baseCtx     context.Context
+	polling     atomic.Bool // 轮询防重入，避免手动刷新与定时轮询同时叠打老化板
 	mu          sync.RWMutex
 	token       string // 仅驻留内存，绝不回传明文或落盘
 	operator    string
@@ -89,6 +91,11 @@ func (s *Server) StartPolling(ctx context.Context) {
 }
 
 func (s *Server) pollOnce(ctx context.Context) {
+	if !s.polling.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.polling.Store(false)
+
 	s.mu.RLock()
 	busy := s.busy
 	curTarget := s.targetIP
@@ -98,68 +105,86 @@ func (s *Server) pollOnce(ctx context.Context) {
 		return
 	}
 
-	pollCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	pollCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 
-	var priorityIPs []string
-	scanCIDRs := s.Cfg.ScanCIDRs
-	if curTarget == "" && s.DHCP != nil {
-		if leases := s.DHCP.ActiveIPs(); len(leases) > 0 {
-			priorityIPs = leases
-		}
-		if dhcpCIDR := s.DHCP.SubnetCIDR(); dhcpCIDR != "" {
-			if len(scanCIDRs) == 0 {
-				scanCIDRs = []string{dhcpCIDR}
-			} else {
-				has := false
-				for _, c := range scanCIDRs {
-					if strings.TrimSpace(c) == dhcpCIDR {
-						has = true
-						break
+	var (
+		ips        []string
+		nextBoards map[string]workflow.BoardSnapshot
+	)
+	if curTarget != "" {
+		// 指定 target_ip 直连路径：直接调用 Engine.Inspect
+		snap, _ := s.Engine.Inspect(pollCtx, curTarget)
+		ips = []string{curTarget}
+		nextBoards = map[string]workflow.BoardSnapshot{curTarget: snap}
+	} else {
+		var priorityIPs []string
+		scanCIDRs := s.Cfg.ScanCIDRs
+		if s.DHCP != nil {
+			if leases := s.DHCP.ActiveIPs(); len(leases) > 0 {
+				priorityIPs = leases
+			}
+			if dhcpCIDR := s.DHCP.SubnetCIDR(); dhcpCIDR != "" {
+				if len(scanCIDRs) == 0 {
+					scanCIDRs = []string{dhcpCIDR}
+				} else {
+					has := false
+					for _, c := range scanCIDRs {
+						if strings.TrimSpace(c) == dhcpCIDR {
+							has = true
+							break
+						}
 					}
-				}
-				if !has {
-					scanCIDRs = append(append([]string(nil), scanCIDRs...), dhcpCIDR)
+					if !has {
+						scanCIDRs = append(append([]string(nil), scanCIDRs...), dhcpCIDR)
+					}
 				}
 			}
 		}
-	}
 
-	ips, err := agentclient.DiscoverWithPriority(pollCtx, curTarget, priorityIPs, scanCIDRs, s.Cfg.AgentPort, s.Cfg.FactoryKey)
-	if err != nil {
-		s.mu.Lock()
-		s.discovered = nil
-		s.boards = make(map[string]workflow.BoardSnapshot)
-		s.snapshot = workflow.BoardSnapshot{Connected: false, Error: err.Error(), UpdatedAtUTC: time.Now().UTC().Format(time.RFC3339)}
-		s.mu.Unlock()
-		return
-	}
-	if len(ips) == 0 {
-		s.mu.Lock()
-		s.discovered = nil
-		s.selectedIP = ""
-		s.boards = make(map[string]workflow.BoardSnapshot)
-		s.snapshot = workflow.BoardSnapshot{Connected: false, Error: "等待主板接入", UpdatedAtUTC: time.Now().UTC().Format(time.RFC3339)}
-		s.mu.Unlock()
-		return
-	}
+		statuses, err := agentclient.DiscoverStatusesWithPriority(pollCtx, "", priorityIPs, scanCIDRs, s.Cfg.AgentPort, s.Cfg.FactoryKey)
+		if err != nil {
+			s.mu.Lock()
+			s.discovered = nil
+			s.boards = make(map[string]workflow.BoardSnapshot)
+			s.snapshot = workflow.BoardSnapshot{Connected: false, Error: err.Error(), UpdatedAtUTC: time.Now().UTC().Format(time.RFC3339)}
+			s.mu.Unlock()
+			return
+		}
+		if len(statuses) == 0 {
+			s.mu.Lock()
+			s.discovered = nil
+			s.selectedIP = ""
+			s.boards = make(map[string]workflow.BoardSnapshot)
+			s.snapshot = workflow.BoardSnapshot{Connected: false, Error: "等待主板接入", UpdatedAtUTC: time.Now().UTC().Format(time.RFC3339)}
+			s.mu.Unlock()
+			return
+		}
 
-	// 并发拉取全部发现设备的状态（支持老化架一屏盯多台）
-	nextBoards := make(map[string]workflow.BoardSnapshot, len(ips))
-	var bmu sync.Mutex
-	var wg sync.WaitGroup
-	for _, ip := range ips {
-		ip := ip
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			snap, _ := s.Engine.Inspect(pollCtx, ip)
-			bmu.Lock()
-			nextBoards[ip] = snap
-			bmu.Unlock()
-		}()
+		ips = make([]string, 0, len(statuses))
+		for ip := range statuses {
+			ips = append(ips, ip)
+		}
+		sort.Strings(ips)
+
+		// 直接复用探测阶段已拿到的 StatusResponse，避免对满载老化板连续打第二遍 /api/v1/status
+		nextBoards = make(map[string]workflow.BoardSnapshot, len(ips))
+		var bmu sync.Mutex
+		var wg sync.WaitGroup
+		for _, ip := range ips {
+			ip := ip
+			st := statuses[ip]
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				snap := s.Engine.InspectWithStatus(pollCtx, ip, st)
+				bmu.Lock()
+				nextBoards[ip] = snap
+				bmu.Unlock()
+			}()
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 
 	// 同板双网口（如 end0 + usbeth 同接工位交换机）返回相同 BootNonce 时自动去重，避免单板被当成两台
 	ips, nextBoards = dedupeBoardsByBootNonce(ips, nextBoards, curSel)
@@ -481,13 +506,14 @@ func (s *Server) handleParseBarcode(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	sn = strings.ToUpper(strings.TrimSpace(sn))
 	duplicateReason := ""
 	if sn != "" {
 		s.mu.RLock()
 		current := s.snapshot
 		s.mu.RUnlock()
 		// 当前板已写入同一 SN 属于续办重试（板端复用密钥、平台返回同一证书），不算重号
-		if strings.TrimSpace(current.SN) != sn {
+		if strings.ToUpper(strings.TrimSpace(current.SN)) != sn {
 			if err := s.Pool.CheckScanSN(sn, current.Device.ChipSerial); err != nil {
 				duplicateReason = err.Error()
 			}
@@ -697,8 +723,10 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	body.SN = strings.ToUpper(strings.TrimSpace(body.SN))
+
 	// 扫码模式没有号池保留这道锁，写号前在服务端核重：同板续办（板端已是该 SN）放行
-	if !body.FromPool && strings.TrimSpace(snap.SN) != strings.TrimSpace(body.SN) {
+	if !body.FromPool && strings.ToUpper(strings.TrimSpace(snap.SN)) != body.SN {
 		if err := s.Pool.CheckScanSN(body.SN, snap.Device.ChipSerial); err != nil {
 			s.setOutcome("", err.Error(), nil)
 			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "sn_duplicate"})

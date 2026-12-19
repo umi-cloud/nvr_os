@@ -1,19 +1,23 @@
 #!/bin/sh
-# 按 vendor 区第二个 MAC 生成板载 USB 网口(r8152 / xml 板 SR9900 的 cdc_ether)的 systemd .link:开机由 udev 在网卡出现、尚未 UP 时套上,
+# 按 vendor 区第二个 MAC 生成板载 USB 网口(r8152 / xml 板 SR9900 的 cdc_ether)的 systemd .link:
+# 开机由 usb-eth-mac.service 在 systemd-udevd / udev-trigger 之前写入 /run/systemd/network/,
+# 既确保 OTA 切新槽首次开机立即生效,也不向根分区 /etc 落盘(兼容后续只读根分区 dm-verity);
 # 不在运行中改 MAC(r8152 运行中改 MAC 曾间歇性 Tx timeout 卡死)。
-# 本脚本只写文件,写入后从下一次开机生效;provision 写完 vendor 区会立即调用它。
 # 无 vendor MAC 时不生成(USB 口保持随机 MAC),已一致时不动。
 set -e
 VS=/usr/local/sbin/vendor_storage
-LINK=/etc/systemd/network/20-usb-eth.link
+LINK_DIR=/run/systemd/network
+LINK=$LINK_DIR/20-usb-eth.link
+LEGACY_LINK=/etc/systemd/network/20-usb-eth.link
 hex=$($VS -r VENDOR_LAN_MAC_ID -t hex 2>/dev/null | grep -aE '^ *0000-000f:' | sed 's/^ *0000-000f: *//' | tr -d ' \r')
 [ ${#hex} -ge 24 ] || exit 0
 m2=$(echo "$hex" | cut -c13-24 | sed 's/../&:/g; s/:$//')
 case "$m2" in ?[13579bdf]:*) exit 0 ;; esac   # 组播位置 1 视为写坏
 want=$(printf '[Match]\nDriver=r8152 cdc_ether\n\n[Link]\nMACAddress=%s\nNamePolicy=keep kernel database onboard slot path\n' "$m2")
-# 整份比对:旧固件生成的文件只匹配 r8152,升级后要重写
+# 清理旧版留在根分区 /etc 的同名文件,防止 /etc 优先级覆盖 /run(根分区只读时静默忽略)
+[ -e "$LEGACY_LINK" ] && rm -f "$LEGACY_LINK" 2>/dev/null || true
+mkdir -p "$LINK_DIR"
 if [ -f "$LINK" ] && [ "$(cat "$LINK")" = "$want" ]; then exit 0; fi
 printf '%s\n' "$want" > "$LINK.tmp"
 mv "$LINK.tmp" "$LINK"
-sync
-echo "已生成 $LINK(MAC $m2),下次开机生效"
+echo "已生成 $LINK(MAC $m2)"

@@ -163,7 +163,7 @@ func ParseCSV(raw string) ([]Entry, error) {
 		if len(rec) < 2 {
 			return nil, fmt.Errorf("第 %d 行至少需要 sn,mac1 两列", lineNo)
 		}
-		sn := rec[0]
+		sn := normalizeSN(rec[0])
 		mac1, err := normalizeStrictMAC(rec[1])
 		if err != nil {
 			return nil, fmt.Errorf("第 %d 行 MAC1 无效: %w", lineNo, err)
@@ -292,7 +292,7 @@ func scanUsedLedgerSNs(dir string) map[string]string {
 			if snCol >= len(rec) || resCol >= len(rec) {
 				continue
 			}
-			sn := strings.TrimSpace(rec[snCol])
+			sn := normalizeSN(rec[snCol])
 			res := strings.ToUpper(strings.TrimSpace(rec[resCol]))
 			stageAfter := ""
 			if stageAfterCol >= 0 && stageAfterCol < len(rec) {
@@ -400,7 +400,7 @@ func (s *Store) Summary(boardSN, chipSerial string, macCount int) Summary {
 		}
 	}
 
-	next, notice := s.pickForBoardLocked(strings.TrimSpace(boardSN), strings.TrimSpace(chipSerial), macCount)
+	next, notice := s.pickForBoardLocked(normalizeSN(boardSN), strings.TrimSpace(chipSerial), macCount)
 	if next != nil {
 		cp := *next
 		out.NextEntry = &cp
@@ -425,7 +425,7 @@ func (s *Store) pickForBoardLocked(boardSN, chipSerial string, macCount int) (*E
 	// 1. 主板已写 SN（如 stage=pcba 断网续签）：精确回填号池中同一条记录
 	if boardSN != "" {
 		for i := range s.snap.Entries {
-			if s.snap.Entries[i].SN == boardSN {
+			if normalizeSN(s.snap.Entries[i].SN) == boardSN {
 				e := &s.snap.Entries[i]
 				if macCount >= 2 && e.MAC2 == "" {
 					return nil, fmt.Sprintf("号池中 SN=%s 缺少 MAC2，无法匹配双网口主板", boardSN)
@@ -474,7 +474,8 @@ func (s *Store) Reserve(sn, mac1, mac2, chipSerial, ip, bootNonce string) error 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	idx := s.findIndexLocked(strings.TrimSpace(sn))
+	sn = normalizeSN(sn)
+	idx := s.findIndexLocked(sn)
 	if idx < 0 {
 		return fmt.Errorf("%w: SN=%s 不在当前号池中", ErrConflict, sn)
 	}
@@ -523,7 +524,7 @@ func (s *Store) CheckScanSN(sn, chipSerial string) error {
 	if s == nil {
 		return nil
 	}
-	sn = strings.TrimSpace(sn)
+	sn = normalizeSN(sn)
 	if sn == "" {
 		return nil
 	}
@@ -565,7 +566,8 @@ func (s *Store) MarkUsed(sn, certSN, boardName, operator string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	idx := s.findIndexLocked(strings.TrimSpace(sn))
+	sn = normalizeSN(sn)
+	idx := s.findIndexLocked(sn)
 	if idx < 0 {
 		return nil
 	}
@@ -592,7 +594,8 @@ func (s *Store) Release(sn string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	idx := s.findIndexLocked(strings.TrimSpace(sn))
+	sn = normalizeSN(sn)
+	idx := s.findIndexLocked(sn)
 	if idx < 0 {
 		return fmt.Errorf("%w: SN=%s 不在当前号池中", ErrConflict, sn)
 	}
@@ -622,7 +625,8 @@ func (s *Store) Skip(sn, reason string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	idx := s.findIndexLocked(strings.TrimSpace(sn))
+	sn = normalizeSN(sn)
+	idx := s.findIndexLocked(sn)
 	if idx < 0 {
 		return fmt.Errorf("%w: SN=%s 不在当前号池中", ErrConflict, sn)
 	}
@@ -698,9 +702,14 @@ func TemplateCSV() string {
 		"UMI2026121400002,aa:bb:cc:dd:00:03,aa:bb:cc:dd:00:04\n"
 }
 
+func normalizeSN(sn string) string {
+	return strings.ToUpper(strings.TrimSpace(sn))
+}
+
 func (s *Store) findIndexLocked(sn string) int {
+	want := normalizeSN(sn)
 	for i := range s.snap.Entries {
-		if s.snap.Entries[i].SN == sn {
+		if normalizeSN(s.snap.Entries[i].SN) == want {
 			return i
 		}
 	}

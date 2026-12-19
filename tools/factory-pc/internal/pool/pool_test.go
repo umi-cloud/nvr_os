@@ -146,6 +146,13 @@ func TestCheckScanSN(t *testing.T) {
 	if _, err := lw.Append(ledger.Record{Station: "pcba", DeviceSN: "UMI0000000000901", Result: "FAIL"}); err != nil {
 		t.Fatalf("append ledger: %v", err)
 	}
+	// 兼容历史台账中小写 SN
+	if _, err := lw.Append(ledger.Record{
+		Station: "pcba", DeviceSN: "umi0000000000902", CertSN: "CERT902",
+		StageAfter: "pcba-pass", Result: "PASS",
+	}); err != nil {
+		t.Fatalf("append legacy lowercase ledger: %v", err)
+	}
 
 	st, err := Open(dir)
 	if err != nil {
@@ -177,8 +184,12 @@ func TestCheckScanSN(t *testing.T) {
 		{"UMI0000000000002", "CHIP-A", false, ""},
 		{"UMI0000000000002", "CHIP-B", true, "另一块主板"},
 		{"UMI0000000000003", "CHIP-B", true, "已标记使用"},
+		{"umi0000000000003", "CHIP-B", true, "已标记使用"},
 		{"UMI0000000000004", "CHIP-B", true, "手动跳过"},
 		{"UMI0000000000900", "CHIP-B", true, "CERT900"},
+		{"umi0000000000900", "CHIP-B", true, "CERT900"},
+		{"UMI0000000000902", "CHIP-B", true, "CERT902"},
+		{"umi0000000000902", "CHIP-B", true, "CERT902"},
 		{"UMI0000000000901", "CHIP-B", false, ""},
 		{"UMI0000000000999", "CHIP-B", false, ""},
 	}

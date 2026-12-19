@@ -37,6 +37,8 @@ if [ -n "$FW_VERSION" ]; then
 		exit 2
 	fi
 	export FW_VERSION
+else
+	echo "警告: 未指定 FW_VERSION 且当前提交无 v[0-9]* tag，出厂固件版本将回退为 3.0.0-alpha.1（正式出货请显式传入 FW_VERSION=X.Y.Z）" >&2
 fi
 
 ts=$(date +%Y%m%d-%H%M)
@@ -101,6 +103,12 @@ if [ -n "${FW_VERSION:-}" ] && [ -n "${RAUC_CERT:-}" ] && [ -n "${RAUC_KEY:-}" ]
 			--boot "$out/boot.img" --rootfs rockdev/rootfs.img --out-dir "$out/ota"
 			--rauc-cert "$RAUC_CERT" --rauc-key "$RAUC_KEY"
 			--pipeline "${OTA_PIPELINE:-nvr-os-release}")
+		if [ -n "${RAUC_INTERMEDIATE:-}" ]; then
+			IFS=':' read -ra _rauc_ics <<<"$RAUC_INTERMEDIATE"
+			for _ic in "${_rauc_ics[@]}"; do
+				[ -n "$_ic" ] && ota_args+=(--intermediate "$_ic")
+			done
+		fi
 		[ -n "${OTA_SIGN_KEY:-}" ] && ota_args+=(--sign-key "$OTA_SIGN_KEY" --key-id "${OTA_KEY_ID:-r1}")
 		step ./tools/ota/mk-ota-bundle.sh "${ota_args[@]}"
 	fi

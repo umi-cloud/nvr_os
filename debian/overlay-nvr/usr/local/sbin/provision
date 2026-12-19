@@ -40,8 +40,8 @@ show() {
 
 [ "$1" = show ] && { show; exit 0; }
 [ $# -eq 3 ] || { echo "usage: provision <SN(16 chars)> <MAC-gmac1> <MAC-usb> | show" >&2; exit 2; }
-sn=$1; m1=$(echo "$2" | tr 'A-F' 'a-f'); m2=$(echo "$3" | tr 'A-F' 'a-f')
-printf '%s' "$sn" | grep -qE '^[A-Za-z0-9]{16}$' || { echo "SN must be 16 letters/digits: $sn" >&2; exit 1; }
+sn=$(printf '%s' "$1" | tr 'a-z' 'A-Z'); m1=$(echo "$2" | tr 'A-F' 'a-f'); m2=$(echo "$3" | tr 'A-F' 'a-f')
+printf '%s' "$sn" | grep -qE '^[A-Z0-9]{16}$' || { echo "SN must be 16 uppercase letters/digits: $sn" >&2; exit 1; }
 for m in "$m1" "$m2"; do
 	echo "$m" | grep -qE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || { echo "bad MAC format: $m" >&2; exit 1; }
 	case "$m" in ?[13579bdf]:*) echo "multicast MAC (first byte odd): $m" >&2; exit 1;; esac

@@ -98,16 +98,26 @@ func (e *Engine) now() time.Time {
 
 // Inspect 调 GET /api/v1/status 获取主板状态，并在年份 < 2026 或偏差 > 60s 时主动调 POST /api/v1/sync-time。
 func (e *Engine) Inspect(ctx context.Context, ip string) (BoardSnapshot, error) {
+	st, err := e.Agent.Status(ctx, ip)
+	if err != nil {
+		snap := BoardSnapshot{
+			IP:           ip,
+			UpdatedAtUTC: e.now().Format(time.RFC3339),
+			Error:        err.Error(),
+		}
+		return snap, err
+	}
+	return e.InspectWithStatus(ctx, ip, st), nil
+}
+
+// InspectWithStatus 直接复用探测阶段已获取的 StatusResponse 组装主板快照并执行必要的校时检查，
+// 避免对满载老化板重复请求第二遍 /api/v1/status。
+func (e *Engine) InspectWithStatus(ctx context.Context, ip string, st proto.StatusResponse) BoardSnapshot {
 	snap := BoardSnapshot{
 		IP:           ip,
 		UpdatedAtUTC: e.now().Format(time.RFC3339),
+		Connected:    true,
 	}
-	st, err := e.Agent.Status(ctx, ip)
-	if err != nil {
-		snap.Error = err.Error()
-		return snap, err
-	}
-	snap.Connected = true
 	snap.Profile = board.Profile{
 		Board:    st.Board,
 		OSFamily: st.OSFamily,
@@ -157,7 +167,7 @@ func (e *Engine) Inspect(ctx context.Context, ip string) (BoardSnapshot, error) 
 		}
 	}
 
-	return snap, nil
+	return snap
 }
 
 // ProvisionAndSign 执行方案 B 的 PCBA 原子写号发证流：
@@ -166,7 +176,7 @@ func (e *Engine) Inspect(ctx context.Context, ip string) (BoardSnapshot, error) 
 // 3. POST /api/v1/cert-install（灌入 + 验签 + 推进 pcba-pass）
 // 4. 写 14 列当日台账 CSV（不含令牌）
 func (e *Engine) ProvisionAndSign(ctx context.Context, snap BoardSnapshot, req ProvisionRequest) (ProvisionResult, error) {
-	req.SN = strings.TrimSpace(req.SN)
+	req.SN = strings.ToUpper(strings.TrimSpace(req.SN))
 	req.MAC1 = strings.ToLower(strings.TrimSpace(req.MAC1))
 	req.MAC2 = strings.ToLower(strings.TrimSpace(req.MAC2))
 

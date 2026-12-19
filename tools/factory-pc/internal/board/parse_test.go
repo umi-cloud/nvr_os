@@ -83,4 +83,20 @@ func TestParseBarcodeAndValidateIdentity(t *testing.T) {
 	if snFW != "UMI0000000000002" || len(macsFW) != 1 || macsFW[0] != "02:aa:bb:cc:dd:01" {
 		t.Fatalf("unexpected fullwidth parse: sn=%q macs=%v", snFW, macsFW)
 	}
+	// 小写及全角小写 SN 统一转为全大写（防 Caps Lock 翻转大小写）
+	snLow, macsLow, err := ParseBarcode("umi3026121800001 02:aa:bb:cc:dd:03")
+	if err != nil {
+		t.Fatalf("ParseBarcode lowercase SN failed: %v", err)
+	}
+	if snLow != "UMI3026121800001" || len(macsLow) != 1 || macsLow[0] != "02:aa:bb:cc:dd:03" {
+		t.Fatalf("unexpected lowercase SN parse: sn=%q macs=%v", snLow, macsLow)
+	}
+	snFWLow, _, err := ParseBarcode("ｕｍｉ３０２６１２１８００００１")
+	if err != nil || snFWLow != "UMI3026121800001" {
+		t.Fatalf("fullwidth lowercase SN failed: sn=%q err=%v", snFWLow, err)
+	}
+	// ValidateIdentity 严格拒绝未归一的小写 SN
+	if err := ValidateIdentity(DetectProfile("rv1126b-ipc"), "umi3026121800001", "02:aa:bb:cc:dd:03", ""); err == nil {
+		t.Fatal("ValidateIdentity must reject lowercase SN")
+	}
 }

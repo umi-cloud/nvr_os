@@ -289,7 +289,7 @@ func (w *Writer) ReadTodaySummary(maxRecent int) TodaySummary {
 		item := RecentItem{
 			TimestampUTC: row[0],
 			Station:      row[1],
-			DeviceSN:     row[4],
+			DeviceSN:     strings.ToUpper(strings.TrimSpace(row[4])),
 			MAC1:         row[5],
 			MAC2:         row[6],
 			Result:       row[14],

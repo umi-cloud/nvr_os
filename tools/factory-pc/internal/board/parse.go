@@ -171,7 +171,7 @@ var (
 	reHexRun     = regexp.MustCompile(`[0-9A-Fa-f:-]+`)
 	reSingleMAC  = regexp.MustCompile(`^(?:[0-9A-Fa-f]{12}|(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}|(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2})$`)
 	reDoubleMAC  = regexp.MustCompile(`^[0-9A-Fa-f]{24}$`)
-	reStrictSN   = regexp.MustCompile(`^[0-9A-Za-z]{16}$`)
+	reStrictSN   = regexp.MustCompile(`^[0-9A-Z]{16}$`)
 	reStrictMAC  = regexp.MustCompile(`^([0-9a-f]{2}:){5}[0-9a-f]{2}$`)
 	reMulticast  = regexp.MustCompile(`^[0-9a-f][13579bdf]:`)
 )
@@ -208,18 +208,20 @@ func ParseBarcode(raw string) (sn string, macs []string, err error) {
 	if s == "" {
 		return "", nil, errors.New("扫码内容为空")
 	}
-	// 提取 16 位 SN
+	// 提取 16 位 SN（统一转为全大写，防 Windows Caps Lock 翻转大小写）
+	rawSN := ""
 	for _, tok := range reAlphaNum.FindAllString(s, -1) {
 		if len(tok) == 16 {
 			if sn != "" {
 				return "", nil, errors.New("单次扫码包含多个 16 位 SN，请重新扫码")
 			}
-			sn = tok
+			rawSN = tok
+			sn = strings.ToUpper(tok)
 		}
 	}
 	rest := s
-	if sn != "" {
-		rest = strings.Replace(rest, sn, " ", 1)
+	if rawSN != "" {
+		rest = strings.Replace(rest, rawSN, " ", 1)
 	}
 	for _, run := range reHexRun.FindAllString(rest, -1) {
 		hex := strings.ReplaceAll(strings.ReplaceAll(run, ":", ""), "-", "")
@@ -254,7 +256,7 @@ func ParseBarcode(raw string) (sn string, macs []string, err error) {
 // ValidateIdentity 校验准备写入的 SN 与 MAC 列表是否符合板型要求。
 func ValidateIdentity(profile Profile, sn, mac1, mac2 string) error {
 	if !reStrictSN.MatchString(sn) {
-		return fmt.Errorf("SN 须为 16 位字母数字，当前: %q", sn)
+		return fmt.Errorf("SN 须为 16 位大写字母或数字，当前: %q", sn)
 	}
 	m1 := strings.ToLower(strings.TrimSpace(mac1))
 	if !reStrictMAC.MatchString(m1) || reMulticast.MatchString(m1) {

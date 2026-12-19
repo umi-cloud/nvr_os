@@ -72,6 +72,47 @@ type Server struct {
 	onFinish   func(action string)
 
 	opMu sync.Mutex // 串行化所有写操作，防并发写号/发证/收尾
+
+	certCacheMu       sync.Mutex // 缓存 cert-verify 成功结果，避免老化满载期每 2s fork nvr-edge/OP-TEE
+	certCacheSN       string
+	certCacheVerified bool
+	certCacheNote     string
+	certCacheAt       time.Time
+}
+
+const certVerifyCacheTTL = 60 * time.Second
+
+func (s *Server) invalidateCertCache() {
+	s.certCacheMu.Lock()
+	s.certCacheSN = ""
+	s.certCacheVerified = false
+	s.certCacheNote = ""
+	s.certCacheAt = time.Time{}
+	s.certCacheMu.Unlock()
+}
+
+func (s *Server) verifyCertCached(ctx context.Context, sn string) (bool, string) {
+	now := s.nowFn()
+	s.certCacheMu.Lock()
+	if s.certCacheVerified && s.certCacheSN == sn && now.Sub(s.certCacheAt) < certVerifyCacheTTL {
+		note := s.certCacheNote
+		s.certCacheMu.Unlock()
+		return true, note
+	}
+	s.certCacheMu.Unlock()
+
+	out, serr, verr := s.exec.Run(ctx, s.ctlBin, "cert-verify", sn)
+	if verr == nil {
+		note := firstNonEmpty(out, "证书与 OP-TEE 私钥校验通过")
+		s.certCacheMu.Lock()
+		s.certCacheSN = sn
+		s.certCacheVerified = true
+		s.certCacheNote = note
+		s.certCacheAt = s.nowFn()
+		s.certCacheMu.Unlock()
+		return true, note
+	}
+	return false, firstNonEmpty(serr, out, verr.Error())
 }
 
 // NewServer 创建板端代理，并在初始化时生成 128-bit 随机 boot_nonce。
@@ -211,14 +252,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	switch stage {
 	case "pcba-pass", "aging-pass":
 		if sn != "" {
-			out, serr, verr := s.exec.Run(ctx, s.ctlBin, "cert-verify", sn)
-			if verr == nil {
-				resp.CertVerified = true
-				resp.CertNote = firstNonEmpty(out, "证书与 OP-TEE 私钥校验通过")
-			} else {
-				resp.CertVerified = false
-				resp.CertNote = firstNonEmpty(serr, out, verr.Error())
-			}
+			resp.CertVerified, resp.CertNote = s.verifyCertCached(ctx, sn)
 		}
 		if stage == "pcba-pass" {
 			// 真实 vendor_storage 在老化中与老化失败后 stage 均为 pcba-pass，必须同步读取老化失败/屏幕现场
@@ -308,6 +342,7 @@ func (s *Server) handleProvisionCSR(w http.ResponseWriter, r *http.Request) {
 
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	defer s.invalidateCertCache()
 
 	ctx := r.Context()
 	info, err := s.readStageInfo(ctx)
@@ -434,6 +469,7 @@ func (s *Server) handleCertInstall(w http.ResponseWriter, r *http.Request) {
 
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	defer s.invalidateCertCache()
 
 	ctx := r.Context()
 	curStage, _, err := s.CheckAllowed(ctx)
@@ -533,6 +569,7 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	defer s.invalidateCertCache()
 
 	ctx := r.Context()
 	curStage, _, err := s.CheckAllowed(ctx)

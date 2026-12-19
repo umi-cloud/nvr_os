@@ -35,4 +35,5 @@ export RK_ROOTFS_IMG=rockdev/rootfs.${RK_ROOTFS_TYPE}
 # ---- 分区与打包 ----
 # 与 rk3566 共用 rootfs,分区表也共用(软链到 rk356x/parameter-nvr.txt,uboot/misc 偏移两颗芯片一致)
 export RK_PARAMETER=parameter-nvr.txt
+export RK_MISC=blank-misc.img
 export RK_PACKAGE_FILE=rv1126b-package-file

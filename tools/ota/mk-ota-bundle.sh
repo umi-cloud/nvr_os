@@ -7,7 +7,7 @@
 #     --boot rockdev/boot.img \
 #     --rootfs rockdev/rootfs.img \
 #     --out-dir rockdev/ota/ \
-#     [--rauc-cert cert.pem --rauc-key key.pem] \
+#     [--rauc-cert cert.pem --rauc-key key.pem [--intermediate ca.pem]] \
 #     [--bundle-format plain|verity] \
 #     [--sign-key ed25519.pem --key-id r1] \
 #     [--pipeline local]
@@ -15,6 +15,7 @@ set -euo pipefail
 
 BOARD="" VERSION="" BOOT_IMG="" ROOTFS_IMG="" OUT_DIR=""
 RAUC_CERT="" RAUC_KEY="" SIGN_KEY="" KEY_ID="" PIPELINE="nvr-os-local"
+RAUC_INTERMEDIATES=()
 BUNDLE_FORMAT="plain"
 
 while [ $# -gt 0 ]; do
@@ -26,6 +27,7 @@ while [ $# -gt 0 ]; do
 	--out-dir) OUT_DIR=$2; shift 2 ;;
 	--rauc-cert) RAUC_CERT=$2; shift 2 ;;
 	--rauc-key) RAUC_KEY=$2; shift 2 ;;
+	--intermediate) RAUC_INTERMEDIATES+=("$2"); shift 2 ;;
 	--bundle-format) BUNDLE_FORMAT=$2; shift 2 ;;
 	--sign-key) SIGN_KEY=$2; shift 2 ;;
 	--key-id) KEY_ID=$2; shift 2 ;;
@@ -81,7 +83,12 @@ cp -f "$BOOT_IMG" "$TMP/boot.img"
 cp -f "$ROOTFS_IMG" "$TMP/rootfs.img"
 
 rm -f "$BUNDLE"
-rauc bundle --cert="$RAUC_CERT" --key="$RAUC_KEY" "$TMP" "$BUNDLE"
+RAUC_BUNDLE_ARGS=(--cert="$RAUC_CERT" --key="$RAUC_KEY")
+for ic in "${RAUC_INTERMEDIATES[@]}"; do
+	[ -f "$ic" ] || { echo "找不到 --intermediate: $ic" >&2; exit 2; }
+	RAUC_BUNDLE_ARGS+=(--intermediate="$ic")
+done
+rauc bundle "${RAUC_BUNDLE_ARGS[@]}" "$TMP" "$BUNDLE"
 
 # 2. 计算摘要、体积与 Ed25519 发布签名
 # 按 contracts/release/v3/README.md 约定签 5 行 UTF-8 文本(每行 \n 结尾)，name 固定为 board

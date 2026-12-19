@@ -23,7 +23,8 @@
 #define AVB_AB_MAJOR_VERSION 1
 #define AVB_AB_MINOR_VERSION 0
 #define AVB_AB_MAX_PRIORITY 15
-#define AVB_AB_DEFAULT_TRIES 3
+/* Rockchip U-Boot 在 board_late_init 先扣 tries_remaining 再由 boot_fit 读 misc 选槽，设 4 才能保证新槽实际尝试 3 次、第 4 次自动回滚 */
+#define AVB_AB_DEFAULT_TRIES 4
 
 typedef struct __attribute__((packed)) {
     uint8_t priority;
@@ -72,13 +73,18 @@ static int slot_bootable(const AvbABSlotData *s) {
     return s->priority > 0 && (s->successful_boot != 0 || s->tries_remaining > 0);
 }
 
+static int slot_confirmed(const AvbABSlotData *s) {
+    return s->priority > 0 && s->successful_boot != 0;
+}
+
 static void ab_init_default(AvbABData *d) {
     memset(d, 0, sizeof(*d));
     memcpy(d->magic, AVB_AB_MAGIC, AVB_AB_MAGIC_LEN);
     d->version_major = AVB_AB_MAJOR_VERSION;
     d->version_minor = AVB_AB_MINOR_VERSION;
     d->slots[0].priority = AVB_AB_MAX_PRIORITY;
-    d->slots[0].tries_remaining = AVB_AB_DEFAULT_TRIES;
+    /* successful_boot=1 时 tries_remaining 须为 0，符合 AVB A/B 规范（避免触发 U-Boot spl_ab.c 非法态归一化） */
+    d->slots[0].tries_remaining = 0;
     d->slots[0].successful_boot = 1;
     d->slots[1].priority = AVB_AB_MAX_PRIORITY - 1;
     d->slots[1].tries_remaining = AVB_AB_DEFAULT_TRIES;
@@ -177,7 +183,8 @@ static int cmd_get_state(const char *slot_arg) {
     }
     AvbABData d;
     if (ab_read(&d, NULL) != 0) return 1;
-    puts(slot_bootable(&d.slots[idx]) ? "good" : "bad");
+    /* 仅 successful_boot=1 返回 good，避免试用中未确认新槽导致 nvr-edge / 平台误判 boot_confirmed=true */
+    puts(slot_confirmed(&d.slots[idx]) ? "good" : "bad");
     return 0;
 }
 

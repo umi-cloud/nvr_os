@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -459,6 +462,70 @@ func TestUIPrefsConcurrentSafetyAndDHCPConnectGatewayGuard(t *testing.T) {
 	s.handleDHCPConnect(rec, httptest.NewRequest(http.MethodPost, "/api/dhcp/connect", bytes.NewReader(raw)))
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("expected 409 from /api/dhcp/connect on gateway NIC, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPollOnceSlowAgingBoardDiscoveredOnce(t *testing.T) {
+	var statusHits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == proto.PathStatus {
+			statusHits.Add(1)
+			// 模拟老化满载板 1.1s 才返回 /api/v1/status（超过原 800ms 硬超时）
+			time.Sleep(1100 * time.Millisecond)
+			_ = json.NewEncoder(w).Encode(proto.StatusResponse{
+				OK:        true,
+				OSFamily:  "nvr-os",
+				Board:     "rv1126b-nvr-sata",
+				MACCount:  2,
+				Stage:     "pcba-pass",
+				SN:        "UMI3026121800077",
+				BootNonce: "nonce-aging-slow-1",
+				UTCTime:   time.Now().UTC().Format(time.RFC3339),
+				Aging:     proto.AgingStatus{Status: "running", ElapsedS: 600, TargetS: 7200, TempC: 62, MaxTempC: 65},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ts.Close()
+
+	_, portStr, err := net.SplitHostPort(strings.TrimPrefix(ts.URL, "http://"))
+	if err != nil {
+		t.Fatalf("parse test server port: %v", err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("atoi port: %v", err)
+	}
+
+	cfg := config.Default()
+	cfg.AgentPort = port
+	cfg.ScanCIDRs = []string{"127.0.0.1/32"}
+	srv := NewServer(cfg, &workflow.Engine{
+		Agent: &spyAgent{},
+	})
+	srv.pollOnce(context.Background())
+
+	srv.mu.RLock()
+	snap := srv.snapshot
+	srv.mu.RUnlock()
+	if !snap.Connected || snap.Stage != "pcba-pass" || snap.SN != "UMI3026121800077" {
+		t.Fatalf("slow aging board not discovered: %+v", snap)
+	}
+	if hits := statusHits.Load(); hits != 1 {
+		t.Fatalf("expected exactly 1 /api/v1/status call per pollOnce, got %d", hits)
+	}
+}
+
+func TestFaviconStaticAssetsServed200(t *testing.T) {
+	srv := NewServer(config.Default(), &workflow.Engine{})
+	h := srv.Handler()
+	for _, path := range []string{"/favicon.png", "/favicon.ico"} {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
+		if rr.Code != http.StatusOK || rr.Body.Len() == 0 {
+			t.Fatalf("GET %s expected 200 non-empty, got code=%d len=%d", path, rr.Code, rr.Body.Len())
+		}
 	}
 }
 

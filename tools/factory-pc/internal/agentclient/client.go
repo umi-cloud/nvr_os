@@ -149,6 +149,25 @@ func DiscoverWithPriority(ctx context.Context, targetIP string, priorityIPs []st
 	if ip := strings.TrimSpace(targetIP); ip != "" {
 		return []string{ip}, nil
 	}
+	statuses, err := DiscoverStatusesWithPriority(ctx, "", priorityIPs, scanCIDRs, port, factoryKey)
+	if err != nil {
+		return nil, err
+	}
+	found := make([]string, 0, len(statuses))
+	for ip := range statuses {
+		found = append(found, ip)
+	}
+	sort.Strings(found)
+	return found, nil
+}
+
+// DiscoverStatusesWithPriority 探测 priorityIPs 与 scanCIDRs 并返回每个在线主板的 StatusResponse，
+// 供调用方直接复用，避免对满载老化板重复请求第二遍 /api/v1/status。
+// TCP 端口探测保持 250ms 快速跳过空 IP；TCP 连通后 HTTP 状态查询放宽至 6s 以兼容满载老化板。
+func DiscoverStatusesWithPriority(ctx context.Context, targetIP string, priorityIPs []string, scanCIDRs []string, port int, factoryKey string) (map[string]proto.StatusResponse, error) {
+	if ip := strings.TrimSpace(targetIP); ip != "" {
+		return nil, nil
+	}
 	if len(priorityIPs) == 0 && len(scanCIDRs) == 0 {
 		return nil, errors.New("未配置 target_ip 或 scan_cidrs")
 	}
@@ -183,13 +202,13 @@ func DiscoverWithPriority(ctx context.Context, targetIP string, priorityIPs []st
 	probeClient := &HTTPClient{
 		Port:       port,
 		FactoryKey: factoryKey,
-		Client:     &http.Client{Timeout: 800 * time.Millisecond},
+		Client:     &http.Client{Timeout: 6 * time.Second},
 	}
 
 	const maxWorkers = 64
 	sem := make(chan struct{}, maxWorkers)
 	var mu sync.Mutex
-	var found []string
+	found := make(map[string]proto.StatusResponse)
 	var wg sync.WaitGroup
 	for _, ip := range candidates {
 		ip := ip
@@ -206,13 +225,12 @@ func DiscoverWithPriority(ctx context.Context, targetIP string, priorityIPs []st
 			_ = conn.Close()
 			if st, err := probeClient.Status(ctx, ip); err == nil && st.OK {
 				mu.Lock()
-				found = append(found, ip)
+				found[ip] = st
 				mu.Unlock()
 			}
 		}()
 	}
 	wg.Wait()
-	sort.Strings(found)
 	return found, nil
 }
 

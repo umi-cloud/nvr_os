@@ -172,3 +172,67 @@ func TestT1EmptyBoardWithDeviceTreeChipSerialAllowed(t *testing.T) {
 		t.Fatalf("legacy board with real vendor SN must be blocked, got %v", err)
 	}
 }
+
+type certCacheSpyExec struct {
+	certVerifyCalls int
+}
+
+func (c *certCacheSpyExec) Run(_ context.Context, _ string, args ...string) (string, string, error) {
+	if len(args) == 0 {
+		return "", "", nil
+	}
+	switch args[0] {
+	case "stage":
+		return "stage: pcba-pass\nsn   : UMI3026121800099\nmac1 : 02:aa:bb:cc:dd:01\nmac2 : 02:aa:bb:cc:dd:02\n", "", nil
+	case "cert-verify":
+		c.certVerifyCalls++
+		return "cert valid", "", nil
+	case "cert-install":
+		return "installed", "", nil
+	}
+	return "", "", nil
+}
+
+func TestCertVerifyCacheHitAndInvalidatedByCertInstall(t *testing.T) {
+	spy := &certCacheSpyExec{}
+	now := time.Date(2026, 12, 18, 6, 0, 0, 0, time.UTC)
+	srv, err := NewServer(Options{
+		Exec:     spy,
+		ReadFile: func(string) ([]byte, error) { return nil, os.ErrNotExist },
+		Now:      func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	h := srv.Handler()
+
+	// 连续两次 GET /api/v1/status：第二次必须命中缓存，cert-verify 仅执行 1 次
+	for i := 0; i < 2; i++ {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, proto.PathStatus, nil))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status[%d] code=%d", i, rr.Code)
+		}
+	}
+	if spy.certVerifyCalls != 1 {
+		t.Fatalf("expected 1 cert-verify call (cache hit on 2nd status), got %d", spy.certVerifyCalls)
+	}
+
+	// 调用 cert-install 后缓存必须立即失效，下一次 status 重新执行 cert-verify
+	body := `{"boot_nonce":"` + srv.bootNonce + `","expected_stage":"pcba-pass","sn":"UMI3026121800099","certificate_pem":"-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----"}`
+	rrInst := httptest.NewRecorder()
+	h.ServeHTTP(rrInst, httptest.NewRequest(http.MethodPost, proto.PathCertInstall, strings.NewReader(body)))
+	if rrInst.Code != http.StatusOK {
+		t.Fatalf("cert-install code=%d body=%s", rrInst.Code, rrInst.Body.String())
+	}
+	afterInstall := spy.certVerifyCalls
+
+	rrAfter := httptest.NewRecorder()
+	h.ServeHTTP(rrAfter, httptest.NewRequest(http.MethodGet, proto.PathStatus, nil))
+	if rrAfter.Code != http.StatusOK {
+		t.Fatalf("status after cert-install code=%d", rrAfter.Code)
+	}
+	if spy.certVerifyCalls != afterInstall+1 {
+		t.Fatalf("expected cert-verify re-run after cert-install invalidation: before=%d after=%d", afterInstall, spy.certVerifyCalls)
+	}
+}

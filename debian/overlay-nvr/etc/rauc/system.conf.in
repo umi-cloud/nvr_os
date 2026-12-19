@@ -8,6 +8,7 @@ bootloader-custom-backend=/usr/local/sbin/bootctl
 
 [keyring]
 path=/etc/ssl/local/ota-keyring.pem
+check-purpose=codesign
 
 [slot.rootfs.0]
 device=/dev/disk/by-partlabel/system_a

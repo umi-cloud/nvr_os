@@ -1,0 +1,15 @@
+[Unit]
+Description=NVR work-led status watcher
+ConditionPathExists=!/run/factory-ctl/active
+After=factory-stage.service nvr.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/led-watch
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
