@@ -19,6 +19,9 @@
 /kernel/boot.img
 /kernel/vmlinux
 /kernel/vmlinux.o
+/kernel/.config
+/kernel/.config.old
+*.dump.dts
 
 # ---- 构建缓存(可重新生成,体积大)----
 /debian/bookworm-base-arm64.tar.gz

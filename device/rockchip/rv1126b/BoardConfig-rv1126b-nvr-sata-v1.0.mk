@@ -1,7 +1,7 @@
 #!/bin/bash
 # NVR 板 RV1126B SATA 版(原理图 UMI-NVR-RV1126B-V1.0):LPDDR3、eMMC 系统盘、RK801 PMIC、
 # 双网口(千兆 RGMII + 板载 USB 百兆 RTL8152B)、SATA 硬盘位走 JMS578 USB3-SATA 桥(RV1126B 无原生 SATA)。
-# 烧录走 MaskRom(板上无 USB-C 下载口)。dts 依原理图自写,未上真机。
+# 烧录走 MaskRom(板上无 USB-C 下载口)。已完成 V1.0/V2.1 真机验证与量产出货。
 
 # Target arch
 export RK_ARCH=arm64
@@ -33,7 +33,7 @@ export RK_ROOTFS_IMG=rockdev/rootfs.${RK_ROOTFS_TYPE}
 # 同 EVB:buildroot 树里没有 rv1126b 配置,故不设 RK_CFG_BUILDROOT/RK_CFG_RECOVERY
 
 # ---- 分区与打包 ----
-# 与 rk3566 共用 rootfs,分区表也共用(软链到 rk356x/parameter-nvr.txt,uboot/misc 偏移两颗芯片一致)
+# 与 rk3566 共用 rootfs,使用独立的 A/B 分区表 parameter-nvr.txt(uboot/misc 偏移与 rk3566 一致)
 export RK_PARAMETER=parameter-nvr.txt
 export RK_MISC=blank-misc.img
 export RK_PACKAGE_FILE=rv1126b-package-file
