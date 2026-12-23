@@ -73,4 +73,11 @@ set -- -w "$WORK_DIR" -d "$CACHE_DIR" -m "$VSYNC_DEVICE_SN" \
 	"$@"
 [ -n "$VSYNC_DOMAIN" ] && set -- "$@" -domain "$VSYNC_DOMAIN"
 
+# systemd-networkd-wait-online.service 被 mask,network-online.target 开机即就绪而 DHCP 可能尚在协商;
+# 在包装脚本内等待任一网口可路由(带超时与降级),既避免 vsync 首启连网失败退出,也不阻塞 multi-user.target
+WAIT_ONLINE=/lib/systemd/systemd-networkd-wait-online
+if [ -x "$WAIT_ONLINE" ]; then
+	"$WAIT_ONLINE" --any --timeout="${VSYNC_WAIT_ONLINE_TIMEOUT:-30}" >/dev/null 2>&1 || true
+fi
+
 exec "$BIN" "$@"

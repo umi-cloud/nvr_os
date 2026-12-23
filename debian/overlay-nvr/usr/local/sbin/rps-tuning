@@ -1,18 +1,117 @@
 #!/bin/sh
-# 网络收包分流(RPS/RFS)——把协议栈处理摊到 IRQ 之外的核，并按应用所在核亲和分发。
+# 网络收包分流(RPS/RFS)与高频硬中断核分离：
 #
-# RK3566 的 GMAC 只有一个 RX 队列,中断固定落在 CPU0(/proc/interrupts 里
-# end0 一行只有 CPU0 在涨)。默认不开 RPS 时,从软中断到 TCP 协议栈整条
-# 收包路径都在 CPU0 上跑:实测 NET_RX 软中断 CPU0 1050 万次,其余三核各约
-# 38 万,96% 压在一个核上。4~6 路 RTSP over TCP 全走这条路,CPU0 会先到顶。
+# 1. 硬中断(IRQ)核分离（>= 4 核板型，兼容 RK3566 / RV1126B）：
+#    默认所有外设中断均落在 CPU0，高路数拉流 + USB3 SATA 录像写盘时会挤爆 CPU0 缓存与 NAPI 预算。
+#    按设备类型拆分：
+#      - end0 (GMAC 千兆口)      → CPU1 (mask 2)
+#      - ehci_hcd:usb* (USB2)    → CPU2 (mask 4)
+#      - xhci-hcd:usb* (USB3)    → CPU3 (mask 8)
+#    CPU0 留给系统时钟与通用中断；stmmac 在接口 IFF_UP 后才注册 IRQ，启动阶段对 end0 做有界短等待，
+#    目标 IRQ 不存在或 smp_affinity 不可写时静默跳过。
 #
-# RPS 让 NAPI 收完包后把后续处理散列到别的核(掩码 0xe = CPU1~3,CPU0 留给硬中断与 NAPI);
-# RFS 配合 sysctl net.core.rps_sock_flow_entries 进一步把流导向读取 socket 的核。
-# 支持可选入参 <iface>(供 udev 规则在慢枚举或 USB 网卡热复位时单口调用)。
+# 2. RPS/RFS 软中断分流：
+#    按实际 CPU 核数计算掩码（< 2 核跳过 RPS；2~3 核避开 CPU0；>= 4 核避开各自硬中断核：
+#    end0 避 CPU1、USB 网卡避 CPU2、其他避 CPU0），RFS 配合 net.core.rps_sock_flow_entries 分流。
+#    支持可选入参 <iface>(供 udev 规则在慢枚举或 USB 网卡热复位时单口调用)。
 set -eu
 
-MASK=${NVR_RPS_CPUS:-e}
+CUSTOM_MASK=${NVR_RPS_CPUS:-}
 FLOW_TOTAL=${NVR_RFS_FLOW_ENTRIES:-4096}
+CPUS=$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)
+END0_IRQ_WAIT_STEPS=${NVR_END0_IRQ_WAIT_STEPS:-25}
+
+nic_driver() {
+	drv=$(readlink -f "$1/device/driver" 2>/dev/null || true)
+	[ -n "$drv" ] && basename "$drv" || true
+}
+
+# 按核数计算排除指定 CPU 后的十六进制掩码（如 2 核排 CPU0→2、3 核排 CPU0→6、4 核排 CPU1→d）
+calc_rps_mask() {
+	excl=$1
+	awk -v c="$CPUS" -v excl="$excl" 'BEGIN {
+		if (c > 31) c = 31
+		m = 0
+		for (i = 0; i < c; i++) {
+			if (i != excl) m += (2 ^ i)
+		}
+		printf "%x\n", m
+	}'
+}
+
+# 按 /proc/interrupts 设备名正则绑定 IRQ 亲和性；命中 >= 1 条返回 0，未命中返回 1
+pin_irq_by_pattern() {
+	pat=$1
+	mask=$2
+	label=$3
+	[ "$CPUS" -ge 4 ] || return 1
+	[ -r /proc/interrupts ] || return 1
+
+	irqs=$(awk -v pat="$pat" '$1 ~ /^[0-9]+:$/ && $0 ~ pat { sub(":", "", $1); print $1 }' /proc/interrupts 2>/dev/null || true)
+	[ -n "$irqs" ] || return 1
+	matched=0
+	for irq in $irqs; do
+		matched=1
+		aff="/proc/irq/$irq/smp_affinity"
+		[ -w "$aff" ] || continue
+		if echo "$mask" > "$aff" 2>/dev/null; then
+			echo "rps-tuning: irq $irq ($label) smp_affinity=$mask"
+		fi
+	done
+	[ "$matched" -eq 1 ]
+}
+
+# stmmac 在 end0 IFF_UP(stmmac_open) 后才注册 /proc/interrupts，开机阶段可能晚于 networkd 启动
+pin_end0_irq() {
+	wait_steps=${1:-0}
+	[ "$CPUS" -ge 4 ] || return 0
+	[ -d /sys/class/net/end0 ] || return 0
+
+	if pin_irq_by_pattern '(^|[[:space:],])end0([[:space:],]|$)' 2 end0; then
+		return 0
+	fi
+	i=0
+	while [ "$i" -lt "$wait_steps" ]; do
+		sleep 0.2
+		if pin_irq_by_pattern '(^|[[:space:],])end0([[:space:],]|$)' 2 end0; then
+			return 0
+		fi
+		i=$((i + 1))
+	done
+	return 0
+}
+
+pin_all_irqs() {
+	pin_end0_irq "$END0_IRQ_WAIT_STEPS"
+	pin_irq_by_pattern 'ehci_hcd:usb[0-9]+' 4 ehci_hcd || true
+	pin_irq_by_pattern 'xhci-hcd:usb[0-9]+' 8 xhci-hcd || true
+}
+
+mask_for_dev() {
+	dev=$1
+	name=$2
+	if [ -n "$CUSTOM_MASK" ]; then
+		echo "$CUSTOM_MASK"
+		return 0
+	fi
+	if [ "$CPUS" -lt 2 ]; then
+		echo ""
+		return 0
+	fi
+	if [ "$CPUS" -ge 4 ]; then
+		if [ "$name" = "end0" ]; then
+			calc_rps_mask 1
+			return 0
+		fi
+		case "$(nic_driver "$dev")" in
+			r8152|cdc_ether)
+				calc_rps_mask 2
+				return 0
+				;;
+		esac
+	fi
+	calc_rps_mask 0
+}
 
 tune_dev() {
 	dev=$1
@@ -22,6 +121,9 @@ tune_dev() {
 	esac
 	# 只处理真实网卡:有 device 符号链接的才是硬件,虚拟接口跳过
 	[ -e "$dev/device" ] || return 0
+
+	mask=$(mask_for_dev "$dev" "$name")
+	[ -n "$mask" ] || return 0
 
 	qcount=0
 	for q in "$dev"/queues/rx-*; do
@@ -33,20 +135,32 @@ tune_dev() {
 
 	for q in "$dev"/queues/rx-*; do
 		[ -w "$q/rps_cpus" ] || continue
-		if ! echo "$MASK" > "$q/rps_cpus"; then
+		if ! echo "$mask" > "$q/rps_cpus"; then
 			echo "rps-tuning: 写 $q/rps_cpus 失败" >&2
 			continue
 		fi
 		if [ -w "$q/rps_flow_cnt" ]; then
 			echo "$flow_cnt" > "$q/rps_flow_cnt" || echo "rps-tuning: 写 $q/rps_flow_cnt 失败" >&2
 		fi
-		echo "rps-tuning: $name $(basename "$q") rps_cpus=$MASK rps_flow_cnt=$flow_cnt"
+		echo "rps-tuning: $name $(basename "$q") rps_cpus=$mask rps_flow_cnt=$flow_cnt"
 	done
 }
 
 if [ $# -ge 1 ] && [ -n "$1" ]; then
-	tune_dev "/sys/class/net/$1"
+	target="/sys/class/net/$1"
+	if [ "$1" = "end0" ]; then
+		pin_end0_irq 0
+	else
+		case "$(nic_driver "$target")" in
+			r8152|cdc_ether)
+				pin_irq_by_pattern 'ehci_hcd:usb[0-9]+' 4 ehci_hcd || true
+				pin_irq_by_pattern 'xhci-hcd:usb[0-9]+' 8 xhci-hcd || true
+				;;
+		esac
+	fi
+	tune_dev "$target"
 else
+	pin_all_irqs
 	for dev in /sys/class/net/*; do
 		tune_dev "$dev"
 	done

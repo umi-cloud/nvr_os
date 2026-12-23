@@ -17,10 +17,8 @@ Group=root
 WorkingDirectory=-/userdata/vsync
 EnvironmentFile=-/etc/nvr/vsync.env
 EnvironmentFile=-/userdata/vsync/vsync.env
-# 参数由启动脚本组装(设备 SN 需从设备树动态取,见脚本注释)
-# wait-online 服务被 mask 了(见构建脚本),network-online.target 开机即就绪,DHCP 其实还没拿到;
-# vsync 连不上就直接退出,每次开机都先失败一次再由 Restart 拉起。这里等任一网口可路由,最多 30 秒。
-ExecStartPre=-/lib/systemd/systemd-networkd-wait-online --any --timeout=30
+# 参数与等网逻辑由启动脚本承担(设备 SN 需从设备树动态取;
+# wait-online 不放在 ExecStartPre,避免 Type=simple 在启动阶段阻塞 multi-user.target 3.8~30s)
 ExecStart=/usr/local/bin/vsync
 ExecStop=/bin/kill -s TERM $MAINPID
 Restart=always

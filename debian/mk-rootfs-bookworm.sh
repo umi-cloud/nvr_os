@@ -282,6 +282,8 @@ Name=en*
 
 [Network]
 DHCP=yes
+# 主口(千兆)允许 mDNS 局域网发现;与 08-usb-eth.network 的 MulticastDNS=no 配套
+MulticastDNS=yes
 
 [DHCPv4]
 RouteMetric=100
@@ -310,6 +312,8 @@ Driver=r8152 cdc_ether
 
 [Network]
 DHCP=yes
+# 副口(USB 百兆/相机专网)关闭 mDNS,避免向相机内网广播与重复应答
+MulticastDNS=no
 
 [DHCPv4]
 RouteMetric=2000
@@ -463,10 +467,12 @@ systemctl enable docker.socket 2>/dev/null || true
 # (无 SATA 板无 SMART 设备,起来即失败;SATA 板需要后台监控时现场 enable)
 systemctl disable smartd.service 2>/dev/null || true
 
-# 设备形态收敛:关掉对离线 NVR 无意义、还会写 eMMC/联网的周期任务与服务
+# 设备形态收敛:关掉对离线 NVR 无意义、还会写 eMMC/联网或拖慢启动的周期任务与基底残留服务
 #  apt-daily*:设备不在线升级;e2scrub*:只针对 LVM;dpkg-db-backup:每天备份 dpkg 库;
+#  networking.service:已全面切 systemd-networkd,/etc/network/interfaces 为空,ifupdown 白占 ~250ms;
+#  async.service:RK 桌面 lightdm 的 DRM modetest 脚本(S10atomic_commit.sh),无桌面 NVR 不需要,白占 ~130ms;
 #  adbd:USB 是 host 模式,adb gadget 永远起不来,只是白占 1.4 秒启动时间
-for u in apt-daily.timer apt-daily-upgrade.timer e2scrub_all.timer dpkg-db-backup.timer; do
+for u in apt-daily.timer apt-daily-upgrade.timer e2scrub_all.timer dpkg-db-backup.timer networking.service async.service; do
 	systemctl disable $u 2>/dev/null || true
 	systemctl mask $u 2>/dev/null || true
 done
