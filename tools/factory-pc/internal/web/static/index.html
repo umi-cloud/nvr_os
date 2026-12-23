@@ -32,9 +32,10 @@
   /* 状态横幅：产线最重要的信息，吸顶、带状态图标，进行中的状态轻微呼吸 */
   .banner {
     position:sticky; top:0; z-index:10;
-    padding:14px 24px; display:flex; justify-content:space-between; align-items:center; gap:24px;
+    padding:12px 20px; display:flex; justify-content:space-between; align-items:center; gap:16px; flex-wrap:wrap;
     box-shadow:0 1px 0 rgba(0,0,0,0.35), 0 6px 18px rgba(0,0,0,0.28);
   }
+  .banner > div:first-child { min-width:0; flex:1 1 auto; }
   .banner.blue { background:var(--banner-blue); }
   .banner.green { background:var(--banner-green); }
   .banner.red { background:var(--banner-red); }
@@ -53,7 +54,7 @@
   .banner-sub { font-size:14px; opacity:0.92; margin:4px 0 0 50px; }
   .banner-meta:empty { display:none; }
   .banner-meta {
-    text-align:right; font-size:13px; font-family:var(--mono); line-height:1.65; white-space:nowrap;
+    flex:none; text-align:right; font-size:13px; font-family:var(--mono); line-height:1.65; white-space:nowrap;
     background:rgba(0,0,0,0.2); border-radius:var(--radius); padding:6px 12px;
   }
 
@@ -78,6 +79,8 @@
   input:focus, select:focus { border-color:var(--primary); box-shadow:0 0 0 3px var(--info-bg); }
   #tokenInput { width:170px; }
   #opInput { width:92px; }
+  #dhcpNicSelect { width:min(380px, 100%); max-width:100%; }
+  #lblDhcp { max-width:190px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   input[type="checkbox"] { width:16px; height:16px; accent-color:var(--primary-strong); margin:0; }
 
   button {
@@ -148,6 +151,7 @@
   /* 表格：表头浅底，行左侧色条标出通过/失败 */
   table { width:100%; border-collapse:separate; border-spacing:0; font-size:13px; }
   th, td { padding:8px 10px; border-bottom:1px solid var(--border); text-align:left; vertical-align:middle; }
+  td { overflow-wrap:anywhere; }
   th { background:var(--surface-2); color:var(--text-3); font-weight:600; font-size:12px; white-space:nowrap; }
   th:first-child { border-top-left-radius:var(--radius-sm); }
   th:last-child { border-top-right-radius:var(--radius-sm); }
@@ -182,7 +186,7 @@
   .actions { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
   .hint { font-size:14px; color:var(--text-2); margin:0 0 12px; }
 
-  .msg { padding:10px 14px; border-radius:var(--radius); margin-top:10px; font-size:13px; font-weight:600; }
+  .msg { padding:10px 14px; border-radius:var(--radius); margin-top:10px; font-size:13px; font-weight:600; overflow-wrap:anywhere; }
   .msg.ok { background:var(--success-bg); border:1px solid rgba(34,197,94,0.5); color:#bbf7d0; }
   .msg.err { background:var(--danger-bg); border:1px solid rgba(239,68,68,0.55); color:#fecaca; }
 
@@ -239,26 +243,27 @@
     .grid > .station-card { order:-1; }
   }
 
-  /* 768 高的屏扣掉任务栏和标题栏约剩 688：压缩留白，让写号、结果提示和老化进度留在第一屏 */
+  /* 768 高的屏扣掉任务栏和标题栏约剩 688（含 125%–150% DPI）：压缩留白，让写号按钮、结果提示和老化进度稳居首屏 */
   @media (max-height:760px) {
-    .banner { padding:8px 20px; }
-    .banner-title { font-size:24px; gap:12px; }
-    .banner-title::before { width:30px; height:30px; font-size:17px; }
-    .banner-sub { font-size:13px; margin:2px 0 0 42px; }
-    .banner-meta { font-size:12px; line-height:1.55; padding:4px 10px; }
-    .wrap { margin:10px auto; padding-bottom:16px; gap:10px; }
-    .toolbar { padding-top:6px; padding-bottom:6px; }
+    .banner { padding:6px 16px; }
+    .banner-title { font-size:21px; gap:10px; }
+    .banner-title::before { width:28px; height:28px; font-size:16px; }
+    .banner-sub { font-size:13px; margin:2px 0 0 38px; }
+    .banner-meta { font-size:12px; line-height:1.5; padding:4px 10px; }
+    .wrap { margin:8px auto; padding:0 16px 14px; gap:8px; }
+    .toolbar { padding:6px 10px; gap:6px; }
     .card { padding:10px 14px; }
-    .card h2 { margin-bottom:8px; padding-bottom:7px; }
-    .card h2.sub { margin-top:10px; }
-    .hw-strip { padding:6px 14px; }
+    .card h2 { margin-bottom:8px; padding-bottom:6px; }
+    .card h2.sub { margin-top:8px; }
+    .hw-strip { padding:6px 12px; }
     th, td { padding-top:5px; padding-bottom:5px; }
-    .scan-box { height:46px; font-size:18px; }
-    .kv { margin:10px 0; padding:8px 14px; }
-    .kv .v { font-size:18px; }
-    .mode-tabs, .pool-box { margin-bottom:10px; }
-    .pool-box { padding:8px 12px; }
-    .hint { margin-bottom:8px; }
+    .scan-box { height:42px; font-size:17px; }
+    .btn-main { height:38px; padding:0 18px; font-size:14px; }
+    .kv { margin:8px 0; padding:8px 12px; }
+    .kv .v { font-size:17px; }
+    .mode-tabs, .pool-box { margin-bottom:8px; }
+    .pool-box { padding:8px 10px; }
+    .hint { margin-bottom:6px; }
     .prog-wrap { margin:6px 0 8px; }
   }
 </style>
@@ -278,21 +283,21 @@
   <div class="toolbar">
     <div class="group">
       <span class="dot-btn" title="产测签发令牌状态"><span id="dotToken" class="dot err"></span><span id="lblToken">令牌未设</span></span>
-      <button class="dot-btn" onclick="checkPKI(true)" title="点击重新检测平台网络"><span id="dotPki" class="dot"></span><span id="lblPki">平台检测中</span></button>
-      <button class="dot-btn" onclick="toggleDHCPPanel()" title="点击展开/收起直连网卡设置"><span id="dotDhcp" class="dot"></span><span id="lblDhcp">直连未开启</span></button>
+      <button id="btnPkiCheck" class="dot-btn" onclick="checkPKI(true)" title="点击重新检测平台网络"><span id="dotPki" class="dot"></span><span id="lblPki">平台检测中</span></button>
+      <button id="btnDhcpToggle" class="dot-btn" aria-expanded="false" onclick="toggleDHCPPanel()" title="点击展开/收起直连网卡设置"><span id="dotDhcp" class="dot"></span><span id="lblDhcp">直连未开启</span></button>
     </div>
     <span class="sep"></span>
     <div class="group">
       <label>令牌 <input id="tokenInput" type="password" placeholder="输入产测令牌"></label>
       <label>操作员 <input id="opInput" type="text" placeholder="工号/姓名"></label>
-      <button onclick="saveSession()">保存</button>
-      <button class="gray" onclick="refreshNow()">刷新</button>
+      <button id="btnSaveSession" onclick="saveSession()">保存</button>
+      <button id="btnRefreshNow" class="gray" onclick="refreshNow()">刷新</button>
     </div>
     <div class="right">
       <button id="btnSound" class="ghost" onclick="toggleSound()">提示音：开</button>
-      <button class="ghost" onclick="exportReport('json')">导出 JSON</button>
-      <button class="ghost" onclick="exportReport('txt')">导出 TXT</button>
-      <button class="ghost" onclick="copySummary()">复制摘要</button>
+      <button id="btnExportJson" class="ghost" onclick="exportReport('json')" disabled>导出 JSON</button>
+      <button id="btnExportTxt" class="ghost" onclick="exportReport('txt')" disabled>导出 TXT</button>
+      <button id="btnCopySummary" class="ghost" onclick="copySummary()" disabled>复制摘要</button>
       <button class="gray" onclick="shutdownApp()">退出</button>
     </div>
   </div>
@@ -308,7 +313,7 @@
     </h2>
     <div class="dhcp-row">
       <label>直连网卡
-        <select id="dhcpNicSelect" onchange="onDhcpNicChange()" style="min-width:300px;"></select>
+        <select id="dhcpNicSelect" onchange="onDhcpNicChange()"></select>
       </label>
       <button class="gray" onclick="loadDHCPNics()">刷新网卡</button>
       <button id="btnDhcpConnect" class="green" onclick="connectDHCP(false)">开启直连</button>
@@ -333,21 +338,26 @@
       <div class="dhcp-adv-grid">
         <label>指定主板 IP <input id="ipInput" type="text" placeholder="留空自动发现" style="width:140px"></label>
         <button class="ghost" onclick="saveSession()">应用目标 IP</button>
+        <button id="btnDhcpClearLeases" class="ghost" onclick="clearDHCPLeases()">清空租约</button>
       </div>
-      <table class="table-gap">
-        <thead><tr><th>分配 IP</th><th>MAC</th><th>主机名</th><th>到期时间</th></tr></thead>
-        <tbody id="dhcpLeaseBody"><tr><td colspan="4">暂无已分配设备</td></tr></tbody>
-      </table>
+      <div class="scroll-x">
+        <table class="table-gap">
+          <thead><tr><th>分配 IP</th><th>MAC</th><th>主机名</th><th>到期时间</th></tr></thead>
+          <tbody id="dhcpLeaseBody"><tr><td colspan="4">暂无已分配设备</td></tr></tbody>
+        </table>
+      </div>
     </details>
   </div>
 
   <!-- 多板监控概览（发现 >=2 台设备时自动显示，供老化架监控） -->
   <div id="rackCard" class="card" style="display:none;">
     <h2><span>多板监控</span><span id="rackCount" class="pill">0 台</span></h2>
-    <table>
-      <thead><tr><th>IP</th><th>SN</th><th>板型</th><th>阶段</th><th>老化进度</th><th>温度</th><th>状态</th></tr></thead>
-      <tbody id="rackBody"></tbody>
-    </table>
+    <div class="scroll-x">
+      <table>
+        <thead><tr><th>IP</th><th>SN</th><th>板型</th><th>阶段</th><th>老化进度</th><th>温度</th><th>状态</th></tr></thead>
+        <tbody id="rackBody"></tbody>
+      </table>
+    </div>
   </div>
 
   <!-- 硬件基础信息条 -->
@@ -360,10 +370,12 @@
         <span>硬件测试项</span>
         <span id="boardTag" class="pill">-</span>
       </h2>
-      <table>
-        <thead><tr><th style="width:56px">状态</th><th style="width:88px">项目</th><th style="width:52px">耗时</th><th>详情</th></tr></thead>
-        <tbody id="itemsBody"><tr><td colspan="4">暂无数据</td></tr></tbody>
-      </table>
+      <div class="scroll-x">
+        <table>
+          <thead><tr><th style="width:56px">状态</th><th style="width:88px">项目</th><th style="width:52px">耗时</th><th>详情</th></tr></thead>
+          <tbody id="itemsBody"><tr><td colspan="4">暂无数据</td></tr></tbody>
+        </table>
+      </div>
 
 
       <div id="qcFailBox" class="msg err" style="display:none;"></div>
@@ -390,8 +402,8 @@
           <div class="row">
             <input id="poolFileInput" type="file" accept=".csv,text/csv" style="display:none" onchange="onPoolFileSelected(event)">
             <button onclick="document.getElementById('poolFileInput').click()">导入 CSV 号池</button>
-            <button class="ghost" onclick="window.open('/api/pool/export?template=1','_blank')">下载模板</button>
-            <button id="btnPoolExport" class="ghost" onclick="window.open('/api/pool/export','_blank')" disabled>导出进度</button>
+            <button class="ghost" onclick="downloadFile('/api/pool/export?template=1','identity-pool-template.csv')">下载模板</button>
+            <button id="btnPoolExport" class="ghost" onclick="downloadFile('/api/pool/export','identity-pool.csv')" disabled>导出进度</button>
             <button id="btnPoolClear" class="gray" onclick="clearPool()" disabled>清空</button>
           </div>
           <div id="poolStatsLine" class="pool-stats">格式：sn,mac1,mac2</div>
@@ -429,7 +441,10 @@
 
       <div id="finishPanel" style="display:none;">
         <p class="hint">老化已通过，可执行出货收尾。</p>
-        <pre id="agingSummaryPre"></pre>
+        <details style="margin:0 0 12px;">
+          <summary>查看老化原始摘要</summary>
+          <pre id="agingSummaryPre"></pre>
+        </details>
         <label id="qcWrap" style="display:none;margin:12px 0;font-size:14px;">
           <input id="qcCheck" type="checkbox"> 已完成外观与功能复检
         </label>
@@ -445,10 +460,12 @@
         <h2 id="agingHead" class="sub"><span>老化状态</span><span id="agingBadge" class="pill">-</span></h2>
         <div id="agingStats" class="aging-stats"></div>
         <div class="prog-wrap"><div id="agingProg" class="prog-bar" style="width:0%">0%</div></div>
-        <table>
-          <thead><tr><th>负载</th><th>状态</th><th>轮次</th><th>说明</th></tr></thead>
-          <tbody id="agingLoadsBody"></tbody>
-        </table>
+        <div class="scroll-x">
+          <table id="agingLoadsTable">
+            <thead><tr><th>负载</th><th>状态</th><th>轮次</th><th>说明</th></tr></thead>
+            <tbody id="agingLoadsBody"></tbody>
+          </table>
+        </div>
         <pre id="agingFailPre" class="fail-log" style="display:none;"></pre>
       </div>
     </div>
@@ -461,14 +478,17 @@
         <span class="title">今日记录</span>
         <span id="todayPassPill" class="pill ok">通过 0</span>
         <span id="todayFailPill" class="pill">失败 0</span>
-        <span class="push">
-          <button class="ghost" onclick="event.preventDefault();window.open('/api/ledger/today','_blank')">下载今日台账</button>
+        <span class="push" style="display:flex;gap:8px;align-items:center;">
+          <button class="ghost" onclick="event.preventDefault();event.stopPropagation();openLogDir()">打开日志目录</button>
+          <button class="ghost" onclick="event.preventDefault();event.stopPropagation();downloadFile('/api/ledger/today','factory-log-today.csv')">下载今日台账</button>
         </span>
       </summary>
-      <table class="table-gap">
-        <thead><tr><th>时间</th><th>工位</th><th>SN</th><th>MAC1</th><th>结果</th><th>操作员</th></tr></thead>
-        <tbody id="todayBody"><tr><td colspan="6">今日暂无记录</td></tr></tbody>
-      </table>
+      <div class="scroll-x">
+        <table class="table-gap">
+          <thead><tr><th>时间</th><th>工位</th><th>SN</th><th>MAC1</th><th>结果</th><th>操作员</th></tr></thead>
+          <tbody id="todayBody"><tr><td colspan="6">今日暂无记录</td></tr></tbody>
+        </table>
+      </div>
     </details>
   </div>
 </div>
@@ -481,16 +501,31 @@ const LOAD_STATUS_LABELS = { running: "运行中", pass: "通过", fail: "失败
 const STATION_TITLES = { "pcba-pass": "写号确认", "aging": "老化监控", "aging-pass": "出货收尾", "shipped": "出货状态" };
 const AGING_STAGE_LABELS = { running: "老化中", pass: "老化通过", fail: "老化失败" };
 const STATUS_TONES = { running: "warn", pass: "ok", fail: "err" };
+const POOL_STATUS_LABELS = { pending: "待用", reserved: "已保留", used: "已用", skipped: "已跳过" };
+const STATION_LOG_LABELS = { pcba: "单板写号", "pcba-resign": "证书补签", finish: "出货收尾", aging: "老化" };
+const RESULT_LABELS = { PASS: "通过", OK: "通过", SUCCESS: "通过", FAIL: "失败" };
 let scan = { sn: "", m1: "", m2: "" };
 let activeNonce = "";
+let lastScanFocusKey = "";
+let scanQueue = Promise.resolve();
 let inputMode = "scan";
 let userChoseMode = false;
 let soundEnabled = true;
 let prefsInited = false;
+let sessionInputsInited = false;
+let sessionBusy = false;
+let refreshBusy = false;
+let poolOpBusy = false;
 let lastPassCueNonce = "";
 let dhcpNics = [];
 let dhcpInited = false;
 let dhcpBusy = false;
+let actionSubmitting = false;
+let pollFailCount = 0;
+let pollSeq = 0;
+let pollTimer = null;
+let pkiTimer = null;
+let lastServerOutcomeKey = "";
 let lastShownDhcpErr = "";
 let audioCtx = null;
 
@@ -540,7 +575,57 @@ async function api(path, opts) {
 }
 
 function esc(s) {
-  return String(s || "").replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  return String(s || "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+// WeakMap 缓存上次 DOM 内容：1.5s 轮询值未变化时跳过重绘，消除表格闪烁与丢点击
+const htmlCache = new WeakMap();
+const textCache = new WeakMap();
+function setHTMLIfChanged(el, html) {
+  if (!el || htmlCache.get(el) === html) return;
+  htmlCache.set(el, html);
+  el.innerHTML = html;
+}
+function setTextIfChanged(el, text) {
+  const val = String(text ?? "");
+  if (!el || textCache.get(el) === val) return;
+  textCache.set(el, val);
+  el.textContent = val;
+}
+
+async function downloadFile(url, fallbackName) {
+  try {
+    const r = await fetch(url);
+    if (!r.ok) {
+      let msg = "HTTP " + r.status;
+      try {
+        const j = await r.json();
+        if (j && j.error) msg = j.error;
+      } catch (_) {}
+      showOutcome("", "下载失败：" + msg);
+      return;
+    }
+    const cd = r.headers.get("Content-Disposition") || "";
+    let filename = fallbackName || "download";
+    const mStar = /filename\*\s*=\s*UTF-8''([^;\r\n]+)/i.exec(cd);
+    const mPlain = /filename\s*=\s*"?([^";\r\n]+)"?/i.exec(cd);
+    if (mStar && mStar[1]) {
+      try { filename = decodeURIComponent(mStar[1]); } catch (_) { filename = mStar[1]; }
+    } else if (mPlain && mPlain[1]) {
+      filename = mPlain[1].trim();
+    }
+    const blob = await r.blob();
+    const objURL = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = objURL;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(objURL), 1000);
+  } catch (err) {
+    showOutcome("", "下载失败：" + err.message);
+  }
 }
 
 function expectedPayload() {
@@ -579,7 +664,9 @@ function savePrefsPatch(patch) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch)
-  }).catch(() => {});
+  }).catch((err) => {
+    console.warn("保存界面偏好失败:", err);
+  });
 }
 
 function toggleSound() {
@@ -623,8 +710,9 @@ function renderPoolAndScan() {
     badge.className = "pill";
   }
 
+  const isBusy = actionSubmitting || !!(state && state.busy);
   document.getElementById("btnPoolExport").disabled = !pool.loaded;
-  document.getElementById("btnPoolClear").disabled = !pool.loaded || !!(state && state.busy);
+  document.getElementById("btnPoolClear").disabled = !pool.loaded || isBusy;
 
   const statsEl = document.getElementById("poolStatsLine");
   statsEl.textContent = pool.loaded
@@ -641,9 +729,9 @@ function renderPoolAndScan() {
 
   const prevList = pool.preview || [];
   document.getElementById("poolPreviewDet").style.display = (pool.loaded && prevList.length > 0) ? "" : "none";
-  document.getElementById("poolPreviewBody").innerHTML = prevList.map(e =>
-    `<tr><td>${e.index}</td><td><code>${esc(e.sn)}</code></td><td><code>${esc(e.mac1)}</code></td><td><code>${esc(e.mac2 || "-")}</code></td><td>${esc(e.status)}</td></tr>`
-  ).join("");
+  setHTMLIfChanged(document.getElementById("poolPreviewBody"), prevList.map(e =>
+    `<tr><td>${e.index}</td><td><code>${esc(e.sn)}</code></td><td><code>${esc(e.mac1)}</code></td><td><code>${esc(e.mac2 || "-")}</code></td><td>${esc(POOL_STATUS_LABELS[e.status] || e.status)}</td></tr>`
+  ).join(""));
 
   const next = (inputMode === "pool" && pool.loaded) ? pool.next_entry : null;
   if (inputMode === "pool") {
@@ -658,15 +746,17 @@ function renderPoolAndScan() {
   document.getElementById("vM2").style.display = need2 ? "" : "none";
 
   const readyIdentity = !!scan.sn && !!scan.m1 && (!need2 || !!scan.m2);
-  const canRetrySameSN = snap && snap.stage === "pcba" && snap.sn && snap.sn === scan.sn;
+  const canRetrySameSN = snap && snap.stage === "pcba" && snap.sn &&
+    snap.sn.toUpperCase() === (scan.sn || "").toUpperCase();
   const canProvision = snap && snap.connected && (snap.stage === "" || snap.stage === "pcba") &&
-    ((snap.result && snap.result.full_pass) || canRetrySameSN) && readyIdentity && !(state && state.busy);
+    ((snap.result && snap.result.full_pass) || canRetrySameSN) && readyIdentity && !isBusy;
   const btn = document.getElementById("btnProvision");
   btn.disabled = !canProvision;
   btn.textContent = inputMode === "pool" ? "确认写号并签发" : "写号并签发证书";
 
-  document.getElementById("btnPoolSkip").disabled = !next || !!(state && state.busy);
-  document.getElementById("btnPoolRelease").disabled = !next || next.status !== "reserved" || !!(state && state.busy);
+  document.getElementById("btnPoolSkip").disabled = !next || isBusy || poolOpBusy;
+  document.getElementById("btnPoolRelease").disabled = !next || next.status !== "reserved" || isBusy || poolOpBusy;
+  document.getElementById("btnPoolClear").disabled = !pool.loaded || isBusy || poolOpBusy;
 }
 
 function renderScan() { renderPoolAndScan(); }
@@ -674,7 +764,8 @@ function renderScan() { renderPoolAndScan(); }
 function clearScan() {
   scan = { sn: "", m1: "", m2: "" };
   renderScan();
-  document.getElementById("scanInput").focus();
+  const inp = document.getElementById("scanInput");
+  if (inp) inp.focus({ preventScroll: true });
 }
 
 function renderRack(boards, selectedIP) {
@@ -685,9 +776,9 @@ function renderRack(boards, selectedIP) {
   }
   card.style.display = "";
   document.getElementById("rackCount").textContent = boards.length + " 台在线";
-  document.getElementById("rackBody").innerHTML = boards.map(b => {
+  setHTMLIfChanged(document.getElementById("rackBody"), boards.map(b => {
     const ag = b.aging || {};
-    const prog = ag.target_s > 0 ? `${Math.floor(ag.elapsed_s/60)}/${Math.floor(ag.target_s/60)} min` : "-";
+    const prog = ag.target_s > 0 ? `${Math.floor((ag.elapsed_s || 0)/60)}/${Math.floor(ag.target_s/60)} 分钟` : "-";
     const temp = ag.max_temp_c > 0 ? `${ag.temp_c || (b.device && b.device.temp_c) || 0}°C / ${ag.max_temp_c}°C`
       : ((b.device && b.device.temp_c) ? `${b.device.temp_c}°C` : "-");
     let pill = '<span class="pill">待命</span>';
@@ -701,7 +792,15 @@ function renderRack(boards, selectedIP) {
       <td>${esc(b.ip)}</td><td>${esc(b.sn || "-")}</td>
       <td>${esc((b.profile && b.profile.board) || "-")}</td>
       <td>${esc(STAGE_LABELS[b.stage || ""] || b.stage)}</td><td>${prog}</td><td>${temp}</td><td>${pill}</td></tr>`;
-  }).join("");
+  }).join(""));
+}
+
+// 实板老化期间 vendor stage 为 pcba-pass，需综合 aging.status 与 aging_fail 判定是否处于老化视图
+function isAgingView(snap) {
+  if (!snap || !snap.connected) return false;
+  const ag = snap.aging || {};
+  return snap.stage === "aging" ||
+    (snap.stage === "pcba-pass" && (ag.status === "running" || ag.status === "fail" || !!snap.aging_fail));
 }
 
 // 老化结果以板端 aging.status 为准，aging_fail 有内容时也按失败处理
@@ -718,8 +817,8 @@ function renderAging(snap) {
   box.style.display = show ? "" : "none";
   if (!show) return;
 
-  // 老化阶段卡片标题已是「老化监控」+ 状态胶囊，子标题只在出货收尾等阶段作为分节出现
-  document.getElementById("agingHead").style.display = snap.stage === "aging" ? "none" : "";
+  // 老化视图卡片标题已是「老化监控」+ 状态胶囊，子标题只在出货收尾等阶段作为分节出现
+  document.getElementById("agingHead").style.display = isAgingView(snap) ? "none" : "";
   const status = agingStatus(snap);
   const badge = document.getElementById("agingBadge");
   badge.textContent = LOAD_STATUS_LABELS[status];
@@ -728,22 +827,27 @@ function renderAging(snap) {
   const elMin = Math.floor((ag.elapsed_s || 0) / 60);
   const tgtMin = Math.floor((ag.target_s || 0) / 60);
   const pct = ag.target_s > 0 ? Math.min(100, Math.round((ag.elapsed_s / ag.target_s) * 100)) : (ag.status === "pass" ? 100 : 0);
+  const curT = ag.temp_c || (snap.device && snap.device.temp_c) || 0;
   document.getElementById("agingStats").textContent =
-    `时长：${elMin} / ${tgtMin} 分钟  |  温度：${ag.temp_c || 0}°C（峰值 ${ag.max_temp_c || 0}°C）`;
+    `时长：${elMin} / ${tgtMin} 分钟  |  温度：${curT}°C（峰值 ${ag.max_temp_c || 0}°C）`;
   const bar = document.getElementById("agingProg");
   bar.style.width = pct + "%";
   bar.textContent = pct + "%";
   bar.className = "prog-bar " + (status === "running" ? "" : status);
 
   const loads = ag.loads || [];
-  document.getElementById("agingLoadsBody").innerHTML = loads.length
+  const failText = snap.aging_fail || ag.fail_reason || "";
+  const loadsTbl = document.getElementById("agingLoadsTable");
+  if (loadsTbl) {
+    loadsTbl.style.display = (loads.length === 0 && failText) ? "none" : "";
+  }
+  setHTMLIfChanged(document.getElementById("agingLoadsBody"), loads.length
     ? loads.map(l => `<tr class="${l.status === "fail" ? "fail" : "ok"}"><td>${esc(l.name)}</td><td>${esc(LOAD_STATUS_LABELS[l.status] || l.status)}</td><td>${l.rounds}</td><td>${esc(l.message)}</td></tr>`).join("")
-    : '<tr><td colspan="4">暂无负载明细</td></tr>';
+    : '<tr><td colspan="4">暂无负载明细</td></tr>');
 
   const failPre = document.getElementById("agingFailPre");
-  const failText = snap.aging_fail || ag.fail_reason || "";
   failPre.style.display = failText ? "" : "none";
-  failPre.textContent = failText;
+  setTextIfChanged(failPre, failText);
 }
 
 function renderToday(today) {
@@ -754,18 +858,21 @@ function renderToday(today) {
   failEl.className = "pill " + ((t.fail_count || 0) > 0 ? "err" : "");
 
   const rows = t.recent || [];
-  document.getElementById("todayBody").innerHTML = rows.length
+  setHTMLIfChanged(document.getElementById("todayBody"), rows.length
     ? rows.map(r => {
         const tm = r.timestamp_utc ? new Date(r.timestamp_utc).toLocaleTimeString() : "-";
-        const ok = ["PASS","OK","SUCCESS"].includes((r.result || "").toUpperCase());
+        const resKey = (r.result || "").toUpperCase();
+        const ok = ["PASS","OK","SUCCESS"].includes(resKey);
+        const stationTxt = STATION_LOG_LABELS[r.station] || r.station || "-";
+        const resTxt = RESULT_LABELS[resKey] || r.result || "-";
         return `<tr class="${ok ? "ok" : "fail"}">
-          <td>${esc(tm)}</td><td>${esc(r.station || "-")}</td>
+          <td>${esc(tm)}</td><td>${esc(stationTxt)}</td>
           <td><code>${esc(r.device_sn || "-")}</code></td>
           <td><code>${esc(r.mac1 || "-")}</code></td>
-          <td>${esc(r.result || "-")}${r.error_message ? " · " + esc(r.error_message) : ""}</td>
+          <td>${esc(resTxt)}${r.error_message ? " · " + esc(r.error_message) : ""}</td>
           <td>${esc(r.operator || "-")}</td></tr>`;
       }).join("")
-    : '<tr><td colspan="6">今日暂无记录</td></tr>';
+    : '<tr><td colspan="6">今日暂无记录</td></tr>');
 }
 
 function render() {
@@ -795,36 +902,47 @@ function render() {
   document.getElementById("dotToken").className = "dot " + (state.token_set ? "ok" : "err");
   document.getElementById("lblToken").textContent = state.token_set ? "令牌就绪" : "令牌未设";
 
-  if (!document.getElementById("opInput").value && state.operator) document.getElementById("opInput").value = state.operator;
-  if (!document.getElementById("ipInput").value && state.target_ip) document.getElementById("ipInput").value = state.target_ip;
+  if (!sessionInputsInited) {
+    sessionInputsInited = true;
+    const opEl = document.getElementById("opInput");
+    const ipEl = document.getElementById("ipInput");
+    if (opEl && document.activeElement !== opEl && state.operator) opEl.value = state.operator;
+    if (ipEl && document.activeElement !== ipEl && state.target_ip) ipEl.value = state.target_ip;
+  }
+
+  const canExport = !!snap.connected;
+  document.getElementById("btnExportJson").disabled = !canExport;
+  document.getElementById("btnExportTxt").disabled = !canExport;
+  document.getElementById("btnCopySummary").disabled = !canExport;
 
   renderRack(state.boards, state.selected_ip || snap.ip);
 
   const hw = document.getElementById("hwStrip");
   if (snap.connected) {
     hw.style.display = "";
-    hw.innerHTML = [
+    setHTMLIfChanged(hw, [
       `<span><b>板型</b>${esc(prof.board || "-")}</span>`,
       `<span><b>固件</b>${esc(dev.fw_version || "-")}</span>`,
       `<span><b>温度</b>${dev.temp_c || 0}°C</span>`,
       `<span><b>内存</b>${dev.mem_total_mb || 0} MB</span>`,
       `<span><b>MAC</b>${esc((dev.macs || []).join(", ") || "-")}</span>`
-    ].join("");
+    ].join(""));
   } else {
     hw.style.display = "none";
   }
 
   document.getElementById("boardTag").textContent = prof.board || "未连接";
   const stageTag = document.getElementById("stageTag");
-  if (snap.connected && snap.stage === "aging") {
+  if (isAgingView(snap)) {
     const status = agingStatus(snap);
     stageTag.textContent = AGING_STAGE_LABELS[status];
     stageTag.className = "pill " + STATUS_TONES[status];
+    document.getElementById("stationTitle").textContent = "老化监控";
   } else {
     stageTag.textContent = snap.connected ? (STAGE_LABELS[snap.stage] || snap.stage) : "-";
     stageTag.className = "pill";
+    document.getElementById("stationTitle").textContent = (snap.connected && STATION_TITLES[snap.stage]) || "写号与发证";
   }
-  document.getElementById("stationTitle").textContent = (snap.connected && STATION_TITLES[snap.stage]) || "写号与发证";
 
   const meta = snap.connected
     ? `IP: ${esc(snap.ip)}<br>SN: ${esc(snap.sn || "-")}`
@@ -845,9 +963,9 @@ function render() {
     const ag = snap.aging || {};
     setBanner("green", "老化通过 — 可出货收尾", `时长 ${Math.floor((ag.elapsed_s||0)/60)} 分钟 · 峰值 ${ag.max_temp_c||0}°C`, meta);
     document.getElementById("finishPanel").style.display = "";
-    document.getElementById("agingSummaryPre").textContent = snap.aging_summary || JSON.stringify(ag, null, 2);
+    setTextIfChanged(document.getElementById("agingSummaryPre"), snap.aging_summary || JSON.stringify(ag, null, 2));
     document.getElementById("qcWrap").style.display = prof.os_family === "ipc-os" ? "block" : "none";
-    document.getElementById("btnFinish").disabled = !!state.busy;
+    document.getElementById("btnFinish").disabled = actionSubmitting || !!state.busy;
   } else if (snap.stage === "aging") {
     const ag = snap.aging || {};
     const failed = ag.status === "fail" || !!snap.aging_fail;
@@ -870,11 +988,12 @@ function render() {
       ci.className = "msg " + (snap.cert_verified ? "ok" : "err");
       ci.textContent = snap.cert_note || (snap.cert_verified ? "证书正常" : "证书缺失或未通过校验");
       document.getElementById("btnResign").style.display = snap.cert_verified ? "none" : "";
-      document.getElementById("btnResign").disabled = !!state.busy;
+      document.getElementById("btnResign").disabled = actionSubmitting || !!state.busy;
     }
   } else {
     document.getElementById("pcbaPanel").style.display = "";
     const res = snap.result || {};
+    const canRetryResign = snap.stage === "pcba" && !!snap.sn;
     if (res.full_pass) {
       if (curNonce && curNonce !== lastPassCueNonce) {
         lastPassCueNonce = curNonce;
@@ -884,28 +1003,45 @@ function render() {
         setBanner("green", "测试全部通过 — 请确认写号", "核对下方预填号码后按回车或点击确认", meta);
       } else {
         setBanner("green", "测试全部通过 — 请扫码写号", "直接扫描主板 SN / MAC 二维码", meta);
-        const inp = document.getElementById("scanInput");
-        const ae = document.activeElement;
-        const inDhcp = ae && ae.closest && ae.closest("#dhcpPanel");
-        if (!inDhcp && !["tokenInput","opInput","ipInput"].includes(ae && ae.id)) inp.focus();
       }
     } else if (res.status === "FAIL") {
-      setBanner("red", "测试失败 — 请送修", "失败项：" + (res.failed || []).join(", "), meta);
-    } else if (snap.stage === "pcba" && snap.sn) {
+      const failedList = (res.failed && res.failed.length)
+        ? res.failed
+        : (res.items || []).filter(it => !it.pass && !it.skip).map(it => it.item);
+      setBanner("red", "测试失败 — 请送修", "失败项：" + (failedList.join(", ") || "见左侧明细"), meta);
+    } else if (res.status === "PASS" && !res.full_pass) {
+      setBanner("amber", "存在跳过项 — 禁止写号", "当前存在跳过测试项（非完整 PASS），请核查配置并重新完整测试", meta);
+    } else if (canRetryResign) {
       setBanner("amber", "已写 SN 待补签 — 请重扫同 SN", `当前 SN ${snap.sn}`, meta);
     } else {
       setBanner("blue", "单板测试中...", "全部通过后自动解锁扫码", meta);
     }
+
+    // 仅在首次进入可扫码态（full_pass 或待补签重扫边沿）聚焦一次，避免 1.5s 轮询持续抢焦点
+    const scanFocusKey = (inputMode === "scan" && (res.full_pass || canRetryResign))
+      ? `${curNonce}|${res.full_pass ? 1 : 0}|${canRetryResign ? 1 : 0}`
+      : "";
+    if (scanFocusKey && scanFocusKey !== lastScanFocusKey) {
+      lastScanFocusKey = scanFocusKey;
+      const inp = document.getElementById("scanInput");
+      const ae = document.activeElement;
+      const inDhcp = ae && ae.closest && ae.closest("#dhcpPanel");
+      if (inp && !inDhcp && !["tokenInput","opInput","ipInput"].includes(ae && ae.id)) {
+        inp.focus({ preventScroll: true });
+      }
+    } else if (!scanFocusKey) {
+      lastScanFocusKey = "";
+    }
   }
 
   const items = (snap.result && snap.result.items) || [];
-  document.getElementById("itemsBody").innerHTML = items.length
+  setHTMLIfChanged(document.getElementById("itemsBody"), items.length
     ? items.map(it => {
         const cls = it.skip ? "" : (it.pass ? "ok" : "fail");
         const st = it.skip ? "跳过" : (it.pass ? "通过" : "失败");
         return `<tr class="${cls}"><td>${st}</td><td>${esc(it.item)}</td><td>${it.sec}s</td><td>${esc(it.msg)}</td></tr>`;
       }).join("")
-    : '<tr><td colspan="4">暂无测试数据</td></tr>';
+    : '<tr><td colspan="4">暂无测试数据</td></tr>');
 
   renderAging(snap);
 
@@ -915,77 +1051,104 @@ function render() {
 
   const logDet = document.getElementById("logDetails");
   logDet.style.display = snap.recent_log ? "" : "none";
-  document.getElementById("recentLogPre").textContent = snap.recent_log || "";
+  setTextIfChanged(document.getElementById("recentLogPre"), snap.recent_log || "");
 
-  showOutcome(state.last_message, state.last_error);
+  const outcomeKey = (state.last_message || "") + "\u0000" + (state.last_error || "");
+  if (!actionSubmitting && outcomeKey !== lastServerOutcomeKey) {
+    lastServerOutcomeKey = outcomeKey;
+    showOutcome(state.last_message, state.last_error);
+  }
   renderDHCP(state.dhcp);
   renderToday(state.today);
   renderScan();
 }
 
-document.getElementById("scanInput").addEventListener("keydown", async (e) => {
+document.getElementById("scanInput").addEventListener("keydown", (e) => {
   if (e.key !== "Enter") return;
   e.preventDefault();
   const inp = e.target;
   const raw = inp.value.trim();
   inp.value = "";
   if (!raw) return;
-  try {
-    const parsed = await api("/api/parse-barcode", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ raw })
-    });
-    if (parsed.duplicate) {
-      // 重号一旦写进主板只能返修，这里直接拦截、不给确认重刷的出口
-      scan = { sn: "", m1: "", m2: "" };
-      renderScan();
-      playTone("err");
-      showOutcome("", `已拦截重号：${parsed.duplicate_reason}`);
-      return;
-    }
-    const need2 = !(state && state.snapshot && state.snapshot.profile && state.snapshot.profile.mac_count === 1);
-    if (parsed.sn) {
-      scan.sn = parsed.sn; scan.m1 = ""; scan.m2 = "";
-    } else if (!scan.sn) {
-      playTone("err");
-      showOutcome("", "请先扫 16 位 SN，再扫 MAC");
-      return;
-    }
-    for (const m of (parsed.macs || [])) {
-      if (!scan.m1) scan.m1 = m;
-      else if (need2 && !scan.m2) scan.m2 = m;
-      else {
+  // 串行化扫码解析队列，防止扫码枪 5~20ms 连发 SN\nMAC1\n 时异步响应乱序
+  scanQueue = scanQueue.then(async () => {
+    try {
+      const parsed = await api("/api/parse-barcode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ raw })
+      });
+      if (parsed.duplicate) {
+        // 重号一旦写进主板只能返修，这里直接拦截、不给确认重刷的出口
         scan = { sn: "", m1: "", m2: "" };
-        playTone("err");
-        showOutcome("", "扫入过多 MAC，已清空，请重新扫码");
         renderScan();
+        playTone("err");
+        showOutcome("", `已拦截重号：${parsed.duplicate_reason}`);
         return;
       }
+      const need2 = !(state && state.snapshot && state.snapshot.profile && state.snapshot.profile.mac_count === 1);
+      if (parsed.sn) {
+        scan.sn = parsed.sn; scan.m1 = ""; scan.m2 = "";
+      } else if (!scan.sn) {
+        playTone("err");
+        showOutcome("", "请先扫 16 位 SN，再扫 MAC");
+        return;
+      }
+      for (const m of (parsed.macs || [])) {
+        if (!scan.m1) scan.m1 = m;
+        else if (need2 && !scan.m2) scan.m2 = m;
+        else {
+          scan = { sn: "", m1: "", m2: "" };
+          playTone("err");
+          showOutcome("", "扫入过多 MAC，已清空，请重新扫码");
+          renderScan();
+          return;
+        }
+      }
+      renderScan();
+      if (!document.getElementById("btnProvision").disabled) await submitProvision();
+    } catch (err) {
+      playTone("err");
+      showOutcome("", err.message);
     }
-    renderScan();
-    if (!document.getElementById("btnProvision").disabled) await submitProvision();
-  } catch (err) {
-    playTone("err");
-    showOutcome("", err.message);
-  }
+  });
 });
 
 async function selectBoard(ip) {
-  await api("/api/select", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ ip }) });
-  await poll();
+  try {
+    await api("/api/select", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ ip }) });
+    await poll();
+  } catch (err) {
+    showOutcome("", "切换主板失败：" + err.message);
+  }
 }
 
 function exportReport(fmt) {
-  const ip = (state && state.snapshot && state.snapshot.ip) || "";
-  window.open(`/api/report?format=${encodeURIComponent(fmt)}&ip=${encodeURIComponent(ip)}`, "_blank");
+  const snap = (state && state.snapshot) || {};
+  if (!snap.connected || !snap.ip) {
+    showOutcome("", "当前无在线主板，无法导出报告");
+    return;
+  }
+  const safeSN = (snap.sn || snap.ip || "board").replace(/[^0-9A-Za-z._-]/g, "_");
+  downloadFile(`/api/report?format=${encodeURIComponent(fmt)}&ip=${encodeURIComponent(snap.ip)}`, `factory-report-${safeSN}.${fmt}`);
 }
 
 async function copySummary() {
   try {
-    const ip = (state && state.snapshot && state.snapshot.ip) || "";
-    const r = await fetch(`/api/report?format=txt&ip=${encodeURIComponent(ip)}`);
-    if (!r.ok) throw new Error("当前无在线主板");
+    const snap = (state && state.snapshot) || {};
+    if (!snap.connected || !snap.ip) {
+      showOutcome("", "当前无在线主板，无法复制摘要");
+      return;
+    }
+    const r = await fetch(`/api/report?format=txt&ip=${encodeURIComponent(snap.ip)}`);
+    if (!r.ok) {
+      let msg = "HTTP " + r.status;
+      try {
+        const j = await r.json();
+        if (j && j.error) msg = j.error;
+      } catch (_) {}
+      throw new Error(msg);
+    }
     await navigator.clipboard.writeText(await r.text());
     showOutcome("已复制单板摘要", "");
   } catch (err) {
@@ -994,23 +1157,58 @@ async function copySummary() {
 }
 
 async function saveSession() {
-  const payload = {
-    operator: document.getElementById("opInput").value,
-    target_ip: document.getElementById("ipInput").value
-  };
-  const tok = document.getElementById("tokenInput").value;
-  if (tok) payload.factory_token = tok;
-  await api("/api/session", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(payload) });
-  document.getElementById("tokenInput").value = "";
-  showOutcome("配置已保存", "");
-  await refreshNow();
+  if (sessionBusy) return;
+  sessionBusy = true;
+  const btn = document.getElementById("btnSaveSession");
+  if (btn) btn.disabled = true;
+  try {
+    const payload = {
+      operator: document.getElementById("opInput").value,
+      target_ip: document.getElementById("ipInput").value
+    };
+    const tok = document.getElementById("tokenInput").value;
+    if (tok) payload.factory_token = tok;
+    await api("/api/session", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(payload) });
+    document.getElementById("tokenInput").value = "";
+    showOutcome("配置已保存", "");
+    await refreshNow();
+  } catch (err) {
+    showOutcome("", "保存配置失败：" + err.message);
+  } finally {
+    sessionBusy = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+function setActionButtonsBusy(busy) {
+  actionSubmitting = busy;
+  const scanInp = document.getElementById("scanInput");
+  if (scanInp) scanInp.disabled = busy;
+  for (const id of ["btnProvision", "btnResign", "btnFinish"]) {
+    const el = document.getElementById(id);
+    if (el && busy) el.disabled = true;
+  }
+}
+
+function handleReconcileOutcome(resp) {
+  if (resp && resp.needs_reconcile) {
+    playTone("err");
+    const detail = resp.warning || resp.ledger_error || resp.pool_error || "板端操作已完成，但本地台账或号池写盘失败，请立即人工核对！";
+    showOutcome("", detail);
+    alert("注意：需要人工核对台账/号池\n\n" + detail);
+    return true;
+  }
+  playTone("ok");
+  return false;
 }
 
 async function submitProvision() {
+  if (actionSubmitting) return;
+  setActionButtonsBusy(true);
   showOutcome("正在写号并签发证书...", "");
   try {
     const need2 = !(state && state.snapshot && state.snapshot.profile && state.snapshot.profile.mac_count === 1);
-    await api("/api/provision", {
+    const resp = await api("/api/provision", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1021,12 +1219,15 @@ async function submitProvision() {
         from_pool: inputMode === "pool"
       })
     });
-    playTone("ok");
+    handleReconcileOutcome(resp);
+    lastServerOutcomeKey = "";
     resetPendingInputs();
   } catch (err) {
     playTone("err");
-    if (err.status === 409) resetPendingInputs();
+    if (err.status === 409 && err.code !== "busy") resetPendingInputs();
     showOutcome("", err.message);
+  } finally {
+    setActionButtonsBusy(false);
   }
   await poll();
 }
@@ -1035,7 +1236,9 @@ async function onPoolFileSelected(evt) {
   const input = evt.target;
   const file = input.files && input.files[0];
   input.value = "";
-  if (!file) return;
+  if (!file || poolOpBusy) return;
+  poolOpBusy = true;
+  renderPoolAndScan();
   try {
     await api("/api/pool/import", {
       method: "POST",
@@ -1046,40 +1249,71 @@ async function onPoolFileSelected(evt) {
     await poll();
   } catch (err) {
     showOutcome("", "导入失败：" + err.message);
+  } finally {
+    poolOpBusy = false;
+    renderPoolAndScan();
   }
 }
 
 async function skipPoolEntry() {
-  if (!scan.sn) return;
+  if (!scan.sn || poolOpBusy) return;
   const reason = prompt(`确认跳过号码 ${scan.sn}？`, "人工跳过");
   if (reason === null) return;
+  poolOpBusy = true;
+  renderPoolAndScan();
   try {
     await api("/api/pool/skip", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ sn: scan.sn, reason }) });
     await poll();
   } catch (err) { showOutcome("", err.message); }
+  finally {
+    poolOpBusy = false;
+    renderPoolAndScan();
+  }
 }
 
 async function releasePoolEntry() {
-  if (!scan.sn) return;
+  if (!scan.sn || poolOpBusy) return;
   if (!confirm(`确认释放保留号码 ${scan.sn}？`)) return;
+  poolOpBusy = true;
+  renderPoolAndScan();
   try {
     await api("/api/pool/release", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ sn: scan.sn }) });
     await poll();
   } catch (err) { showOutcome("", err.message); }
+  finally {
+    poolOpBusy = false;
+    renderPoolAndScan();
+  }
 }
 
 async function clearPool() {
+  if (poolOpBusy) return;
   if (!confirm("确认清空当前号池？")) return;
+  poolOpBusy = true;
+  renderPoolAndScan();
   try {
     await api("/api/pool/clear", { method: "POST" });
     await poll();
   } catch (err) { showOutcome("", err.message); }
+  finally {
+    poolOpBusy = false;
+    renderPoolAndScan();
+  }
 }
 
 document.addEventListener("keydown", async (e) => {
+  if (e.key === "Escape") {
+    const p = document.getElementById("dhcpPanel");
+    if (p && p.style.display !== "none") {
+      toggleDHCPPanel(false);
+    }
+    return;
+  }
   if (e.key !== "Enter" || inputMode !== "pool") return;
-  const tag = (document.activeElement && document.activeElement.tagName || "").toUpperCase();
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+  if (document.activeElement && document.activeElement.closest &&
+      document.activeElement.closest("input,textarea,select,button,summary,a,#dhcpPanel")) {
+    return;
+  }
   const btn = document.getElementById("btnProvision");
   if (btn && !btn.disabled && document.getElementById("pcbaPanel").style.display !== "none") {
     e.preventDefault();
@@ -1088,45 +1322,72 @@ document.addEventListener("keydown", async (e) => {
 });
 
 async function submitResign() {
+  if (actionSubmitting) return;
+  setActionButtonsBusy(true);
   showOutcome("正在补签证书...", "");
   try {
-    await api("/api/resign", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(expectedPayload()) });
-    playTone("ok");
+    const resp = await api("/api/resign", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(expectedPayload()) });
+    handleReconcileOutcome(resp);
+    lastServerOutcomeKey = "";
   } catch (err) {
     playTone("err");
-    if (err.status === 409) resetPendingInputs();
+    if (err.status === 409 && err.code !== "busy") resetPendingInputs();
     showOutcome("", err.message);
+  } finally {
+    setActionButtonsBusy(false);
   }
   await poll();
 }
 
 async function submitFinish() {
+  if (actionSubmitting) return;
+  setActionButtonsBusy(true);
   showOutcome("正在执行出货收尾...", "");
   try {
-    await api("/api/finish", {
+    const resp = await api("/api/finish", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...expectedPayload(), qc_confirmed: document.getElementById("qcCheck").checked })
     });
-    playTone("ok");
+    handleReconcileOutcome(resp);
+    lastServerOutcomeKey = "";
     resetPendingInputs();
   } catch (err) {
     playTone("err");
-    if (err.status === 409) resetPendingInputs();
+    if (err.status === 409 && err.code !== "busy") resetPendingInputs();
     showOutcome("", err.message);
+  } finally {
+    setActionButtonsBusy(false);
   }
   await poll();
 }
 
 async function refreshNow() {
-  state = await api("/api/refresh");
-  render();
+  if (refreshBusy) return;
+  refreshBusy = true;
+  const btn = document.getElementById("btnRefreshNow");
+  if (btn) btn.disabled = true;
+  const seq = ++pollSeq;
+  try {
+    const next = await api("/api/refresh");
+    if (seq !== pollSeq) return;
+    state = next;
+    render();
+  } catch (err) {
+    showOutcome("", "刷新失败：" + err.message);
+  } finally {
+    refreshBusy = false;
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function shutdownApp() {
   if (!confirm("确认退出产测工装？")) return;
   try {
     await api("/api/shutdown", { method: "POST" });
+    ++pollSeq;
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    if (pkiTimer) { clearInterval(pkiTimer); pkiTimer = null; }
     setBanner("blue", "工装已退出", "可直接关闭此窗口", "");
     setTimeout(() => { window.close(); }, 120);
   } catch (err) {
@@ -1137,19 +1398,23 @@ async function shutdownApp() {
 async function checkPKI(manual) {
   const dot = document.getElementById("dotPki");
   const lbl = document.getElementById("lblPki");
+  const btn = document.getElementById("btnPkiCheck");
   if (manual) lbl.textContent = "检测中...";
   try {
     const res = await api("/api/pki-check");
     if (res.ok) {
       dot.className = "dot ok";
       lbl.textContent = `平台正常 (${res.latency_ms}ms)`;
+      if (btn) btn.title = `平台连通正常（延迟 ${res.latency_ms}ms），点击重新检测`;
     } else {
       dot.className = "dot err";
       lbl.textContent = "平台不通";
+      if (btn) btn.title = "平台检测失败：" + (res.error || "不可达");
     }
-  } catch (_) {
+  } catch (err) {
     dot.className = "dot err";
     lbl.textContent = "平台不通";
+    if (btn) btn.title = "平台检测失败：" + (err && err.message ? err.message : "网络异常");
   }
 }
 
@@ -1158,6 +1423,8 @@ function toggleDHCPPanel(forceOpen) {
   const p = document.getElementById("dhcpPanel");
   const open = typeof forceOpen === "boolean" ? forceOpen : (p.style.display === "none");
   p.style.display = open ? "" : "none";
+  const btn = document.getElementById("btnDhcpToggle");
+  if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
   if (open) loadDHCPNics();
 }
 
@@ -1243,6 +1510,10 @@ function renderDHCP(dhcp) {
   document.getElementById("btnDhcpConnect").disabled = running || dhcpBusy;
   document.getElementById("btnDhcpStop").disabled = !running || dhcpBusy;
   document.getElementById("btnDhcpSetupOnly").disabled = running || dhcpBusy;
+  const btnClearLeases = document.getElementById("btnDhcpClearLeases");
+  if (btnClearLeases) {
+    btnClearLeases.disabled = !running || leases.length === 0 || dhcpBusy || !!(state && state.busy);
+  }
 
   if (!dhcpInited) {
     const src = (d.server_ip ? d : (state && state.prefs && state.prefs.dhcp)) || {};
@@ -1257,12 +1528,12 @@ function renderDHCP(dhcp) {
   }
 
   document.getElementById("dhcpLeaseCount").textContent = String(leases.length);
-  document.getElementById("dhcpLeaseBody").innerHTML = leases.length
+  setHTMLIfChanged(document.getElementById("dhcpLeaseBody"), leases.length
     ? leases.map(l => {
         const exp = l.expires_at ? new Date(l.expires_at).toLocaleTimeString() : "-";
         return `<tr><td><code>${esc(l.ip)}</code></td><td><code>${esc(l.mac)}</code></td><td>${esc(l.hostname || "-")}</td><td>${esc(exp)}</td></tr>`;
       }).join("")
-    : '<tr><td colspan="4">暂无已分配设备</td></tr>';
+    : '<tr><td colspan="4">暂无已分配设备</td></tr>');
 }
 
 function dhcpFormPayload(force) {
@@ -1285,9 +1556,14 @@ function saveAutoStartPref() {
 function setDhcpButtonsBusy(busy) {
   dhcpBusy = busy;
   const running = !!(state && state.dhcp && state.dhcp.running);
+  const leases = (state && state.dhcp && state.dhcp.leases) || [];
   document.getElementById("btnDhcpConnect").disabled = running || busy;
   document.getElementById("btnDhcpStop").disabled = !running || busy;
   document.getElementById("btnDhcpSetupOnly").disabled = running || busy;
+  const btnClearLeases = document.getElementById("btnDhcpClearLeases");
+  if (btnClearLeases) {
+    btnClearLeases.disabled = !running || leases.length === 0 || busy || !!(state && state.busy);
+  }
 }
 
 async function connectDHCP(force) {
@@ -1383,17 +1659,63 @@ async function stopDHCP() {
   }
 }
 
-async function poll() {
+async function clearDHCPLeases() {
+  if (dhcpBusy || (state && state.busy)) return;
+  if (!confirm("确认清空当前 DHCP 租约列表？清空后在线主板可能重新获取 IP。")) return;
+  setDhcpButtonsBusy(true);
   try {
-    state = await api("/api/state");
-    render();
-  } catch (_) {}
+    await api("/api/dhcp/clear-leases", { method: "POST" });
+    showDhcpMsg("已清空当前 DHCP 租约列表", "");
+    await poll();
+  } catch (err) {
+    showDhcpMsg("", "清空租约失败：" + err.message);
+  } finally {
+    setDhcpButtonsBusy(false);
+  }
 }
+
+async function poll() {
+  const seq = ++pollSeq;
+  try {
+    const next = await api("/api/state");
+    if (seq !== pollSeq) return;
+    state = next;
+    pollFailCount = 0;
+    render();
+  } catch (_) {
+    if (seq !== pollSeq) return;
+    pollFailCount++;
+    if (pollFailCount >= 3) {
+      setBanner("red", "本地服务已断开", "工装后台已退出或网络中断，请重新打开 UMI 产线工具", "");
+    }
+  }
+}
+
+async function openLogDir() {
+  try {
+    await api("/api/open-log-dir", { method: "POST" });
+  } catch (err) {
+    showOutcome("", "打开日志目录失败：" + err.message);
+  }
+}
+
+window.addEventListener("beforeunload", (e) => {
+  if (actionSubmitting || (state && state.busy)) {
+    e.preventDefault();
+    e.returnValue = "";
+  }
+});
+
+window.addEventListener("pagehide", () => {
+  try {
+    navigator.sendBeacon("/api/ui-closed", "{}");
+  } catch (_) {}
+});
 
 poll();
 checkPKI(false);
-setInterval(poll, 1500);
-setInterval(() => checkPKI(false), 30000);
+pollTimer = setInterval(poll, 1500);
+pkiTimer = setInterval(() => checkPKI(false), 30000);
 </script>
 </body>
 </html>

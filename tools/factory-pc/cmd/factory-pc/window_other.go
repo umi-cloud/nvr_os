@@ -3,8 +3,11 @@
 package main
 
 import (
+	"fmt"
 	"log"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 )
 
@@ -31,7 +34,9 @@ func openDefaultBrowser(url string) {
 	}
 	if err := cmd.Start(); err != nil {
 		log.Printf("打开默认浏览器失败: %v", err)
+		return
 	}
+	go func() { _ = cmd.Wait() }()
 }
 
 func showErrorDialog(title, message string) {
@@ -40,4 +45,29 @@ func showErrorDialog(title, message string) {
 
 func showInfoDialog(title, message string) {
 	log.Printf("[INFO] %s: %s", title, message)
+}
+
+func focusExistingWindow(_ string) bool {
+	return false
+}
+
+func openDirectoryInExplorer(dir string) error {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return fmt.Errorf("解析目录路径失败: %w", err)
+	}
+	if err := os.MkdirAll(abs, 0o755); err != nil {
+		return fmt.Errorf("创建日志目录失败: %w", err)
+	}
+	var cmd *exec.Cmd
+	if runtime.GOOS == "darwin" {
+		cmd = exec.Command("open", abs)
+	} else {
+		cmd = exec.Command("xdg-open", abs)
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }

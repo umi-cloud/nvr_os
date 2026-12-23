@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -529,6 +531,87 @@ func TestFaviconStaticAssetsServed200(t *testing.T) {
 	}
 }
 
+func TestUIClosedGracePeriodAndRefreshCancel(t *testing.T) {
+	shutCh := make(chan struct{}, 1)
+	srv := NewServer(config.Default(), &workflow.Engine{})
+	srv.uiCloseGrace = 80 * time.Millisecond
+	srv.OnShutdown = func() {
+		select {
+		case shutCh <- struct{}{}:
+		default:
+		}
+	}
+	h := srv.Handler()
+
+	// 1. 模拟 F5 刷新：/api/ui-closed 后紧接着 /api/state，宽限计时器必须取消、不退出
+	rrClose := httptest.NewRecorder()
+	h.ServeHTTP(rrClose, httptest.NewRequest(http.MethodPost, "/api/ui-closed", strings.NewReader("{}")))
+	if rrClose.Code != http.StatusOK {
+		t.Fatalf("ui-closed code=%d", rrClose.Code)
+	}
+	rrState := httptest.NewRecorder()
+	h.ServeHTTP(rrState, httptest.NewRequest(http.MethodGet, "/api/state", nil))
+	if rrState.Code != http.StatusOK {
+		t.Fatalf("state code=%d", rrState.Code)
+	}
+	select {
+	case <-shutCh:
+		t.Fatal("F5 refresh (/api/state) should cancel pending ui-closed shutdown")
+	case <-time.After(140 * time.Millisecond):
+	}
+
+	// 2. 模拟写号期间强行关窗：busy 期间不得中断，busy 结束后顺延自动退出
+	srv.mu.Lock()
+	srv.busy = true
+	srv.mu.Unlock()
+	rrBusyClose := httptest.NewRecorder()
+	h.ServeHTTP(rrBusyClose, httptest.NewRequest(http.MethodPost, "/api/ui-closed", strings.NewReader("{}")))
+	if rrBusyClose.Code != http.StatusOK {
+		t.Fatalf("ui-closed busy code=%d", rrBusyClose.Code)
+	}
+	select {
+	case <-shutCh:
+		t.Fatal("must not shutdown while busy=true")
+	case <-time.After(140 * time.Millisecond):
+	}
+	srv.mu.Lock()
+	srv.busy = false
+	srv.mu.Unlock()
+	select {
+	case <-shutCh:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected deferred OnShutdown after busy transitions to false")
+	}
+
+	// 3. 模拟空闲态真正关窗：/api/ui-closed 后无新请求，宽限到期自动触发 OnShutdown
+	rrClose2 := httptest.NewRecorder()
+	h.ServeHTTP(rrClose2, httptest.NewRequest(http.MethodPost, "/api/ui-closed", strings.NewReader("{}")))
+	if rrClose2.Code != http.StatusOK {
+		t.Fatalf("ui-closed 2 code=%d", rrClose2.Code)
+	}
+	select {
+	case <-shutCh:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected OnShutdown after ui-closed grace period")
+	}
+}
+
+func TestHandleOpenLogDir(t *testing.T) {
+	cfg := config.Default()
+	cfg.LogDir = t.TempDir()
+	srv := NewServer(cfg, &workflow.Engine{})
+	var opened string
+	srv.OnOpenLogDir = func(dir string) error {
+		opened = dir
+		return nil
+	}
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/open-log-dir", nil))
+	if rr.Code != http.StatusOK || opened != cfg.LogDir {
+		t.Fatalf("open-log-dir failed: code=%d opened=%q want=%q body=%s", rr.Code, opened, cfg.LogDir, rr.Body.String())
+	}
+}
+
 func TestScanModeBlocksUsedSNBeforeTouchingBoard(t *testing.T) {
 	dir := t.TempDir()
 	lw := &ledger.Writer{Dir: dir, Location: time.UTC, Now: func() time.Time { return time.Date(2026, 12, 10, 3, 0, 0, 0, time.UTC) }}
@@ -606,5 +689,208 @@ func TestScanModeBlocksUsedSNBeforeTouchingBoard(t *testing.T) {
 	h.ServeHTTP(rrRetry, httptest.NewRequest(http.MethodPost, "/api/parse-barcode", strings.NewReader(`{"raw":"UMI0000000000202"}`)))
 	if strings.Contains(rrRetry.Body.String(), `"duplicate":true`) {
 		t.Fatalf("same-board retry must not be flagged: %s", rrRetry.Body.String())
+	}
+}
+
+func TestDHCPClearLeasesGuards(t *testing.T) {
+	cfg := config.Default()
+	srv := NewServer(cfg, &workflow.Engine{})
+	h := srv.Handler()
+
+	// 1. DHCP 未初始化返回 503
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/dhcp/clear-leases", nil))
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("nil DHCP expected 503, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 2. busy 期间返回 409
+	srv.DHCP = dhcpserver.NewManager(dhcpserver.Options{})
+	srv.mu.Lock()
+	srv.busy = true
+	srv.mu.Unlock()
+	rrBusy := httptest.NewRecorder()
+	h.ServeHTTP(rrBusy, httptest.NewRequest(http.MethodPost, "/api/dhcp/clear-leases", nil))
+	if rrBusy.Code != http.StatusConflict {
+		t.Fatalf("busy clear-leases expected 409, got %d: %s", rrBusy.Code, rrBusy.Body.String())
+	}
+
+	// 3. 空闲状态返回 200
+	srv.mu.Lock()
+	srv.busy = false
+	srv.mu.Unlock()
+	rrOK := httptest.NewRecorder()
+	h.ServeHTTP(rrOK, httptest.NewRequest(http.MethodPost, "/api/dhcp/clear-leases", nil))
+	if rrOK.Code != http.StatusOK {
+		t.Fatalf("idle clear-leases expected 200, got %d: %s", rrOK.Code, rrOK.Body.String())
+	}
+}
+
+func TestUICloseProbeDoesNotCancelAndRequestUICloseRespectsBusy(t *testing.T) {
+	cfg := config.Default()
+	srv := NewServer(cfg, &workflow.Engine{})
+	srv.uiCloseGrace = 60 * time.Millisecond
+	closed := make(chan struct{}, 1)
+	srv.OnShutdown = func() {
+		select {
+		case closed <- struct{}{}:
+		default:
+		}
+	}
+	h := srv.Handler()
+
+	// 触发 /api/ui-closed 后，重复启动探测 /api/state?probe=1 不得取消退出定时器
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/ui-closed", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("ui-closed expected 200, got %d", rr.Code)
+	}
+	rrProbe := httptest.NewRecorder()
+	h.ServeHTTP(rrProbe, httptest.NewRequest(http.MethodGet, "/api/state?probe=1", nil))
+	if rrProbe.Code != http.StatusOK {
+		t.Fatalf("state probe expected 200, got %d", rrProbe.Code)
+	}
+	select {
+	case <-closed:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("probe=1 should NOT have cancelled ui-close timer")
+	}
+
+	// RequestUIClose 在 busy 期间必须顺延，busy 释放后才退出
+	srv.mu.Lock()
+	srv.busy = true
+	srv.mu.Unlock()
+	srv.RequestUIClose()
+	select {
+	case <-closed:
+		t.Fatal("RequestUIClose must not shut down while busy")
+	case <-time.After(100 * time.Millisecond):
+	}
+	srv.mu.Lock()
+	srv.busy = false
+	srv.mu.Unlock()
+	select {
+	case <-closed:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("RequestUIClose should complete after busy clears")
+	}
+}
+
+func TestHandleSelectOfflineAndDefaultPrefsInputMode(t *testing.T) {
+	// P1-8: 默认 InputMode 为空字符串，兼容显式保存的 scan/pool
+	if got := defaultPrefs().InputMode; got != "" {
+		t.Fatalf("defaultPrefs().InputMode = %q, want empty", got)
+	}
+	dir := t.TempDir()
+	if err := SavePrefs(dir, UIPrefs{InputMode: "scan"}); err != nil {
+		t.Fatal(err)
+	}
+	if loaded := LoadPrefs(dir); loaded.InputMode != "scan" {
+		t.Fatalf("LoadPrefs should preserve explicit scan, got %q", loaded.InputMode)
+	}
+
+	// P1-3: handleSelect 目标离线返回 404 且返回真实 selected_ip
+	cfg := config.Default()
+	srv := NewServer(cfg, &workflow.Engine{})
+	srv.selectedIP = "192.168.10.10"
+	srv.boards["192.168.10.10"] = workflow.BoardSnapshot{IP: "192.168.10.10", Connected: true}
+	srv.boards["192.168.10.11"] = workflow.BoardSnapshot{IP: "192.168.10.11", Connected: false}
+	h := srv.Handler()
+
+	rr404 := httptest.NewRecorder()
+	h.ServeHTTP(rr404, httptest.NewRequest(http.MethodPost, "/api/select", strings.NewReader(`{"ip":"192.168.10.11"}`)))
+	if rr404.Code != http.StatusNotFound || !strings.Contains(rr404.Body.String(), `"selected_ip":"192.168.10.10"`) {
+		t.Fatalf("offline select expected 404 with real selected_ip, got %d: %s", rr404.Code, rr404.Body.String())
+	}
+
+	rrOK := httptest.NewRecorder()
+	h.ServeHTTP(rrOK, httptest.NewRequest(http.MethodPost, "/api/select", strings.NewReader(`{"ip":"192.168.10.10"}`)))
+	if rrOK.Code != http.StatusOK {
+		t.Fatalf("online select expected 200, got %d: %s", rrOK.Code, rrOK.Body.String())
+	}
+}
+
+func TestHandleFinishMultiBoardNoSnapshotPollution(t *testing.T) {
+	cfg := config.Default()
+	cfg.LogDir = t.TempDir()
+	cfg.FinishAction = "none"
+
+	ag := &spyAgent{
+		status: proto.StatusResponse{
+			OK: true, OSFamily: "nvr-os", Board: "rv1126b-sata", MACCount: 2,
+			Stage: "aging-pass", SN: "UMI0000000000020", BootNonce: "nonce-20",
+			UTCTime: "2026-12-23T06:00:00Z",
+		},
+	}
+	eng := &workflow.Engine{
+		Agent:  ag,
+		Ledger: &ledger.Writer{Dir: cfg.LogDir},
+		Now:    func() time.Time { return time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC) },
+	}
+	srv := NewServer(cfg, eng)
+	// 当前选中板 A（192.168.10.10），并发收尾板 B（192.168.10.20）
+	boardA := workflow.BoardSnapshot{IP: "192.168.10.10", Connected: true, Stage: "pcba-pass", SN: "UMI0000000000010", BootNonce: "nonce-10"}
+	boardB := workflow.BoardSnapshot{IP: "192.168.10.20", Connected: true, Stage: "aging-pass", SN: "UMI0000000000020", BootNonce: "nonce-20"}
+	srv.selectedIP = "192.168.10.10"
+	srv.snapshot = boardA
+	srv.boards["192.168.10.10"] = boardA
+	srv.boards["192.168.10.20"] = boardB
+
+	rr := httptest.NewRecorder()
+	body := `{"expected_ip":"192.168.10.20","expected_boot_nonce":"nonce-20","expected_stage":"aging-pass","expected_sn":"UMI0000000000020"}`
+	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/finish", strings.NewReader(body)))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("finish board B expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	srv.mu.RLock()
+	gotA := srv.snapshot
+	gotB := srv.boards["192.168.10.20"]
+	srv.mu.RUnlock()
+	if gotA.IP != "192.168.10.10" || gotA.Stage != "pcba-pass" {
+		t.Fatalf("selected board A snapshot was polluted: %+v", gotA)
+	}
+	if gotB.IP != "192.168.10.20" || gotB.Stage != "shipped" {
+		t.Fatalf("board B should be updated to shipped: %+v", gotB)
+	}
+}
+
+func TestHandleFinishNeedsReconcilePassesWarning(t *testing.T) {
+	cfg := config.Default()
+	logDir := t.TempDir()
+	// 预先制造同名目录让台账追加失败触发 NeedsReconcile
+	if err := os.MkdirAll(filepath.Join(logDir, "factory-log-20261223.csv"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.LogDir = logDir
+	cfg.FinishAction = "none"
+
+	ag := &spyAgent{
+		status: proto.StatusResponse{
+			OK: true, OSFamily: "nvr-os", Board: "rv1126b-sata", MACCount: 2,
+			Stage: "aging-pass", SN: "UMI0000000000021", BootNonce: "nonce-21",
+			UTCTime: "2026-12-23T06:00:00Z",
+		},
+	}
+	eng := &workflow.Engine{
+		Agent:  ag,
+		Ledger: &ledger.Writer{Dir: logDir, Now: func() time.Time { return time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC) }, Location: time.UTC},
+		Now:    func() time.Time { return time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC) },
+	}
+	srv := NewServer(cfg, eng)
+	srv.selectedIP = "192.168.10.21"
+	srv.boards["192.168.10.21"] = workflow.BoardSnapshot{IP: "192.168.10.21", Connected: true, Stage: "aging-pass", SN: "UMI0000000000021", BootNonce: "nonce-21"}
+
+	rr := httptest.NewRecorder()
+	body := `{"expected_ip":"192.168.10.21","expected_boot_nonce":"nonce-21","expected_stage":"aging-pass","expected_sn":"UMI0000000000021"}`
+	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/finish", strings.NewReader(body)))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 with needs_reconcile, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp["needs_reconcile"] != true || strings.TrimSpace(fmt.Sprint(resp["warning"])) == "" {
+		t.Fatalf("expected needs_reconcile=true with warning, got: %s", rr.Body.String())
 	}
 }

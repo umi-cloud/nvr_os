@@ -306,3 +306,100 @@ func TestManagerGatewayProtection(t *testing.T) {
 		t.Fatalf("expected DHCP running")
 	}
 }
+
+func TestLeaseTableLRUEvictionAndClear(t *testing.T) {
+	parsed, err := ValidateOptions(Options{
+		Interface:  "eth-direct",
+		ServerIP:   "192.168.10.1",
+		SubnetMask: "255.255.255.0",
+		PoolStart:  "192.168.10.100",
+		PoolEnd:    "192.168.10.101", // 仅 2 个 IP 的小池子，验证满池 LRU 回收
+		LeaseSec:   3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	tbl := NewLeaseTable(parsed)
+	tbl.now = func() time.Time { return now }
+
+	mac1 := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}
+	mac2 := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x02}
+	mac3 := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x03}
+
+	ip1, ok := tbl.Offer(mac1, nil, nil, "b1")
+	if !ok || ip1.String() != "192.168.10.100" {
+		t.Fatalf("offer1=%v ok=%v", ip1, ok)
+	}
+	if _, ok := tbl.Request(mac1, nil, ip1, "b1"); !ok {
+		t.Fatal("request1 failed")
+	}
+
+	now = now.Add(10 * time.Second)
+	ip2, ok := tbl.Offer(mac2, nil, nil, "b2")
+	if !ok || ip2.String() != "192.168.10.101" {
+		t.Fatalf("offer2=%v ok=%v", ip2, ok)
+	}
+	if _, ok := tbl.Request(mac2, nil, ip2, "b2"); !ok {
+		t.Fatal("request2 failed")
+	}
+
+	// 地址池全满时第 3 台新板应回收最早到期的 .100（mac1）
+	now = now.Add(10 * time.Second)
+	ip3, ok := tbl.Offer(mac3, nil, nil, "b3")
+	if !ok || ip3.String() != "192.168.10.100" {
+		t.Fatalf("expected LRU eviction of 192.168.10.100, got ip=%v ok=%v", ip3, ok)
+	}
+
+	tbl.Clear()
+	if got := tbl.ActiveIPs(); len(got) != 0 {
+		t.Fatalf("expected empty active IPs after Clear, got %v", got)
+	}
+}
+
+// 回归测试（P1-7）：地址池满时并发两次 Offer，第 2 次必须按 updatedAt 淘汰较老的已提交租约，
+// 绝不能抢占第 1 次刚发出（60s expiresAt 更短）的未提交 OFFER。
+func TestLeaseTableFullPoolConcurrentOffersKeepUncommittedOffer(t *testing.T) {
+	parsed, err := ValidateOptions(Options{
+		Interface:  "eth-direct",
+		ServerIP:   "192.168.10.1",
+		SubnetMask: "255.255.255.0",
+		PoolStart:  "192.168.10.100",
+		PoolEnd:    "192.168.10.101",
+		LeaseSec:   3600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	tbl := NewLeaseTable(parsed)
+	tbl.now = func() time.Time { return now }
+
+	mac1 := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x01, 0x01}
+	mac2 := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x01, 0x02}
+	mac3 := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x01, 0x03}
+	mac4 := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x01, 0x04}
+
+	ip1, _ := tbl.Offer(mac1, nil, nil, "b1")
+	_, _ = tbl.Request(mac1, nil, ip1, "b1")
+	now = now.Add(10 * time.Second)
+	ip2, _ := tbl.Offer(mac2, nil, nil, "b2")
+	_, _ = tbl.Request(mac2, nil, ip2, "b2")
+
+	// mac3 并发 DISCOVER（未提交，expiresAt=+60s，但 updatedAt 最新）
+	now = now.Add(10 * time.Second)
+	ip3, ok := tbl.Offer(mac3, nil, nil, "b3")
+	if !ok || ip3.String() != "192.168.10.100" {
+		t.Fatalf("mac3 should evict oldest mac1(.100), got %v ok=%v", ip3, ok)
+	}
+	// mac4 紧接着 DISCOVER，必须淘汰更老的 mac2(.101)，不能抢走 mac3 刚拿到的 .100
+	now = now.Add(1 * time.Second)
+	ip4, ok := tbl.Offer(mac4, nil, nil, "b4")
+	if !ok || ip4.String() != "192.168.10.101" {
+		t.Fatalf("mac4 must evict older mac2(.101), not fresh uncommitted mac3(.100), got %v ok=%v", ip4, ok)
+	}
+	// mac3 随后发 REQUEST 必须成功提交 .100
+	if got, ok := tbl.Request(mac3, nil, ip3, "b3"); !ok || got.String() != "192.168.10.100" {
+		t.Fatalf("mac3 Request after concurrent mac4 Offer failed: ip=%v ok=%v", got, ok)
+	}
+}

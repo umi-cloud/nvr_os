@@ -202,7 +202,13 @@ func DiscoverStatusesWithPriority(ctx context.Context, targetIP string, priority
 	probeClient := &HTTPClient{
 		Port:       port,
 		FactoryKey: factoryKey,
-		Client:     &http.Client{Timeout: 6 * time.Second},
+		Client: &http.Client{
+			Timeout: 6 * time.Second,
+			// 禁用扫描探测长连接复用，避免产线高频换板在全局连接池残留半开 socket
+			Transport: &http.Transport{
+				DisableKeepAlives: true,
+			},
+		},
 	}
 
 	const maxWorkers = 64

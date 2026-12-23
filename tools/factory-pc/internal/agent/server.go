@@ -258,6 +258,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			// 真实 vendor_storage 在老化中与老化失败后 stage 均为 pcba-pass，必须同步读取老化失败/屏幕现场
 			resp.AgingFail = s.readTrimmed(DefaultAgingFailFile)
 			resp.AgingScreen = s.readTrimmed(DefaultAgingScrFile)
+			if resp.AgingScreen == "" && resp.AgingFail != "" {
+				resp.AgingScreen = s.readTrimmed(DefaultAgingFailFile + ".screen")
+			}
 		}
 		if stage == "aging-pass" {
 			resp.AgingSummary = s.readTrimmed(DefaultAgingJSONFile)
@@ -265,6 +268,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	case "aging":
 		resp.AgingFail = s.readTrimmed(DefaultAgingFailFile)
 		resp.AgingScreen = s.readTrimmed(DefaultAgingScrFile)
+		if resp.AgingScreen == "" && resp.AgingFail != "" {
+			resp.AgingScreen = s.readTrimmed(DefaultAgingFailFile + ".screen")
+		}
 	}
 
 	writeJSON(w, http.StatusOK, resp)

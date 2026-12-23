@@ -36,13 +36,17 @@ type Server struct {
 	Engine     *workflow.Engine
 	Pool       *pool.Store         // 可选本地持久化 SN/MAC 号池（支持 CSV 导入、断点续传与防重号）
 	DHCP       *dhcpserver.Manager // 可选内置单网卡 DHCPv4 管理器（直通网卡发 IP 与秒级发现）
-	Prefs      UIPrefs             // 本地界面偏好（操作员、提示音、直连网卡自动开启等，绝不含令牌）
-	OnShutdown func()              // 可选优雅退出回调（网页点击“退出工装”时触发，供无黑窗 GUI 模式使用）
+	Prefs        UIPrefs             // 本地界面偏好（操作员、提示音、直连网卡自动开启等，绝不含令牌）
+	OnShutdown   func()              // 可选优雅退出回调（网页点击“退出工装”时触发，供无黑窗 GUI 模式使用）
+	OnOpenLogDir func(dir string) error // 可选：在桌面资源管理器中打开日志/台账目录
 
-	baseCtx     context.Context
-	polling     atomic.Bool // 轮询防重入，避免手动刷新与定时轮询同时叠打老化板
-	mu          sync.RWMutex
-	token       string // 仅驻留内存，绝不回传明文或落盘
+	baseCtx      context.Context
+	polling      atomic.Bool // 轮询防重入，避免手动刷新与定时轮询同时叠打老化板
+	mu           sync.RWMutex
+	uiCloseTimer *time.Timer
+	uiCloseGen   uint64        // 定时器代际计数，防止旧回调在 cancel/reschedule 后误触发退出
+	uiCloseGrace time.Duration // 页面关闭后等待重连宽限（默认 3s，区分 F5 刷新与真正关窗）
+	token        string        // 仅驻留内存，绝不回传明文或落盘
 	operator    string
 	targetIP    string
 	selectedIP  string
@@ -233,6 +237,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/finish", s.handleFinish)
 	mux.HandleFunc("/api/refresh", s.handleRefresh)
 	mux.HandleFunc("/api/shutdown", s.handleShutdown)
+	mux.HandleFunc("/api/ui-closed", s.handleUIClosed)
 	mux.HandleFunc("/api/pool/import", s.handlePoolImport)
 	mux.HandleFunc("/api/pool/skip", s.handlePoolSkip)
 	mux.HandleFunc("/api/pool/release", s.handlePoolRelease)
@@ -244,8 +249,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/dhcp/start", s.handleDHCPStart)
 	mux.HandleFunc("/api/dhcp/stop", s.handleDHCPStop)
 	mux.HandleFunc("/api/dhcp/setup-nic", s.handleDHCPSetupNIC)
+	mux.HandleFunc("/api/dhcp/clear-leases", s.handleDHCPClearLeases)
 	mux.HandleFunc("/api/pki-check", s.handlePKICheck)
 	mux.HandleFunc("/api/ledger/today", s.handleLedgerToday)
+	mux.HandleFunc("/api/open-log-dir", s.handleOpenLogDir)
 	mux.HandleFunc("/api/prefs", s.handlePrefs)
 	return mux
 }
@@ -325,7 +332,100 @@ func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleUIClosed 接收前端 pagehide 通知：等待宽限期（默认 3s）后若无新轮询/页面重连且非 busy，
+// 则触发优雅退出，解决 Windows Edge 后台常驻或默认浏览器关窗后进程残留问题（F5 刷新会被 /api/state 取消）。
+func (s *Server) handleUIClosed(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "仅支持 POST"})
+		return
+	}
+	if s.OnShutdown == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	grace := s.uiCloseGrace
+	if grace <= 0 {
+		grace = 3 * time.Second
+	}
+	s.mu.Lock()
+	s.scheduleUICloseLocked(grace)
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// RequestUIClose 供独立窗口关闭回调调用：空闲时立即触发 OnShutdown，busy 时复用宽限定时器顺延退出，
+// 防止写号/签发/收尾中途被窗口关闭强行打断。
+func (s *Server) RequestUIClose() {
+	s.mu.Lock()
+	if s.OnShutdown == nil {
+		s.mu.Unlock()
+		return
+	}
+	if s.busy {
+		grace := s.uiCloseGrace
+		if grace <= 0 {
+			grace = 3 * time.Second
+		}
+		s.scheduleUICloseLocked(grace)
+		s.mu.Unlock()
+		return
+	}
+	s.uiCloseGen++
+	if s.uiCloseTimer != nil {
+		s.uiCloseTimer.Stop()
+		s.uiCloseTimer = nil
+	}
+	onShutdown := s.OnShutdown
+	s.mu.Unlock()
+	onShutdown()
+}
+
+func (s *Server) scheduleUICloseLocked(grace time.Duration) {
+	if s.uiCloseTimer != nil {
+		s.uiCloseTimer.Stop()
+	}
+	s.uiCloseGen++
+	gen := s.uiCloseGen
+	s.uiCloseTimer = time.AfterFunc(grace, func() {
+		s.mu.Lock()
+		if s.uiCloseTimer == nil || s.uiCloseGen != gen {
+			s.mu.Unlock()
+			return
+		}
+		if s.busy {
+			if s.baseCtx != nil && s.baseCtx.Err() != nil {
+				s.uiCloseTimer = nil
+				s.mu.Unlock()
+				return
+			}
+			// 若关窗时正在执行写号/签发/收尾，顺延宽限等待操作结束后再退出，防后台进程孤儿化
+			s.scheduleUICloseLocked(grace)
+			s.mu.Unlock()
+			return
+		}
+		s.uiCloseTimer = nil
+		onShutdown := s.OnShutdown
+		s.mu.Unlock()
+		if onShutdown != nil {
+			onShutdown()
+		}
+	})
+}
+
+func (s *Server) cancelPendingUIClose() {
+	s.mu.Lock()
+	s.uiCloseGen++
+	if s.uiCloseTimer != nil {
+		s.uiCloseTimer.Stop()
+		s.uiCloseTimer = nil
+	}
+	s.mu.Unlock()
+}
+
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("probe") != "1" {
+		s.cancelPendingUIClose()
+	}
 	s.mu.RLock()
 	boardList := make([]workflow.BoardSnapshot, 0, len(s.boards))
 	for _, b := range s.boards {
@@ -393,12 +493,20 @@ func (s *Server) handleSelect(w http.ResponseWriter, r *http.Request) {
 	}
 	ip := strings.TrimSpace(body.IP)
 	s.mu.Lock()
-	if snap, ok := s.boards[ip]; ok {
+	snap, ok := s.boards[ip]
+	if ok && snap.Connected {
 		s.selectedIP = ip
 		s.snapshot = snap
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "selected_ip": ip})
+		return
 	}
+	curSelected := s.selectedIP
 	s.mu.Unlock()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "selected_ip": ip})
+	writeJSON(w, http.StatusNotFound, map[string]any{
+		"error":       fmt.Sprintf("目标主板 %s 不在线，无法切换", ip),
+		"selected_ip": curSelected,
+	})
 }
 
 // handleReport 导出单板完整产测与老化报告（format=json|txt，绝不含任何令牌）。
@@ -648,6 +756,27 @@ func (s *Server) handleLedgerToday(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
+func (s *Server) handleOpenLogDir(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "仅支持 POST"})
+		return
+	}
+	if s.OnOpenLogDir == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "当前模式不支持打开本地目录"})
+		return
+	}
+	dir := strings.TrimSpace(s.Cfg.LogDir)
+	if dir == "" {
+		dir = config.DefaultLogDir
+	}
+	if err := s.OnOpenLogDir(dir); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	abs, _ := filepath.Abs(dir)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "dir": abs})
+}
+
 type expectedIdentity struct {
 	ExpectedIP        string `json:"expected_ip"`
 	ExpectedBootNonce string `json:"expected_boot_nonce"`
@@ -697,12 +826,12 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 	}
 	tok, op, ok := s.beginActionFor(body.ExpectedIP)
 	if !ok {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有操作正在执行，请稍候"})
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有操作正在执行，请稍候", "code": "busy"})
 		return
 	}
 	defer s.endAction()
 
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 
 	snap, err := s.Engine.Inspect(ctx, body.ExpectedIP)
@@ -778,8 +907,10 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 	}
 	snapAfter, _ := s.Engine.Inspect(ctx, body.ExpectedIP)
 	s.mu.Lock()
-	s.snapshot = snapAfter
 	s.boards[body.ExpectedIP] = snapAfter
+	if s.selectedIP == "" || s.selectedIP == body.ExpectedIP {
+		s.snapshot = snapAfter
+	}
 	s.mu.Unlock()
 	if res.NeedsReconcile || poolMarkErr != nil {
 		warnParts := []string{}
@@ -791,7 +922,17 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 		}
 		warn := "板端写号发证已完成（" + res.SN + "），但" + strings.Join(warnParts, "且") + "，请人工核对"
 		s.setOutcome("", warn, &res)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "needs_reconcile": true, "ledger_error": res.LedgerError, "result": res})
+		respBody := map[string]any{
+			"ok":              true,
+			"needs_reconcile": true,
+			"warning":         warn,
+			"ledger_error":    res.LedgerError,
+			"result":          res,
+		}
+		if poolMarkErr != nil {
+			respBody["pool_error"] = poolMarkErr.Error()
+		}
+		writeJSON(w, http.StatusOK, respBody)
 		return
 	}
 	s.setOutcome("写号发证成功（"+res.SN+"），已推进至 pcba-pass，请断电进老化", "", &res)
@@ -818,12 +959,12 @@ func (s *Server) handleResign(w http.ResponseWriter, r *http.Request) {
 	}
 	tok, op, ok := s.beginActionFor(body.ExpectedIP)
 	if !ok {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有操作正在执行，请稍候"})
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有操作正在执行，请稍候", "code": "busy"})
 		return
 	}
 	defer s.endAction()
 
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 
 	snap, err := s.Engine.Inspect(ctx, body.ExpectedIP)
@@ -845,13 +986,15 @@ func (s *Server) handleResign(w http.ResponseWriter, r *http.Request) {
 	}
 	snapAfter, _ := s.Engine.Inspect(ctx, body.ExpectedIP)
 	s.mu.Lock()
-	s.snapshot = snapAfter
 	s.boards[body.ExpectedIP] = snapAfter
+	if s.selectedIP == "" || s.selectedIP == body.ExpectedIP {
+		s.snapshot = snapAfter
+	}
 	s.mu.Unlock()
 	if res.NeedsReconcile {
 		warn := "板端补签已完成（" + res.SN + "），但台账写盘失败，请人工核对台账：" + res.LedgerError
 		s.setOutcome("", warn, &res)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "needs_reconcile": true, "ledger_error": res.LedgerError, "result": res})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "needs_reconcile": true, "warning": warn, "ledger_error": res.LedgerError, "result": res})
 		return
 	}
 	s.setOutcome("幂等补签成功（"+res.SN+"），证书校验已通过", "", &res)
@@ -885,7 +1028,7 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 
 	_, op, ok := s.beginActionFor(body.ExpectedIP)
 	if !ok {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有操作正在执行，请稍候"})
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有操作正在执行，请稍候", "code": "busy"})
 		return
 	}
 	defer s.endAction()
@@ -914,14 +1057,17 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 		return
 	}
+	snap.Stage = "shipped"
 	s.mu.Lock()
-	s.snapshot.Stage = "shipped"
-	s.boards[body.ExpectedIP] = s.snapshot
+	s.boards[body.ExpectedIP] = snap
+	if s.selectedIP == "" || s.selectedIP == body.ExpectedIP {
+		s.snapshot = snap
+	}
 	s.mu.Unlock()
 	if fres.NeedsReconcile {
 		warn := "板端已置 shipped，但台账写盘失败，请人工核对台账：" + fres.LedgerError
 		s.setOutcome("", warn, nil)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "needs_reconcile": true, "ledger_error": fres.LedgerError})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "needs_reconcile": true, "warning": warn, "ledger_error": fres.LedgerError})
 		return
 	}
 	s.setOutcome("出货收尾完成（stage → shipped），可打包出货", "", nil)

@@ -115,6 +115,75 @@ func TestPCBAPassAgingFailStatus(t *testing.T) {
 	}
 }
 
+// 回归测试：返修重老化失败时，若 /userdata/.factory-ctl-aging.json 残留旧 PASS，
+// collectAgingStatus 必须优先按 aging-fail 判 fail，且 handleStatus 的 AgingScreen 回退读 .fail.screen。
+func TestAgingFailOverridesStalePassAndFallsBackToFailScreen(t *testing.T) {
+	files := map[string]string{
+		DefaultBoardFile:                 "rv1126b-sata\n",
+		DefaultAgingJSONFile:             `{"aging":"PASS","seconds":7200,"max_temp":68,"time":"2026-12-20T05:00:00Z"}`,
+		DefaultAgingFailFile:             "thermal 85C >= 85C\nat 86:10 of 120:00, max 85C, 2026-12-22 20:09:05\n",
+		DefaultAgingFailFile + ".screen": "ddr1|RUN||4 rounds\nddr2|FAIL||load exited (rounds=2) | detail\nthermal|FAIL||now 85C, max 85C, limit 85C\n",
+	}
+	srv, err := NewServer(Options{
+		Exec: stubExec{stage: "pcba-pass", sn: "SZNVRB1126001948"},
+		ReadFile: func(p string) ([]byte, error) {
+			if v, ok := files[p]; ok {
+				return []byte(v), nil
+			}
+			return nil, os.ErrNotExist
+		},
+		Now: func() time.Time { return time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, proto.PathStatus, nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var got proto.StatusResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode status failed: %v", err)
+	}
+	if got.Aging.Status != "fail" || got.Aging.ElapsedS != 86*60+10 || got.Aging.TargetS != 120*60 || got.Aging.MaxTempC != 85 {
+		t.Fatalf("stale PASS must not shadow aging-fail: %+v", got.Aging)
+	}
+	if len(got.Aging.Loads) != 2 || got.Aging.Loads[1].Rounds != 2 || !strings.Contains(got.Aging.Loads[1].Message, "| detail") {
+		t.Fatalf("expected loads from .fail.screen: %+v", got.Aging.Loads)
+	}
+	if !strings.Contains(got.AgingScreen, "ddr2|FAIL||") {
+		t.Fatalf("handleStatus AgingScreen should fall back to .fail.screen, got %q", got.AgingScreen)
+	}
+}
+
+func TestCollectAgingStatusProgressPassShadowedByFailAndPCBAIdle(t *testing.T) {
+	files := map[string]string{
+		DefaultAgingProgressFile: `{"status":"pass","elapsed_s":7200,"target_s":7200,"max_temp_c":66}`,
+		DefaultAgingFailFile:     "thermal 85C >= 85C\nat 10:00 of 120:00, max 85C\n",
+	}
+	srv, err := NewServer(Options{
+		ReadFile: func(p string) ([]byte, error) {
+			if v, ok := files[p]; ok {
+				return []byte(v), nil
+			}
+			return nil, os.ErrNotExist
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	if ag := srv.collectAgingStatus("pcba-pass"); ag.Status != "fail" || ag.ElapsedS != 600 || ag.MaxTempC != 85 {
+		t.Fatalf("stale pass in aging-progress.json must not shadow aging-fail: %+v", ag)
+	}
+	for _, st := range []string{"", "pcba"} {
+		if ag := srv.collectAgingStatus(st); ag.Status != "idle" {
+			t.Fatalf("stage=%q must return idle, got %+v", st, ag)
+		}
+	}
+}
+
 type multiLineStageExec struct {
 	stageOut string
 }

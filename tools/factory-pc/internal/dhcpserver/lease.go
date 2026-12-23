@@ -16,6 +16,7 @@ type leaseEntry struct {
 	clientKey string
 	hostname  string
 	expiresAt time.Time
+	updatedAt time.Time
 	committed bool
 }
 
@@ -93,6 +94,7 @@ func (t *LeaseTable) Offer(mac net.HardwareAddr, clientID []byte, requestedIP ne
 			if hostname != "" {
 				existing.hostname = hostname
 			}
+			existing.updatedAt = now
 			if !existing.committed || !now.Before(existing.expiresAt) {
 				existing.expiresAt = now.Add(60 * time.Second)
 			}
@@ -104,7 +106,7 @@ func (t *LeaseTable) Offer(mac net.HardwareAddr, clientID []byte, requestedIP ne
 	if req4 := requestedIP.To4(); req4 != nil {
 		reqU := ipToUint32(req4)
 		if t.isAvailableLocked(reqU, ck, now) {
-			t.assignLocked(reqU, ck, macStr, cidStr, hostname, now.Add(60*time.Second), false)
+			t.assignLocked(reqU, ck, macStr, cidStr, hostname, now, now.Add(60*time.Second), false)
 			return uint32ToIP(reqU), true
 		}
 	}
@@ -118,7 +120,7 @@ func (t *LeaseTable) Offer(mac net.HardwareAddr, clientID []byte, requestedIP ne
 			continue
 		}
 		if _, used := t.byIP[ip]; !used {
-			t.assignLocked(ip, ck, macStr, cidStr, hostname, now.Add(60*time.Second), false)
+			t.assignLocked(ip, ck, macStr, cidStr, hostname, now, now.Add(60*time.Second), false)
 			return uint32ToIP(ip), true
 		}
 	}
@@ -126,11 +128,47 @@ func (t *LeaseTable) Offer(mac net.HardwareAddr, clientID []byte, requestedIP ne
 	// 4. 回收已过期租约
 	for ip := t.startIP; ip <= t.endIP; ip++ {
 		if t.isAvailableLocked(ip, ck, now) {
-			t.assignLocked(ip, ck, macStr, cidStr, hostname, now.Add(60*time.Second), false)
+			t.assignLocked(ip, ck, macStr, cidStr, hostname, now, now.Add(60*time.Second), false)
 			return uint32ToIP(ip), true
 		}
 	}
+
+	// 5. 产线高频换板兜底：地址池全满时按最老 updatedAt（LRU）淘汰旧租约，
+	// 避免刚发出的 60s 未提交 OFFER 因 expiresAt 更早而被并发新板抢占
+	var oldestIP uint32
+	var oldestUpdated time.Time
+	hasOldest := false
+	for ip := t.startIP; ip <= t.endIP; ip++ {
+		if ip == t.serverIP {
+			continue
+		}
+		if until, ok := t.declined[ip]; ok && now.Before(until) {
+			continue
+		}
+		cur, ok := t.byIP[ip]
+		if !ok {
+			continue
+		}
+		if !hasOldest || cur.updatedAt.Before(oldestUpdated) {
+			oldestIP = ip
+			oldestUpdated = cur.updatedAt
+			hasOldest = true
+		}
+	}
+	if hasOldest {
+		t.assignLocked(oldestIP, ck, macStr, cidStr, hostname, now, now.Add(60*time.Second), false)
+		return uint32ToIP(oldestIP), true
+	}
 	return nil, false
+}
+
+// Clear 清空当前所有租约与冲突回避记录（供产线手动重置地址池）。
+func (t *LeaseTable) Clear() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.byClient = make(map[string]*leaseEntry)
+	t.byIP = make(map[uint32]*leaseEntry)
+	t.declined = make(map[uint32]time.Time)
 }
 
 // Request 处理 REQUEST，成功提交租约并返回分配 IP；若请求 IP 非法或被他人占用则返回 false（应回 NAK）。
@@ -153,11 +191,11 @@ func (t *LeaseTable) Request(mac net.HardwareAddr, clientID []byte, requestedIP 
 	if !t.isAvailableLocked(reqU, ck, now) {
 		return nil, false
 	}
-	t.assignLocked(reqU, ck, macStr, cidStr, hostname, now.Add(t.leaseDur), true)
+	t.assignLocked(reqU, ck, macStr, cidStr, hostname, now, now.Add(t.leaseDur), true)
 	return uint32ToIP(reqU), true
 }
 
-func (t *LeaseTable) assignLocked(ip uint32, ck, macStr, cidStr, hostname string, exp time.Time, committed bool) {
+func (t *LeaseTable) assignLocked(ip uint32, ck, macStr, cidStr, hostname string, now, exp time.Time, committed bool) {
 	if old, ok := t.byIP[ip]; ok && old.clientKey != ck {
 		delete(t.byClient, old.clientKey)
 	}
@@ -176,6 +214,7 @@ func (t *LeaseTable) assignLocked(ip uint32, ck, macStr, cidStr, hostname string
 		clientKey: ck,
 		hostname:  hostname,
 		expiresAt: exp,
+		updatedAt: now,
 		committed: committed,
 	}
 	t.byClient[ck] = entry

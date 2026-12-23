@@ -1,3 +1,5 @@
+//go:generate go run gen_versioninfo.go
+
 package main
 
 import (
@@ -31,6 +33,8 @@ func fatalStart(format string, args ...any) {
 	os.Exit(1)
 }
 
+const maxRuntimeLogBytes = 20 << 20 // 20 MB 自动轮转，只保留 1 份备份
+
 func setupRuntimeLog(logDir string) *os.File {
 	if logDir == "" {
 		return nil
@@ -38,7 +42,11 @@ func setupRuntimeLog(logDir string) *os.File {
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		return nil
 	}
-	f, err := os.OpenFile(filepath.Join(logDir, "factory-pc.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	logPath := filepath.Join(logDir, "factory-pc.log")
+	if info, err := os.Stat(logPath); err == nil && info.Size() >= maxRuntimeLogBytes {
+		_ = os.Rename(logPath, logPath+".1")
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return nil
 	}
@@ -48,7 +56,8 @@ func setupRuntimeLog(logDir string) *os.File {
 
 func isExistingInstance(url string) bool {
 	cli := &http.Client{Timeout: time.Second}
-	resp, err := cli.Get(url + "/api/state")
+	// 带 probe=1 避免重复启动探测误取消原实例正在进行的关窗退出宽限定时器
+	resp, err := cli.Get(url + "/api/state?probe=1")
 	if err != nil {
 		return false
 	}
@@ -73,6 +82,19 @@ func main() {
 	if err != nil {
 		fatalStart("配置错误（%s）：%v", *cfgPath, err)
 	}
+
+	url := "http://" + cfg.ListenAddr
+	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		if isExistingInstance(url) {
+			if focusExistingWindow("UMI 产线工具") {
+				return
+			}
+			showInfoDialog("UMI 产线工具已在运行", fmt.Sprintf("产测工装已在运行（%s）。\n请切换至已打开的产测窗口，勿重复启动。", url))
+			return
+		}
+		fatalStart("监听本地端口 %s 失败：%v", cfg.ListenAddr, err)
+	}
 	if lf := setupRuntimeLog(cfg.LogDir); lf != nil {
 		defer func() { _ = lf.Close() }()
 	}
@@ -84,22 +106,18 @@ func main() {
 	agentClient := &agentclient.HTTPClient{
 		Port:       cfg.AgentPort,
 		FactoryKey: cfg.FactoryKey,
-		Client:     &http.Client{Timeout: 30 * time.Second},
+		Client: &http.Client{
+			Timeout: 30 * time.Second,
+			// 产线高频拔插换板，禁用板端长连接复用避免陈旧连接触发 EOF
+			Transport: &http.Transport{
+				DisableKeepAlives: true,
+			},
+		},
 	}
 	engine := &workflow.Engine{
 		Agent:  agentClient,
 		PKI:    pkiClient,
 		Ledger: &ledger.Writer{Dir: cfg.LogDir},
-	}
-
-	url := "http://" + cfg.ListenAddr
-	ln, err := net.Listen("tcp", cfg.ListenAddr)
-	if err != nil {
-		if isExistingInstance(url) {
-			showInfoDialog("UMI 产测工装已在运行", fmt.Sprintf("产测工装已在运行（%s）。\n请切换至已打开的产测窗口，勿重复启动。", url))
-			return
-		}
-		fatalStart("监听本地端口 %s 失败：%v", cfg.ListenAddr, err)
 	}
 
 	poolStore, err := pool.Open(cfg.LogDir)
@@ -152,6 +170,7 @@ func main() {
 	srv.Pool = poolStore
 	srv.DHCP = dhcpMgr
 	srv.OnShutdown = stop
+	srv.OnOpenLogDir = openDirectoryInExplorer
 	srv.StartPolling(ctx)
 
 	httpSrv := &http.Server{
@@ -160,19 +179,26 @@ func main() {
 	}
 
 	log.Printf("UMI 产测工装已启动：%s（仅回环监听，板端端口：%d，PKI 上游：%s）", url, cfg.AgentPort, cfg.PKIURL)
+	cleanupUI := func() {}
 	if cfg.AutoOpenWeb != nil && *cfg.AutoOpenWeb {
-		launchUI(ctx, url, stop)
+		cleanupUI = launchUI(ctx, url, srv.RequestUIClose)
 	}
+	defer func() { cleanupUI() }()
 
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
+		if err := httpSrv.Shutdown(shutCtx); err != nil {
+			_ = httpSrv.Close()
+		}
 	}()
 
 	if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		fatalStart("HTTP 服务异常退出：%v", err)
 	}
+	<-shutdownDone
 	log.Print("UMI 产测工装已退出")
 }

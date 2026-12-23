@@ -21,10 +21,13 @@ SCREEN=$FACTORY_RUN/screen      # 屏幕列表数据源,每行 item|status|secon
 AG=$FACTORY_RUN/aging           # 老化各路负载的轮数、失败标记与最后一轮输出
 AGENT_BIN=/usr/local/sbin/factory-agent
 AGENT_PID=$FACTORY_RUN/agent.pid
-AGING_RESULT=/userdata/.factory-ctl-aging.json   # /run 重启即清空,老化结论另存;finish 时删除
+AGING_RESULT=/userdata/.factory-ctl-aging.json   # /run 重启即清空,老化结论另存;finish/stage set 时删除
 # 老化失败记录:老化架没有显示器,失败板断电后换工位接显示器看原因,所以失败细节存 userdata,
 # 下次开机直接显示、不再重跑老化(重跑会冲掉现场)。stage set 或 finish 时删除
 AGING_FAIL=/userdata/.factory-ctl-aging-fail
+# 老化周期检查点(每 5 分钟原子落盘,正常 PASS/FAIL 后清除);重启若仍存在说明上次发生看门狗复位/异常断电
+AGING_CHECKPOINT=/userdata/.factory-ctl-aging-checkpoint.json
+AGING_CHECKPOINT_INTERVAL=300
 TTY=/dev/tty1
 LED=/sys/class/leds/work-led
 
@@ -282,8 +285,8 @@ scan_provision() {
 # ---------- 老化 ----------
 # CPU+内存(3 路 memtester)、NPU(npu-check)、硬件编码(mpi_enc_test)各自循环满载
 # AGING_MINUTES 分钟,每 10 秒巡检一次:任一路负载报错、温度超 AGING_THERMAL_MAX_C 即判失败。
-# 计时只在本次开机内有效:中途断电/重启时阶段仍是 pcba-pass,下次开机从零重来(产线要求)。
-# 留一个核给系统与巡检;卡死由 PID 1 喂的硬件看门狗复位,复位后同样从零重来
+# 正常 reboot/poweroff/停服务会清理检查点,下次开机从零重来;运行满 1 分钟后若发生异常掉电/
+# 看门狗复位/内核崩溃,重启会依据检查点记录中断失败以便排查。留一个核给系统与巡检
 
 # 一路负载:$1=名称,其余为单轮命令;循环执行,首次失败写 $AG/<名称>.fail 后退出。
 # 每轮覆盖写 $AG/<名称>.last:memtester 进度输出很大,累积下来会占几十 MB 内存(/run 是 tmpfs)
@@ -300,10 +303,38 @@ aging_load() {
 	done
 }
 
+# 原子写盘:先写同目录 .tmp 再 sync 文件,mv 替换后 sync 父目录,避免瞬断电留下 0 字节或半截文件
+atomic_write_file() {
+	local dst=$1 tmp="${1}.tmp.$$"
+	cat > "$tmp" || { rm -f "$tmp"; return 1; }
+	sync "$tmp" 2>/dev/null || sync
+	mv -f "$tmp" "$dst" || { rm -f "$tmp"; return 1; }
+	sync "$(dirname "$dst")" 2>/dev/null || true
+}
+
+atomic_copy_file() {
+	local src=$1 dst=$2 tmp="${2}.tmp.$$"
+	cp "$src" "$tmp" || { rm -f "$tmp"; return 1; }
+	sync "$tmp" 2>/dev/null || sync
+	mv -f "$tmp" "$dst" || { rm -f "$tmp"; return 1; }
+	sync "$(dirname "$dst")" 2>/dev/null || true
+}
+
 # 显示老化失败记录:红色横幅写原因,列表是失败那一刻各路负载的状态,下面是时间温度与出错现场
+# 同时恢复 /run/factory-ctl/aging/screen 与 aging-progress.json,兼容新旧 factory-agent 采集
 aging_fail_show() {
 	local l
-	cp $AGING_FAIL.screen $SCREEN 2>/dev/null || : > $SCREEN
+	mkdir -p "$AG"
+	if [ -s "$AGING_FAIL.screen" ]; then
+		cp "$AGING_FAIL.screen" "$SCREEN" 2>/dev/null || : > "$SCREEN"
+		cp "$AGING_FAIL.screen" "$AG/screen" 2>/dev/null || true
+	else
+		: > "$SCREEN"
+	fi
+	# 仅在持久化 JSON 确为 fail 态时恢复到 aging-progress.json,防止历史残留 PASS 覆盖失败态
+	if [ -s "$AGING_RESULT" ] && grep -q '"status":"fail"' "$AGING_RESULT" 2>/dev/null && [ ! -s "$FACTORY_RUN/aging-progress.json" ]; then
+		atomic_copy_file "$AGING_RESULT" "$FACTORY_RUN/aging-progress.json" 2>/dev/null || true
+	fi
 	led fail
 	draw 41 "AGING FAILED: $(head -1 $AGING_FAIL)   SN=$(sn_get)" \
 		"send to repair; to re-run aging after repair: factory-ctl stage set pcba-pass"
@@ -314,10 +345,15 @@ aging_fail_show() {
 	return 0
 }
 
-# 原子写入实时老化遥测 JSON,供 factory-agent GET /api/v1/status 读取
-aging_write_progress() {
+# 构造统一结构化老化遥测 JSON(兼容 nvr-os 与新旧 factory-agent / factory-pc)
+aging_build_json() {
 	local st=$1 el=$2 dur=$3 temp=$4 max=$5 fail_reason=${6:-} finished=${7:-}
-	local loads= i r lst lmsg
+	local loads= i r lst lmsg aging_upper
+	case "$st" in
+	pass) aging_upper=PASS ;;
+	fail) aging_upper=FAIL ;;
+	*) aging_upper=RUNNING ;;
+	esac
 	for i in ddr1 ddr2 ddr3 npu venc; do
 		r=$(cat "$AG/$i.rounds" 2>/dev/null || echo 0)
 		[[ "$r" =~ ^[0-9]+$ ]] || r=0
@@ -330,14 +366,65 @@ aging_write_progress() {
 		fi
 		loads="$loads${loads:+,}{\"name\":\"$i\",\"rounds\":$r,\"status\":\"$lst\",\"message\":\"$(json_esc "$lmsg")\"}"
 	done
-	printf '{"status":"%s","elapsed_s":%d,"target_s":%d,"temp_c":%d,"max_temp_c":%d,"limit_temp_c":%d,"loads":[%s],"fail_reason":"%s","finished_at":"%s"}\n' \
-		"$st" "$el" "$dur" "$temp" "$max" "$AGING_THERMAL_MAX_C" "$loads" \
-		"$(json_esc "$fail_reason")" "$(json_esc "$finished")" > "$FACTORY_RUN/aging-progress.json.tmp" &&
-		mv -f "$FACTORY_RUN/aging-progress.json.tmp" "$FACTORY_RUN/aging-progress.json"
+	printf '{"aging":"%s","status":"%s","seconds":%d,"elapsed_s":%d,"target_s":%d,"temp_c":%d,"max_temp":%d,"max_temp_c":%d,"limit_temp_c":%d,"loads":[%s],"reason":"%s","fail_reason":"%s","time":"%s","finished_at":"%s"}\n' \
+		"$aging_upper" "$st" "$el" "$el" "$dur" "$temp" "$max" "$max" "$AGING_THERMAL_MAX_C" "$loads" \
+		"$(json_esc "$fail_reason")" "$(json_esc "$fail_reason")" "$(json_esc "$finished")" "$(json_esc "$finished")"
+}
+
+# 原子写入实时老化遥测 JSON,供 factory-agent GET /api/v1/status 读取
+aging_write_progress() {
+	aging_build_json "$@" | atomic_write_file "$FACTORY_RUN/aging-progress.json"
+}
+
+# 刷新 $SCREEN 负载与温控快照(运行巡检与停载复查后复用,避免停载复查失败未同步到 .screen)
+aging_render_screen() {
+	local temp=$1 max=$2 fail=$3 i
+	: > "$SCREEN"
+	for i in ddr1 ddr2 ddr3 npu venc; do
+		if [ -f "$AG/$i.fail" ]; then
+			echo "$i|FAIL||$(cat "$AG/$i.fail")" >> "$SCREEN"
+		else
+			echo "$i|RUN||$(cat "$AG/$i.rounds" 2>/dev/null || echo 0) rounds" >> "$SCREEN"
+		fi
+	done
+	echo "thermal|$([ "$fail" != "thermal sensor unreadable" ] && [ "$temp" -lt "$AGING_THERMAL_MAX_C" ] && echo OK || echo FAIL)||now ${temp}C, max ${max}C, limit ${AGING_THERMAL_MAX_C}C" >> "$SCREEN"
+}
+
+# 发现上次老化未正常结束(看门狗复位/kernel panic/OOM/异常掉电)时,把遗留检查点转为可识别失败记录
+aging_recover_interrupted_checkpoint() {
+	local raw el dur max ts loads clock reason now_iso fin_ts
+	[ -s "$AGING_CHECKPOINT" ] || return 1
+	raw=$(cat "$AGING_CHECKPOINT" 2>/dev/null || true)
+	el=$(printf '%s' "$raw" | sed -nE 's/.*"elapsed_s":([0-9]+).*/\1/p')
+	dur=$(printf '%s' "$raw" | sed -nE 's/.*"target_s":([0-9]+).*/\1/p')
+	max=$(printf '%s' "$raw" | sed -nE 's/.*"max_temp_c":([0-9]+).*/\1/p')
+	ts=$(printf '%s' "$raw" | sed -nE 's/.*"finished_at":"([^"]*)".*/\1/p')
+	loads=$(printf '%s' "$raw" | sed -nE 's/.*"loads":(\[[^]]*\]).*/\1/p')
+	[[ "$el" =~ ^[0-9]+$ ]] || el=0
+	[[ "$dur" =~ ^[0-9]+$ ]] || dur=$((AGING_MINUTES * 60))
+	[[ "$max" =~ ^[0-9]+$ ]] || max=0
+	[ -n "$loads" ] || loads='[]'
+	clock=$(printf '%02d:%02d' $((el / 60)) $((el % 60)))
+	now_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+	fin_ts=${ts:-$now_iso}
+	reason="aging interrupted unexpectedly (watchdog reset or power loss, last checkpoint ${clock}, max ${max}C)"
+	rm -f "$AGING_FAIL.screen"
+	{
+		echo "$reason"
+		echo "at $clock of $(printf '%02d:00' $((dur / 60))), max ${max}C, $fin_ts"
+	} | tr -cd '[:print:]\n' | atomic_write_file "$AGING_FAIL" || return 1
+	printf '{"aging":"FAIL","status":"fail","seconds":%d,"elapsed_s":%d,"target_s":%d,"temp_c":0,"max_temp":%d,"max_temp_c":%d,"limit_temp_c":%d,"loads":%s,"reason":"%s","fail_reason":"%s","time":"%s","finished_at":"%s"}\n' \
+		"$el" "$el" "$dur" "$max" "$max" "$AGING_THERMAL_MAX_C" "$loads" \
+		"$(json_esc "$reason")" "$(json_esc "$reason")" "$(json_esc "$fin_ts")" "$(json_esc "$fin_ts")" |
+		atomic_write_file "$AGING_RESULT" || return 1
+	rm -f "$AGING_CHECKPOINT"
+	sync
+	echo "aging FAIL (recovered interrupted checkpoint at ${clock}, max ${max}C)"
+	return 0
 }
 
 aging_run() {
-	local dur=$((AGING_MINUTES * 60)) t0 el=0 temp max=0 fail= pids= p sn i r clock
+	local dur=$((AGING_MINUTES * 60)) t0 el=0 temp max=0 fail= pids= p sn i r clock last_cp=-1 now_iso
 	local -A load_pid=()
 	local h264=/tmp/factory-ctl-aging.h264
 	if ! mountpoint -q /userdata; then
@@ -347,10 +434,26 @@ aging_run() {
 		return 1
 	fi
 	sn=$(sn_get)
+	# 启动新老化前清理旧持久化结论、残留检查点与旧 screen,防止历史数据污染本次结果
+	rm -f "$AGING_RESULT" "$AGING_CHECKPOINT" "$AGING_FAIL.screen"
 	rm -rf $AG
 	mkdir -p $AG
 	SCREEN=$AG/screen
 	led aging
+	# 正常 reboot/poweroff/systemctl stop 时停负载并清理检查点,避免下次开机误判异常中断
+	aging_on_signal() {
+		local sp
+		trap - TERM INT
+		for sp in $pids; do
+			kill "$sp" 2>/dev/null
+			pkill -P "$sp" 2>/dev/null
+		done
+		wait 2>/dev/null
+		rm -f "$h264" "$AGING_CHECKPOINT"
+		sync 2>/dev/null || true
+		exit 0
+	}
+	trap aging_on_signal TERM INT
 	for i in 1 2 3; do
 		aging_load ddr$i memtester 256M 1 &
 		load_pid[ddr$i]=$!
@@ -374,7 +477,6 @@ aging_run() {
 			[ "$temp" -gt $max ] && max=$temp
 			[ "$temp" -lt "$AGING_THERMAL_MAX_C" ] || fail=${fail:-"thermal ${temp}C >= ${AGING_THERMAL_MAX_C}C"}
 		fi
-		: > $SCREEN
 		for i in ddr1 ddr2 ddr3 npu venc; do
 			# memtester 出错后仍跑完整轮(256M 约 18 分钟)才返回非零,错误先出现在本轮输出里
 			if [ ! -f $AG/$i.fail ] && [ "${i#ddr}" != "$i" ] && grep -aq FAILURE $AG/$i.last 2>/dev/null; then
@@ -386,18 +488,22 @@ aging_run() {
 			fi
 			if [ -f $AG/$i.fail ]; then
 				fail=${fail:-"$i $(cat $AG/$i.fail)"}
-				echo "$i|FAIL||$(cat $AG/$i.fail)" >> $SCREEN
-			else
-				echo "$i|RUN||$(cat $AG/$i.rounds 2>/dev/null || echo 0) rounds" >> $SCREEN
 			fi
 		done
-		echo "thermal|$([ "$fail" != "thermal sensor unreadable" ] && [ "$temp" -lt "$AGING_THERMAL_MAX_C" ] && echo OK || echo FAIL)||now ${temp}C, max ${max}C, limit ${AGING_THERMAL_MAX_C}C" >> $SCREEN
+		aging_render_screen "$temp" "$max" "$fail"
 		aging_write_progress running "$el" "$dur" "$temp" "$max" "$fail"
+		# 跑满 60 秒后写首份检查点,此后每 5 分钟原子落盘,避开刚开机 1 分钟内测试拔插误锁 FAIL
+		if [ -z "$fail" ] && [ "$el" -ge 60 ] && { [ "$last_cp" -lt 0 ] || [ $((el - last_cp)) -ge "$AGING_CHECKPOINT_INTERVAL" ]; }; then
+			aging_build_json running "$el" "$dur" "$temp" "$max" "" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" |
+				atomic_write_file "$AGING_CHECKPOINT" 2>/dev/null || true
+			last_cp=$el
+		fi
 		[ -n "$fail" ] || [ $el -ge $dur ] && break
 		draw 44 "AGING  $(printf '%02d:%02d / %02d:00' $((el / 60)) $((el % 60)) $AGING_MINUTES)   SN=$sn" \
-			"do not power off - aging restarts from zero after power loss"
+			"do not cut power - unexpected power loss after 1 min records interruption fail"
 		sleep 10
 	done
+	trap - TERM INT
 	# 只停自己起的负载:先停循环,再停它们手上正在跑的那一轮
 	for p in $pids; do
 		kill $p 2>/dev/null
@@ -410,17 +516,29 @@ aging_run() {
 		[ -f $AG/$i.fail ] && { fail="$i $(cat $AG/$i.fail)"; break; }
 	done
 	[ -n "$fail" ] || for i in ddr1 ddr2 ddr3; do
-		grep -aq FAILURE $AG/$i.last 2>/dev/null && { fail="$i memtester FAILURE in last round"; break; }
+		if grep -aq FAILURE $AG/$i.last 2>/dev/null; then
+			[ -f "$AG/$i.fail" ] || echo "memtester FAILURE in last round" > "$AG/$i.fail"
+			fail="$i memtester FAILURE in last round"
+			break
+		fi
 	done
 	[ -n "$fail" ] || for i in ddr1 ddr2 ddr3 npu venc; do
 		r=$(cat $AG/$i.rounds 2>/dev/null || echo 0)
 		[[ "$r" =~ ^[0-9]+$ ]] || r=0
-		[ "$r" -ge 1 ] || { fail="$i completed 0 rounds"; break; }
+		if [ "$r" -lt 1 ]; then
+			[ -f "$AG/$i.fail" ] || echo "completed 0 rounds" > "$AG/$i.fail"
+			fail="$i completed 0 rounds"
+			break
+		fi
 	done
+	# 复查后统一刷新一次 $SCREEN,确保尾轮失败/0 轮失败如实写入 .screen
+	aging_render_screen "$temp" "$max" "$fail"
 	clock=$(printf '%02d:%02d' $((el / 60)) $((el % 60)))
+	now_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 	if [ -n "$fail" ]; then
-		aging_write_progress fail "$el" "$dur" "$temp" "$max" "$fail" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-		printf '{"aging":"FAIL","reason":"%s","seconds":%d,"max_temp":%d}\n' "$(json_esc "$fail")" $el $max > $FACTORY_RUN/aging.json
+		aging_write_progress fail "$el" "$dur" "$temp" "$max" "$fail" "$now_iso"
+		aging_build_json fail "$el" "$dur" "$temp" "$max" "$fail" "$now_iso" | atomic_write_file "$FACTORY_RUN/aging.json"
+		aging_build_json fail "$el" "$dur" "$temp" "$max" "$fail" "$now_iso" | atomic_write_file "$AGING_RESULT"
 		# 第 1 行原因,第 2 行时间与温度,其后是出错那一路的现场:memtester 的 FAILURE 行(地址与数据),
 		# 其他负载取最后几行输出。memtester 进度用退格覆盖,先把退格、回车换成换行再取
 		{
@@ -432,16 +550,19 @@ aging_run() {
 				*) [ -f $AG/$i.fail ] && tail -3 $AG/$i.last 2>/dev/null ;;
 				esac | sed "s/^ */$i: /"
 			done
-		} | tr -cd '[:print:]\n' > $AGING_FAIL
-		cp $SCREEN $AGING_FAIL.screen
+		} | tr -cd '[:print:]\n' | atomic_write_file "$AGING_FAIL"
+		atomic_copy_file "$SCREEN" "$AGING_FAIL.screen"
+		rm -f "$AGING_CHECKPOINT"
 		sync
 		aging_fail_show
 		echo "aging FAIL after ${el}s: $fail"
 		return 1
 	fi
-	aging_write_progress pass "$el" "$dur" "$temp" "$max" "" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-	printf '{"aging":"PASS","seconds":%d,"max_temp":%d,"time":"%s"}\n' $el $max "$(date -Iseconds)" > $FACTORY_RUN/aging.json
-	cp $FACTORY_RUN/aging.json $AGING_RESULT
+	aging_write_progress pass "$el" "$dur" "$temp" "$max" "" "$now_iso"
+	aging_build_json pass "$el" "$dur" "$temp" "$max" "" "$now_iso" | atomic_write_file "$FACTORY_RUN/aging.json"
+	atomic_copy_file "$FACTORY_RUN/aging.json" "$AGING_RESULT"
+	rm -f "$AGING_CHECKPOINT"
+	sync
 	stage_set aging-pass || { led fail; draw 41 "AGING DONE but stage write failed" "send to repair"; return 1; }
 	led pass
 	draw 42 "AGING PASS  ${AGING_MINUTES} min   SN=$sn" "power off and move to assembly"
@@ -522,6 +643,8 @@ cmd_auto() {
 			draw 41 "USERDATA NOT MOUNTED" "/userdata mount failed - send to repair"
 		elif [ -f $AGING_FAIL ]; then
 			aging_fail_show
+		elif aging_recover_interrupted_checkpoint; then
+			aging_fail_show
 		else
 			aging_run
 		fi
@@ -529,11 +652,21 @@ cmd_auto() {
 	finish)
 		# 组装后上电:默认 FACTORY_AUTO_FINISH=1 自动 3 秒免 PC 出货;设为 0 时等待 PC 工装触发 finish
 		: > "$SCREEN"
+		local ag_brief="" ag_raw ag_el ag_max
+		if [ -s "$AGING_RESULT" ]; then
+			ag_raw=$(cat "$AGING_RESULT" 2>/dev/null || true)
+			ag_el=$(printf '%s' "$ag_raw" | sed -nE 's/.*"elapsed_s":([0-9]+).*/\1/p')
+			[ -n "$ag_el" ] || ag_el=$(printf '%s' "$ag_raw" | sed -nE 's/.*"seconds":([0-9]+).*/\1/p')
+			ag_max=$(printf '%s' "$ag_raw" | sed -nE 's/.*"max_temp_c":([0-9]+).*/\1/p')
+			[ -n "$ag_max" ] || ag_max=$(printf '%s' "$ag_raw" | sed -nE 's/.*"max_temp":([0-9]+).*/\1/p')
+			[ -n "$ag_el" ] && ag_brief="$((ag_el / 60))min"
+			[ -n "$ag_max" ] && ag_brief="${ag_brief:+$ag_brief }max ${ag_max}C"
+		fi
 		if [ "${FACTORY_AUTO_FINISH:-1}" = 1 ]; then
 			# 0.1s 快闪提示正在做证书复验与清场、勿断电
 			led busy
 			draw 42 "FINISHING   SN=$(sn_get)" \
-				"factory flow complete - rebooting into normal mode   $(tr -d '{}"' < $AGING_RESULT 2>/dev/null | tr ',' ' ')"
+				"factory flow complete - rebooting into normal mode${ag_brief:+   $ag_brief}"
 			sleep 3
 			if ! cmd_finish --reboot 2>"$FACTORY_RUN/finish.err"; then
 				cat "$FACTORY_RUN/finish.err" >&2
@@ -544,7 +677,7 @@ cmd_auto() {
 		else
 			led pass
 			draw 42 "AGING PASS   SN=$(sn_get)" \
-				"waiting for PC tool to trigger finish   $(tr -d '{}"' < $AGING_RESULT 2>/dev/null | tr ',' ' ')"
+				"waiting for PC tool to trigger finish${ag_brief:+   $ag_brief}"
 		fi
 		;;
 	novendor)
@@ -864,8 +997,9 @@ cmd_stage() {
 	[ "$1" = set ] && [ $# = 2 ] || usage
 	case "$2" in pcba | pcba-pass | aging-pass | shipped) ;; *) echo "invalid stage: $2" >&2; return 2 ;; esac
 	stage_set "$2" || return 1
-	# 维修后重新老化:改阶段即清掉上次的老化失败记录,否则下次开机仍只显示失败
-	rm -f $AGING_FAIL $AGING_FAIL.screen
+	# 维修后重新老化:改阶段即清掉上次的老化失败记录、历史结论与检查点,否则下次开机仍显示旧状态
+	rm -f "$AGING_FAIL" "$AGING_FAIL.screen" "$AGING_RESULT" "$AGING_CHECKPOINT"
+	sync
 	echo "stage -> $2 (takes effect after reboot)"
 }
 

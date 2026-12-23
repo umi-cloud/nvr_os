@@ -127,28 +127,69 @@ func (s *Server) readRealMACs() []string {
 }
 
 // collectAgingStatus 按优先级解析老化实时进度与历史结论，兼容 nvr-os 与 ipc-os 两种持久化 JSON 结构。
+// 优先级：PCBA 阶段直接 idle → 实时进度（不与 aging-fail 冲突且非陈旧 pass）→ aging-fail 优先 → 持久化 aging.json → stage 兜底。
 func (s *Server) collectAgingStatus(stage string) proto.AgingStatus {
-	// 1. 优先读取实时进度 /run/factory-ctl/aging-progress.json
+	if stage == "" || stage == "pcba" {
+		return proto.AgingStatus{Status: "idle"}
+	}
+
+	failRaw := s.readTrimmed(DefaultAgingFailFile)
+
+	// 1. 优先读取实时进度 /run/factory-ctl/aging-progress.json（若 aging-fail 存在则仅放行 fail 态，且非 aging-pass 屏蔽陈旧 pass）
 	if raw := s.readTrimmed(DefaultAgingProgressFile); raw != "" {
 		var prog proto.AgingStatus
 		if err := json.Unmarshal([]byte(raw), &prog); err == nil && prog.Status != "" {
-			return prog
+			allowByFail := failRaw == "" || strings.EqualFold(prog.Status, "fail")
+			allowByPass := !strings.EqualFold(prog.Status, "pass") || stage == "aging-pass"
+			if allowByFail && allowByPass {
+				return prog
+			}
 		}
 	}
 
-	// 2. 回退读取持久化结论 /userdata/.factory-ctl-aging.json（兼容 nvr-os 与 ipc-os）
+	// 2. 存在老化失败现场文件时优先判 fail（防止旧 /userdata/.factory-ctl-aging.json PASS 残余截胡）
+	if failRaw != "" {
+		ag := proto.ParseAgingFailText(failRaw)
+		if raw := s.readTrimmed(DefaultAgingJSONFile); raw != "" {
+			if persisted, ok := proto.ParsePersistedAgingJSON(raw); ok && persisted.Status == "fail" {
+				if ag.ElapsedS == 0 {
+					ag.ElapsedS = persisted.ElapsedS
+				}
+				if ag.TargetS == 0 {
+					ag.TargetS = persisted.TargetS
+				}
+				if ag.MaxTempC == 0 {
+					ag.MaxTempC = persisted.MaxTempC
+				}
+				if ag.LimitTempC == 0 {
+					ag.LimitTempC = persisted.LimitTempC
+				}
+				if ag.FinishedAt == "" {
+					ag.FinishedAt = persisted.FinishedAt
+				}
+				if len(ag.Loads) == 0 && len(persisted.Loads) > 0 {
+					ag.Loads = persisted.Loads
+				}
+			}
+		}
+		if len(ag.Loads) == 0 {
+			scrRaw := s.readTrimmed(DefaultAgingFailFile + ".screen")
+			if scrRaw == "" {
+				scrRaw = s.readTrimmed(DefaultAgingScrFile)
+			}
+			if scrRaw != "" {
+				ag.Loads = proto.ParseAgingScreenLoads(scrRaw)
+			}
+		}
+		return ag
+	}
+
+	// 3. 回退读取持久化结论 /userdata/.factory-ctl-aging.json（非 aging-pass 阶段忽略陈旧 pass JSON）
 	if raw := s.readTrimmed(DefaultAgingJSONFile); raw != "" {
-		if ag, ok := ParsePersistedAgingJSON(raw); ok {
-			return ag
-		}
-	}
-
-	// 3. 回退读取老化失败现场 /userdata/.factory-ctl-aging-fail
-	if failRaw := s.readTrimmed(DefaultAgingFailFile); failRaw != "" {
-		firstLine := strings.SplitN(failRaw, "\n", 2)[0]
-		return proto.AgingStatus{
-			Status:     "fail",
-			FailReason: strings.TrimSpace(firstLine),
+		if ag, ok := proto.ParsePersistedAgingJSON(raw); ok {
+			if ag.Status != "pass" || stage == "aging-pass" {
+				return ag
+			}
 		}
 	}
 
@@ -161,51 +202,9 @@ func (s *Server) collectAgingStatus(stage string) proto.AgingStatus {
 	return proto.AgingStatus{Status: "idle"}
 }
 
-// ParsePersistedAgingJSON 兼容解析 nvr-os 与 ipc-os 两种 /userdata/.factory-ctl-aging.json。
-// - nvr-os: {"aging":"PASS","seconds":7200,"max_temp":68,"time":"..."}
-// - ipc-os: {"status":"pass","minutes":120,"max_temp_c":64,"ddr_rounds":8,"npu_rounds":200,"finished_at":"..."}
+// ParsePersistedAgingJSON 转发至公共 proto.ParsePersistedAgingJSON，保持调用兼容。
 func ParsePersistedAgingJSON(raw string) (proto.AgingStatus, bool) {
-	var m map[string]any
-	if err := json.Unmarshal([]byte(raw), &m); err != nil {
-		return proto.AgingStatus{}, false
-	}
-	ag := proto.AgingStatus{Status: "idle"}
-
-	if v, ok := m["status"].(string); ok && v != "" {
-		ag.Status = strings.ToLower(strings.TrimSpace(v))
-	} else if v, ok := m["aging"].(string); ok && v != "" {
-		ag.Status = strings.ToLower(strings.TrimSpace(v))
-	}
-	if v, ok := m["seconds"].(float64); ok && v > 0 {
-		ag.ElapsedS = int(v)
-		ag.TargetS = int(v)
-	}
-	if v, ok := m["minutes"].(float64); ok && v > 0 {
-		ag.ElapsedS = int(v) * 60
-		ag.TargetS = int(v) * 60
-	}
-	if v, ok := m["max_temp_c"].(float64); ok {
-		ag.MaxTempC = int(v)
-	} else if v, ok := m["max_temp"].(float64); ok {
-		ag.MaxTempC = int(v)
-	}
-	if v, ok := m["reason"].(string); ok && v != "" {
-		ag.FailReason = v
-	} else if v, ok := m["fail_reason"].(string); ok && v != "" {
-		ag.FailReason = v
-	}
-	if v, ok := m["finished_at"].(string); ok && v != "" {
-		ag.FinishedAt = v
-	} else if v, ok := m["time"].(string); ok && v != "" {
-		ag.FinishedAt = v
-	}
-	if v, ok := m["ddr_rounds"].(float64); ok {
-		ag.Loads = append(ag.Loads, proto.AgingLoad{Name: "ddr", Rounds: int(v), Status: ag.Status})
-	}
-	if v, ok := m["npu_rounds"].(float64); ok {
-		ag.Loads = append(ag.Loads, proto.AgingLoad{Name: "npu", Rounds: int(v), Status: ag.Status})
-	}
-	return ag, ag.Status != "idle"
+	return proto.ParsePersistedAgingJSON(raw)
 }
 
 func (s *Server) readRecentLog() string {

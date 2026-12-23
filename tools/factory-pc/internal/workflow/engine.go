@@ -138,12 +138,20 @@ func (e *Engine) InspectWithStatus(ctx context.Context, ip string, st proto.Stat
 	snap.AgingFail = st.AgingFail
 	snap.AgingScreen = st.AgingScreen
 	snap.AgingSummary = st.AgingSummary
+	enrichAgingFromFallback(&snap)
+	var failedItems []string
+	for _, it := range st.Items {
+		if !it.Pass && !it.Skip {
+			failedItems = append(failedItems, it.Item)
+		}
+	}
 	snap.Result = board.TestSummary{
 		Board:    st.Board,
 		Stage:    st.Stage,
 		SN:       st.SN,
 		Status:   st.Overall,
 		FullPass: st.FullPass,
+		Failed:   failedItems,
 		Items:    st.Items,
 	}
 
@@ -168,6 +176,45 @@ func (e *Engine) InspectWithStatus(ctx context.Context, ip string, st proto.Stat
 	}
 
 	return snap
+}
+
+// enrichAgingFromFallback 针对断电重启后的老化失败板（或未刷固件的旧版板端 agent），
+// 从 aging_fail 与 aging_screen 回填失败状态、时长、峰值温度与负载明细，
+// 避免页面出现 0/0 分钟、0°C、0% 或被旧 PASS 覆盖的误导展示。
+func enrichAgingFromFallback(snap *BoardSnapshot) {
+	if snap == nil {
+		return
+	}
+	if strings.TrimSpace(snap.AgingFail) != "" {
+		parsed := proto.ParseAgingFailText(snap.AgingFail)
+		if snap.Aging.Status != "fail" {
+			// 旧板端或陈旧 PASS/running 数据整体丢弃，避免旧 Loads/TempC/ElapsedS 污染失败视图
+			snap.Aging = parsed
+		} else {
+			if snap.Aging.FailReason == "" && parsed.FailReason != "" {
+				snap.Aging.FailReason = parsed.FailReason
+			}
+			if snap.Aging.ElapsedS == 0 && parsed.ElapsedS > 0 {
+				snap.Aging.ElapsedS = parsed.ElapsedS
+			}
+			if snap.Aging.TargetS == 0 && parsed.TargetS > 0 {
+				snap.Aging.TargetS = parsed.TargetS
+			}
+			if snap.Aging.MaxTempC == 0 && parsed.MaxTempC > 0 {
+				snap.Aging.MaxTempC = parsed.MaxTempC
+			}
+			if snap.Aging.FinishedAt == "" && parsed.FinishedAt != "" {
+				snap.Aging.FinishedAt = parsed.FinishedAt
+			}
+		}
+	}
+	if snap.Aging.TempC == 0 && snap.Device.TempC > 0 &&
+		(snap.Aging.Status != "" && snap.Aging.Status != "idle" || strings.TrimSpace(snap.AgingFail) != "") {
+		snap.Aging.TempC = snap.Device.TempC
+	}
+	if len(snap.Aging.Loads) == 0 && strings.TrimSpace(snap.AgingScreen) != "" {
+		snap.Aging.Loads = proto.ParseAgingScreenLoads(snap.AgingScreen)
+	}
 }
 
 // ProvisionAndSign 执行方案 B 的 PCBA 原子写号发证流：

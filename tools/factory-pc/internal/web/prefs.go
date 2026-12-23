@@ -24,7 +24,7 @@ type UIPrefs struct {
 func defaultPrefs() UIPrefs {
 	soundOn := true
 	return UIPrefs{
-		InputMode:     "scan",
+		InputMode:     "", // 留空表示未手工指定，首次导入号池时可自动切换号池模式
 		SoundEnabled:  &soundOn,
 		DHCPAutoStart: true,
 		DHCP: dhcpserver.Options{

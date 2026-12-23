@@ -13,11 +13,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"factory-pc/internal/agent"
 	"factory-pc/internal/agentclient"
+	"factory-pc/internal/board"
 	"factory-pc/internal/ledger"
 	"factory-pc/internal/pki"
 	"factory-pc/internal/proto"
@@ -195,19 +197,19 @@ func TestEndToEndPlanBProvisionIdempotentAnd409Guards(t *testing.T) {
 		t.Fatalf("expected 409 on wrong expected_stage, got %v", err)
 	}
 
-	// 启动模拟云平台（首次模拟断网/500，第二次成功签发）
-	failFirst := true
-	pkiCalls := 0
+	// 启动模拟云平台（首次写号期间持续 500 模拟断网，手动重扫前恢复）
+	var pkiOutage atomic.Bool
+	pkiOutage.Store(true)
+	var pkiCalls atomic.Int32
 	pkiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		pkiCalls++
+		pkiCalls.Add(1)
 		var req map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		if req["enroll_token"] != secretTok {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		if failFirst {
-			failFirst = false
+		if pkiOutage.Load() {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"message":"temporary outage"}`))
 			return
@@ -267,6 +269,7 @@ func TestEndToEndPlanBProvisionIdempotentAnd409Guards(t *testing.T) {
 	}
 
 	// 重扫同 SN 幂等重试：跳过 provision --defer-pass，复用密钥完成发证并推进至 pcba-pass
+	pkiOutage.Store(false)
 	snap2, err := eng.Inspect(context.Background(), ip)
 	if err != nil {
 		t.Fatalf("second Inspect failed: %v", err)
@@ -277,8 +280,8 @@ func TestEndToEndPlanBProvisionIdempotentAnd409Guards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("idempotent retry failed: %v", err)
 	}
-	if !res.SkippedWrite || res.StageAfter != "pcba-pass" || res.CertSN != "CERT999" || pkiCalls != 2 {
-		t.Fatalf("unexpected retry result: %+v pkiCalls=%d", res, pkiCalls)
+	if !res.SkippedWrite || res.StageAfter != "pcba-pass" || res.CertSN != "CERT999" || pkiCalls.Load() != 4 {
+		t.Fatalf("unexpected retry result: %+v pkiCalls=%d", res, pkiCalls.Load())
 	}
 
 	// 安全红线：板端任何执行参数与 CSV 台账绝不含 token 明文
@@ -404,5 +407,94 @@ func TestT4LedgerUnwritablePrecheckAndNoSwallow(t *testing.T) {
 	}
 	if !res.NeedsReconcile || res.LedgerError == "" {
 		t.Fatalf("T4 FAILED: CSV write error was swallowed! res=%+v", res)
+	}
+}
+
+func TestEnrichAgingFromFallback(t *testing.T) {
+	eng := &Engine{Now: func() time.Time { return time.Date(2026, 12, 23, 3, 0, 0, 0, time.UTC) }}
+	snap := eng.InspectWithStatus(context.Background(), "192.168.10.100", proto.StatusResponse{
+		OK:        true,
+		OSFamily:  "nvr-os",
+		Board:     "rv1126b-sata",
+		MACCount:  2,
+		Stage:     "pcba-pass",
+		SN:        "SZNVRB1126001964",
+		UTCTime:   "2026-12-23T03:00:00Z",
+		Device:    proto.DeviceInfo{TempC: 28},
+		Aging:     proto.AgingStatus{Status: "fail", FailReason: "thermal 85C >= 85C"},
+		AgingFail: "thermal 85C >= 85C\nat 86:10 of 120:00, max 85C, 2026-12-22 20:09:05",
+		AgingScreen: "ddr1|RUN||4 rounds\nnpu|RUN||300 rounds\nvenc|FAIL||oom\nthermal|FAIL||now 85C, max 85C, limit 85C",
+	})
+	if snap.Aging.ElapsedS != 86*60+10 || snap.Aging.TargetS != 120*60 || snap.Aging.MaxTempC != 85 || snap.Aging.TempC != 28 {
+		t.Fatalf("unexpected enriched aging: %+v", snap.Aging)
+	}
+	if len(snap.Aging.Loads) != 3 || snap.Aging.Loads[0].Rounds != 4 || snap.Aging.Loads[2].Status != "fail" {
+		t.Fatalf("unexpected enriched loads: %+v", snap.Aging.Loads)
+	}
+}
+
+func TestEnrichAgingFromFallbackOverridesStalePass(t *testing.T) {
+	eng := &Engine{Now: func() time.Time { return time.Date(2026, 12, 23, 3, 0, 0, 0, time.UTC) }}
+	// 兼容旧板端 agent：残留旧 PASS JSON 导致 Aging.Status="pass"，但 AgingFail 非空时必须强制覆盖为 fail
+	snap := eng.InspectWithStatus(context.Background(), "192.168.10.101", proto.StatusResponse{
+		OK:          true,
+		OSFamily:    "nvr-os",
+		Board:       "rv1126b-sata",
+		MACCount:    2,
+		Stage:       "pcba-pass",
+		SN:          "SZNVRB1126001948",
+		UTCTime:     "2026-12-23T03:00:00Z",
+		Device:      proto.DeviceInfo{TempC: 38},
+		Aging:       proto.AgingStatus{Status: "pass", ElapsedS: 7200, TargetS: 7200, MaxTempC: 68},
+		AgingFail:   "ddr2 exited unexpectedly\nat 45:30 of 120:00, max 88C, 2026-12-23 02:10:00",
+		AgingScreen: "ddr1|RUN||5 rounds\nddr2|FAIL||load process exited (rounds=3) | oom\nnpu|OK||120 rounds",
+	})
+	if snap.Aging.Status != "fail" || snap.Aging.ElapsedS != 45*60+30 || snap.Aging.MaxTempC != 88 || snap.Aging.TempC != 38 {
+		t.Fatalf("stale pass must be overridden by aging_fail: %+v", snap.Aging)
+	}
+	if len(snap.Aging.Loads) != 3 || snap.Aging.Loads[1].Rounds != 3 || !strings.Contains(snap.Aging.Loads[1].Message, "| oom") {
+		t.Fatalf("unexpected loads parsing: %+v", snap.Aging.Loads)
+	}
+
+	// 无 AgingScreen 时，整体重置必须清除旧 PASS 残留的 Loads 与 TempC（仅回填当前 Device.TempC）
+	snapNoScreen := eng.InspectWithStatus(context.Background(), "192.168.10.102", proto.StatusResponse{
+		OK:       true,
+		OSFamily: "nvr-os",
+		Board:    "rv1126b-sata",
+		MACCount: 2,
+		Stage:    "pcba-pass",
+		SN:       "SZNVRB1126001949",
+		UTCTime:  "2026-12-23T03:00:00Z",
+		Device:   proto.DeviceInfo{TempC: 35},
+		Aging: proto.AgingStatus{
+			Status: "pass", ElapsedS: 7200, TargetS: 7200, TempC: 68, MaxTempC: 70,
+			Loads: []proto.AgingLoad{{Name: "ddr1", Rounds: 99, Status: "pass"}},
+		},
+		AgingFail: "USERDATA NOT MOUNTED",
+	})
+	if snapNoScreen.Aging.Status != "fail" || len(snapNoScreen.Aging.Loads) != 0 ||
+		snapNoScreen.Aging.ElapsedS != 0 || snapNoScreen.Aging.MaxTempC != 0 || snapNoScreen.Aging.TempC != 35 {
+		t.Fatalf("stale PASS fields must be cleared on reset: %+v", snapNoScreen.Aging)
+	}
+}
+
+func TestInspectWithStatusPopulatesResultFailed(t *testing.T) {
+	eng := &Engine{Now: func() time.Time { return time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC) }}
+	snap := eng.InspectWithStatus(context.Background(), "192.168.10.50", proto.StatusResponse{
+		OK:       true,
+		OSFamily: "nvr-os",
+		Board:    "rv1126b-sata",
+		MACCount: 2,
+		Overall:  "FAIL",
+		UTCTime:  "2026-12-23T06:00:00Z",
+		Items: []board.ItemResult{
+			{Item: "ddr", Pass: true},
+			{Item: "hdmi", Skip: true},
+			{Item: "sata", Pass: false, Msg: "no disk"},
+			{Item: "eth", Pass: false, Msg: "no link"},
+		},
+	})
+	if len(snap.Result.Failed) != 2 || snap.Result.Failed[0] != "sata" || snap.Result.Failed[1] != "eth" {
+		t.Fatalf("expected Result.Failed=[sata eth], got %v", snap.Result.Failed)
 	}
 }

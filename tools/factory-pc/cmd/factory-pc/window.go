@@ -5,6 +5,8 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -21,6 +23,7 @@ func buildAppWindowArgs(url, profileDir string) []string {
 		"--no-default-browser-check",
 		"--disable-extensions",
 		"--disable-sync",
+		"--disable-background-mode",
 		// 最大化启动，固定尺寸在 768 高的屏上会伸出屏幕；window-size 只作还原后的大小
 		"--start-maximized",
 		"--window-size=1280,720",
@@ -49,22 +52,49 @@ func findAppBrowser(candidates []string, statFn func(string) (os.FileInfo, error
 	return ""
 }
 
+const (
+	uiProfilePrefix = "factory-pc-ui-"
+	staleProfileAge = 24 * time.Hour
+)
+
+// cleanupStaleUIProfiles 清理异常断电或强杀后残留在临时目录超过 maxAge 的旧独立窗口配置目录。
+func cleanupStaleUIProfiles(tempDir string, maxAge time.Duration, now time.Time) {
+	entries, err := os.ReadDir(tempDir)
+	if err != nil {
+		return
+	}
+	cutoff := now.Add(-maxAge)
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), uiProfilePrefix) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = os.RemoveAll(filepath.Join(tempDir, entry.Name()))
+		}
+	}
+}
+
 // launchUI 优先以 Edge/Chrome 独立应用窗口（--app=）打开大屏；
-// 当窗口被用户正常关闭时调用 onWindowClosed 触发主程序优雅退出；
-// 若未检测到 Edge/Chrome 或独立窗口启动失败，则回退系统默认浏览器并保持服务运行。
-func launchUI(ctx context.Context, url string, onWindowClosed func()) {
+// 返回的 cleanup 函数须在主程序退出前调用，用于确定性终止残留窗口子进程并清理临时目录。
+func launchUI(ctx context.Context, url string, onWindowClosed func()) func() {
+	cleanupStaleUIProfiles(os.TempDir(), staleProfileAge, time.Now())
+
 	browser := findAppBrowser(appBrowserCandidates(), os.Stat, exec.LookPath)
 	if browser == "" {
 		log.Printf("未检测到 Edge/Chrome，回退系统默认浏览器打开 %s", url)
 		openDefaultBrowser(url)
-		return
+		return func() {}
 	}
 
-	profileDir, err := os.MkdirTemp("", "factory-pc-ui-*")
+	profileDir, err := os.MkdirTemp("", uiProfilePrefix+"*")
 	if err != nil {
 		log.Printf("创建独立窗口临时目录失败（%v），回退系统默认浏览器", err)
 		openDefaultBrowser(url)
-		return
+		return func() {}
 	}
 
 	cmd := exec.Command(browser, buildAppWindowArgs(url, profileDir)...)
@@ -73,19 +103,21 @@ func launchUI(ctx context.Context, url string, onWindowClosed func()) {
 		_ = os.RemoveAll(profileDir)
 		log.Printf("启动独立窗口失败（%v），回退系统默认浏览器", err)
 		openDefaultBrowser(url)
-		return
+		return func() {}
 	}
 	log.Printf("已启动独立桌面窗口：%s（%s）", url, browser)
 
+	browserDone := make(chan struct{})
 	go func() {
 		waitErr := cmd.Wait()
 		_ = os.RemoveAll(profileDir)
+		close(browserDone)
 		if ctx.Err() != nil {
 			return
 		}
 		elapsed := time.Since(started)
 		if shouldShutdownAfterWindowExit(elapsed, waitErr) {
-			log.Printf("独立桌面窗口已关闭（运行 %s），正在退出产测工装", elapsed.Round(time.Millisecond))
+			log.Printf("独立桌面窗口已关闭（运行 %s，err=%v），正在退出产测工装", elapsed.Round(time.Millisecond), waitErr)
 			if onWindowClosed != nil {
 				onWindowClosed()
 			}
@@ -94,11 +126,26 @@ func launchUI(ctx context.Context, url string, onWindowClosed func()) {
 		log.Printf("独立窗口启动后过快退出（%s, err=%v），保持后台服务并回退默认浏览器", elapsed.Round(time.Millisecond), waitErr)
 		openDefaultBrowser(url)
 	}()
+
+	return func() {
+		select {
+		case <-browserDone:
+			return
+		default:
+		}
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		select {
+		case <-browserDone:
+		case <-time.After(1 * time.Second):
+			_ = os.RemoveAll(profileDir)
+		}
+	}
 }
 
-func shouldShutdownAfterWindowExit(elapsed time.Duration, waitErr error) bool {
-	if elapsed < minStandaloneWindowLifetime {
-		return false
-	}
-	return waitErr == nil
+func shouldShutdownAfterWindowExit(elapsed time.Duration, _ error) bool {
+	// Windows Edge/Chrome 关闭独立窗口时经常返回非 0 退出码；
+	// 只要运行满 2 秒即说明已正常打开并由用户关闭，均应触发主程序退出。
+	return elapsed >= minStandaloneWindowLifetime
 }

@@ -256,7 +256,7 @@ func (m *Manager) Start(ctx context.Context, req Options) error {
 		return gwErr
 	}
 	if !target.HasIPv4(parsed.ServerIP.String()) {
-		err := fmt.Errorf("网卡 %q 尚未配置静态 IP %s（当前 IP：%v），请先点击「一键配置网卡与防火墙」", target.Name, parsed.ServerIP.String(), target.IPv4s)
+		err := fmt.Errorf("网卡 %q 尚未配置静态 IP %s（当前 IP：%v），请先点击「配置网卡 IP 与防火墙」", target.Name, parsed.ServerIP.String(), target.IPv4s)
 		m.setLastError(err.Error())
 		return err
 	}
@@ -354,6 +354,16 @@ func (m *Manager) ActiveIPs() []string {
 		return nil
 	}
 	return srv.leases.ActiveIPs()
+}
+
+// ClearLeases 清空当前运行中 DHCP 服务的全部租约记录。
+func (m *Manager) ClearLeases() {
+	m.mu.RLock()
+	srv := m.srv
+	m.mu.RUnlock()
+	if srv != nil {
+		srv.leases.Clear()
+	}
 }
 
 // SubnetCIDR 返回当前运行中 DHCP 服务所在子网 CIDR（未运行时返回空）。

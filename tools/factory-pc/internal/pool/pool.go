@@ -247,23 +247,81 @@ func normalizeStrictMAC(raw string) (string, error) {
 	return fmt.Sprintf("%s:%s:%s:%s:%s:%s", hex[0:2], hex[2:4], hex[4:6], hex[6:8], hex[8:10], hex[10:12]), nil
 }
 
+type ledgerScanCacheEntry struct {
+	fingerprint string
+	used        map[string]string
+}
+
+var (
+	ledgerScanMu    sync.Mutex
+	ledgerScanCache = make(map[string]ledgerScanCacheEntry)
+)
+
 // scanUsedLedgerSNs 扫描 <dir>/factory-log-*.csv 中已写号成功（PASS）的 SN，
-// 防止重复导入同一份号池 CSV 时对已出货/已写号 SN 再次分配。
+// 防止重复导入同一份号池 CSV 或扫码写号时对已出货/已写号 SN 再次分配。
+// 按目录下文件集合的 (文件名, 大小, 修改时间) 做轻量缓存；任一文件 Stat/Open/非 EOF 读错时不写缓存，
+// 避免 Windows Excel 占用台账 CSV 期间把残缺扫描结果缓存下来导致重号风险。
 func scanUsedLedgerSNs(dir string) map[string]string {
-	used := make(map[string]string)
-	files, err := filepath.Glob(filepath.Join(dir, "factory-log-*.csv"))
+	cleanDir := filepath.Clean(dir)
+	entries, err := os.ReadDir(cleanDir)
 	if err != nil {
-		return used
+		return make(map[string]string)
 	}
+	var files []string
+	var fpBuilder strings.Builder
+	cacheable := true
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, "factory-log-") || !strings.HasSuffix(name, ".csv") {
+			continue
+		}
+		fullPath := filepath.Join(cleanDir, name)
+		files = append(files, fullPath)
+		info, ierr := entry.Info()
+		if ierr != nil {
+			cacheable = false
+			continue
+		}
+		fmt.Fprintf(&fpBuilder, "%s:%d:%d;", name, info.Size(), info.ModTime().UnixNano())
+	}
+	if len(files) == 0 {
+		ledgerScanMu.Lock()
+		delete(ledgerScanCache, cleanDir)
+		ledgerScanMu.Unlock()
+		return make(map[string]string)
+	}
+	fp := fpBuilder.String()
+
+	if cacheable {
+		ledgerScanMu.Lock()
+		if cached, ok := ledgerScanCache[cleanDir]; ok && cached.fingerprint == fp {
+			out := make(map[string]string, len(cached.used))
+			for k, v := range cached.used {
+				out[k] = v
+			}
+			ledgerScanMu.Unlock()
+			return out
+		}
+		ledgerScanMu.Unlock()
+	}
+
+	used := make(map[string]string)
 	for _, file := range files {
 		f, err := os.Open(file)
 		if err != nil {
+			cacheable = false
 			continue
 		}
 		r := csv.NewReader(f)
 		r.FieldsPerRecord = -1
 		header, err := r.Read()
 		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				cacheable = false
+			}
 			_ = f.Close()
 			continue
 		}
@@ -287,6 +345,9 @@ func scanUsedLedgerSNs(dir string) map[string]string {
 		for {
 			rec, err := r.Read()
 			if err != nil {
+				if !errors.Is(err, io.EOF) {
+					cacheable = false
+				}
 				break
 			}
 			if snCol >= len(rec) || resCol >= len(rec) {
@@ -307,6 +368,15 @@ func scanUsedLedgerSNs(dir string) map[string]string {
 			}
 		}
 		_ = f.Close()
+	}
+	if cacheable {
+		cachedCopy := make(map[string]string, len(used))
+		for k, v := range used {
+			cachedCopy[k] = v
+		}
+		ledgerScanMu.Lock()
+		ledgerScanCache[cleanDir] = ledgerScanCacheEntry{fingerprint: fp, used: cachedCopy}
+		ledgerScanMu.Unlock()
 	}
 	return used
 }

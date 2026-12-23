@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ func TestBuildAppWindowArgs(t *testing.T) {
 		"--no-first-run",
 		"--no-default-browser-check",
 		"--disable-extensions",
+		"--disable-background-mode",
 		"--start-maximized",
 	} {
 		if !slices.Contains(args, want) {
@@ -62,10 +64,41 @@ func TestShouldShutdownAfterWindowExit(t *testing.T) {
 	if shouldShutdownAfterWindowExit(500*time.Millisecond, nil) {
 		t.Fatal("fast exit (<2s) should not shutdown server")
 	}
-	if shouldShutdownAfterWindowExit(5*time.Second, errors.New("crash")) {
-		t.Fatal("non-zero browser exit should not silently kill server")
+	if !shouldShutdownAfterWindowExit(5*time.Second, errors.New("exit status 1")) {
+		t.Fatal("normal lifetime exit with non-zero Edge/Chrome exit code should still shutdown server")
 	}
 	if !shouldShutdownAfterWindowExit(3*time.Second, nil) {
 		t.Fatal("normal standalone window close should trigger graceful shutdown")
+	}
+}
+
+func TestCleanupStaleUIProfiles(t *testing.T) {
+	tmp := t.TempDir()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	oldDir := filepath.Join(tmp, "factory-pc-ui-old")
+	freshDir := filepath.Join(tmp, "factory-pc-ui-fresh")
+	otherDir := filepath.Join(tmp, "other-app-old")
+	for _, d := range []string{oldDir, freshDir, otherDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldTime := now.Add(-48 * time.Hour)
+	freshTime := now.Add(-1 * time.Hour)
+	_ = os.Chtimes(oldDir, oldTime, oldTime)
+	_ = os.Chtimes(otherDir, oldTime, oldTime)
+	_ = os.Chtimes(freshDir, freshTime, freshTime)
+
+	cleanupStaleUIProfiles(tmp, 24*time.Hour, now)
+
+	if _, err := os.Stat(oldDir); !os.IsNotExist(err) {
+		t.Fatalf("expected stale profile dir removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(freshDir); err != nil {
+		t.Fatalf("fresh profile dir should be kept: %v", err)
+	}
+	if _, err := os.Stat(otherDir); err != nil {
+		t.Fatalf("unrelated dir should be kept: %v", err)
 	}
 }

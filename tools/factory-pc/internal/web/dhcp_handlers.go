@@ -310,3 +310,26 @@ func (s *Server) dhcpStatus() dhcpserver.Status {
 	}
 	return s.DHCP.Status()
 }
+
+func (s *Server) handleDHCPClearLeases(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "仅支持 POST"})
+		return
+	}
+	if s.DHCP == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "内置 DHCP 服务未初始化"})
+		return
+	}
+	s.mu.RLock()
+	busy := s.busy
+	s.mu.RUnlock()
+	if busy {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "当前正在执行写号/签发/收尾，禁止清空 DHCP 租约"})
+		return
+	}
+	s.DHCP.ClearLeases()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"status": s.dhcpStatus(),
+	})
+}
