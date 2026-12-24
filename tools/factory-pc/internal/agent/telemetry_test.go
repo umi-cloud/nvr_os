@@ -184,6 +184,32 @@ func TestCollectAgingStatusProgressPassShadowedByFailAndPCBAIdle(t *testing.T) {
 	}
 }
 
+func TestHandleStatusMarksPCAttachedFile(t *testing.T) {
+	marker := t.TempDir() + "/pc-attached"
+	srv, err := NewServer(Options{
+		Exec:           stubExec{stage: "aging-pass", sn: "SZNVRB1126001964"},
+		PCAttachedFile: marker,
+		ReadFile: func(p string) ([]byte, error) {
+			if p == DefaultBoardFile {
+				return []byte("rv1126b-sata\n"), nil
+			}
+			return nil, os.ErrNotExist
+		},
+		Now: func() time.Time { return time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, proto.PathStatus, nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if data, err := os.ReadFile(marker); err != nil || strings.TrimSpace(string(data)) != "1" {
+		t.Fatalf("expected pc-attached marker written, got err=%v data=%q", err, string(data))
+	}
+}
+
 type multiLineStageExec struct {
 	stageOut string
 }

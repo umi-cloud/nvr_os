@@ -24,16 +24,26 @@ type ErrorResponse struct {
 	Message string `json:"message"`
 }
 
+// NICLinkInfo 为单张物理网卡的实时链路信息（供组装终检核对双网口连线）。
+type NICLinkInfo struct {
+	Name      string `json:"name"`
+	MAC       string `json:"mac,omitempty"`
+	Carrier   bool   `json:"carrier"`
+	SpeedMbps int    `json:"speed_mbps,omitempty"`
+	IPv4      string `json:"ipv4,omitempty"`
+}
+
 // DeviceInfo 为主板硬件与系统基础信息。
 type DeviceInfo struct {
-	Kernel     string   `json:"kernel,omitempty"`
-	FWVersion  string   `json:"fw_version,omitempty"`
-	Slot       string   `json:"slot,omitempty"`
-	ChipSerial string   `json:"chip_serial,omitempty"`
-	UptimeS    int64    `json:"uptime_s"`
-	TempC      int      `json:"temp_c"`
-	MemTotalMB int      `json:"mem_total_mb"`
-	MACs       []string `json:"macs,omitempty"`
+	Kernel     string        `json:"kernel,omitempty"`
+	FWVersion  string        `json:"fw_version,omitempty"`
+	Slot       string        `json:"slot,omitempty"`
+	ChipSerial string        `json:"chip_serial,omitempty"`
+	UptimeS    int64         `json:"uptime_s"`
+	TempC      int           `json:"temp_c"`
+	MemTotalMB int           `json:"mem_total_mb"`
+	MACs       []string      `json:"macs,omitempty"`
+	NICLinks   []NICLinkInfo `json:"nic_links,omitempty"`
 }
 
 // AgingLoad 为单路老化负载状态（ddr1/ddr2/ddr3/npu/venc）。

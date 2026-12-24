@@ -26,9 +26,10 @@ const (
 	DefaultFactoryCtlBin = "/usr/local/sbin/factory-ctl"
 	DefaultBoardFile     = "/etc/nvr/board"
 	DefaultDTSerialFile  = "/proc/device-tree/serial-number"
-	DefaultAgingFailFile = "/userdata/.factory-ctl-aging-fail"
-	DefaultAgingScrFile  = "/run/factory-ctl/aging/screen"
-	DefaultAgingJSONFile = "/userdata/.factory-ctl-aging.json"
+	DefaultAgingFailFile  = "/userdata/.factory-ctl-aging-fail"
+	DefaultAgingScrFile   = "/run/factory-ctl/aging/screen"
+	DefaultAgingJSONFile  = "/userdata/.factory-ctl-aging.json"
+	DefaultPCAttachedFile = "/run/factory-ctl/pc-attached"
 )
 
 // ErrShippedBlocked 表示设备已出货（或老开发板“空 stage + 非空 SN”），硬锁禁止启动或提供服务。
@@ -56,8 +57,9 @@ type Options struct {
 	FactoryCtlBin string
 	FactoryKey    string
 	Exec          Executor
-	ReadFile      func(path string) ([]byte, error)
-	Now           func() time.Time
+	ReadFile       func(path string) ([]byte, error)
+	PCAttachedFile string // 非空时在收到 /api/v1/status 后落盘标记，通知 factory-ctl finish 取消自动倒计时
+	Now            func() time.Time
 	OnFinish      func(action string) // 写完 HTTP 200 响应后异步触发退出与关机/重启
 }
 
@@ -69,7 +71,9 @@ type Server struct {
 	exec       Executor
 	readFile   func(path string) ([]byte, error)
 	nowFn      func() time.Time
-	onFinish   func(action string)
+	onFinish       func(action string)
+	pcAttachedFile string
+	pcAttachedOnce sync.Once
 
 	opMu sync.Mutex // 串行化所有写操作，防并发写号/发证/收尾
 
@@ -130,21 +134,26 @@ func NewServer(opts Options) (*Server, error) {
 		ex = OSExecutor{}
 	}
 	rf := opts.ReadFile
+	pcAttached := strings.TrimSpace(opts.PCAttachedFile)
 	if rf == nil {
 		rf = os.ReadFile
+		if pcAttached == "" {
+			pcAttached = DefaultPCAttachedFile
+		}
 	}
 	nf := opts.Now
 	if nf == nil {
 		nf = time.Now
 	}
 	return &Server{
-		ctlBin:     bin,
-		factoryKey: strings.TrimSpace(opts.FactoryKey),
-		bootNonce:  hex.EncodeToString(nonceBytes[:]),
-		exec:       ex,
-		readFile:   rf,
-		nowFn:      nf,
-		onFinish:   opts.OnFinish,
+		ctlBin:         bin,
+		factoryKey:     strings.TrimSpace(opts.FactoryKey),
+		bootNonce:      hex.EncodeToString(nonceBytes[:]),
+		exec:           ex,
+		readFile:       rf,
+		nowFn:          nf,
+		onFinish:       opts.OnFinish,
+		pcAttachedFile: pcAttached,
 	}, nil
 }
 
@@ -219,6 +228,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "stage_read_failed", err.Error())
 		return
 	}
+	s.markPCAttached()
 
 	prof := s.detectProfile(ctx)
 	resOut, _, _ := s.exec.Run(ctx, s.ctlBin, "result")

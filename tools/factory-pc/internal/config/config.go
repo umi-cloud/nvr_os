@@ -16,7 +16,7 @@ const (
 	DefaultPKIURL       = "https://api.vis.chinac.net/api/v3/pki/factory/sign"
 	DefaultListenAddr   = "127.0.0.1:18090"
 	DefaultLogDir       = "logs"
-	DefaultFinishAction = "none"
+	DefaultFinishAction = "poweroff"
 	DefaultPollSec      = 2
 )
 

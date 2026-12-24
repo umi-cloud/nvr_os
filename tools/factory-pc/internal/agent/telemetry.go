@@ -3,6 +3,8 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
+	"net"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -31,8 +33,18 @@ func (s *Server) collectDeviceInfo() proto.DeviceInfo {
 	info.UptimeS = parseUptimeSeconds(s.readTrimmed("/proc/uptime"))
 	info.MemTotalMB = parseMemTotalMB(s.readTrimmed("/proc/meminfo"))
 	info.TempC = s.readMaxTempC()
-	info.MACs = s.readRealMACs()
+	info.MACs, info.NICLinks = s.readRealNICs()
 	return info
+}
+
+func (s *Server) markPCAttached() {
+	if s.pcAttachedFile == "" {
+		return
+	}
+	s.pcAttachedOnce.Do(func() {
+		_ = os.MkdirAll(filepath.Dir(s.pcAttachedFile), 0o755)
+		_ = os.WriteFile(s.pcAttachedFile, []byte("1\n"), 0o644)
+	})
 }
 
 func (s *Server) parseFWVersion() string {
@@ -105,10 +117,11 @@ func (s *Server) readMaxTempC() int {
 	return maxMC / 1000
 }
 
-func (s *Server) readRealMACs() []string {
+func (s *Server) readRealNICs() ([]string, []proto.NICLinkInfo) {
 	entries, _ := filepath.Glob("/sys/class/net/*")
 	sort.Strings(entries)
-	var out []string
+	var macs []string
+	var links []proto.NICLinkInfo
 	for _, dev := range entries {
 		name := filepath.Base(dev)
 		if name == "lo" || strings.HasPrefix(name, "docker") || strings.HasPrefix(name, "veth") || strings.HasPrefix(name, "br-") || strings.HasPrefix(name, "sit") {
@@ -120,10 +133,41 @@ func (s *Server) readRealMACs() []string {
 		}
 		mac := strings.ToLower(s.readTrimmed(filepath.Join(dev, "address")))
 		if mac != "" && mac != "00:00:00:00:00:00" {
-			out = append(out, fmt.Sprintf("%s=%s", name, mac))
+			macs = append(macs, fmt.Sprintf("%s=%s", name, mac))
+		}
+		carrier := s.readTrimmed(filepath.Join(dev, "carrier")) == "1"
+		speed := 0
+		if sp, err := strconv.Atoi(s.readTrimmed(filepath.Join(dev, "speed"))); err == nil && sp > 0 {
+			speed = sp
+		}
+		links = append(links, proto.NICLinkInfo{
+			Name:      name,
+			MAC:       mac,
+			Carrier:   carrier,
+			SpeedMbps: speed,
+			IPv4:      ifaceIPv4(name),
+		})
+	}
+	return macs, links
+}
+
+func ifaceIPv4(name string) string {
+	ifc, err := net.InterfaceByName(name)
+	if err != nil {
+		return ""
+	}
+	addrs, err := ifc.Addrs()
+	if err != nil {
+		return ""
+	}
+	for _, a := range addrs {
+		if ipnet, ok := a.(*net.IPNet); ok {
+			if ip4 := ipnet.IP.To4(); ip4 != nil && !ip4.IsLoopback() {
+				return ip4.String()
+			}
 		}
 	}
-	return out
+	return ""
 }
 
 // collectAgingStatus 按优先级解析老化实时进度与历史结论，兼容 nvr-os 与 ipc-os 两种持久化 JSON 结构。

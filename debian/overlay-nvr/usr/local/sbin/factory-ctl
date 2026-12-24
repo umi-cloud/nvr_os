@@ -21,6 +21,7 @@ SCREEN=$FACTORY_RUN/screen      # 屏幕列表数据源,每行 item|status|secon
 AG=$FACTORY_RUN/aging           # 老化各路负载的轮数、失败标记与最后一轮输出
 AGENT_BIN=/usr/local/sbin/factory-agent
 AGENT_PID=$FACTORY_RUN/agent.pid
+PC_ATTACHED=$FACTORY_RUN/pc-attached   # factory-agent 收到 PC 探测后创建，finish 阶段据此取消自动倒计时
 AGING_RESULT=/userdata/.factory-ctl-aging.json   # /run 重启即清空,老化结论另存;finish/stage set 时删除
 # 老化失败记录:老化架没有显示器,失败板断电后换工位接显示器看原因,所以失败细节存 userdata,
 # 下次开机直接显示、不再重跑老化(重跑会冲掉现场)。stage set 或 finish 时删除
@@ -77,6 +78,7 @@ led() {
 	in_factory && [ -d $LED ] || return 0
 	case "$1" in
 	busy) echo timer > $LED/trigger; echo 100 > $LED/delay_on; echo 100 > $LED/delay_off ;;
+	finish_wait) echo timer > $LED/trigger; echo 500 > $LED/delay_on; echo 500 > $LED/delay_off ;;
 	aging) echo heartbeat > $LED/trigger ;;
 	pass) echo default-on > $LED/trigger ;;
 	fail) echo timer > $LED/trigger; echo 1000 > $LED/delay_on; echo 1000 > $LED/delay_off ;;
@@ -650,9 +652,11 @@ cmd_auto() {
 		fi
 		;;
 	finish)
-		# 组装后上电:默认 FACTORY_AUTO_FINISH=1 自动 3 秒免 PC 出货;设为 0 时等待 PC 工装触发 finish
+		# 组装后上电终检:默认 FACTORY_AUTO_FINISH=1 时先 0.5s 匀闪等待 FACTORY_AUTO_FINISH_WAIT_SEC(默认 20s);
+		# 期间只要 PC 产测工装接入(创建 $PC_ATTACHED)即取消自动倒计时、交由 PC 点「出货收尾」记台账;
+		# 若无人连 PC(例如漏检直发客户),超时自动完成证书复验/清场并重启进正式模式。
 		: > "$SCREEN"
-		local ag_brief="" ag_raw ag_el ag_max
+		local ag_brief="" ag_raw ag_el ag_max wait_sec i pc_seen=0
 		if [ -s "$AGING_RESULT" ]; then
 			ag_raw=$(cat "$AGING_RESULT" 2>/dev/null || true)
 			ag_el=$(printf '%s' "$ag_raw" | sed -nE 's/.*"elapsed_s":([0-9]+).*/\1/p')
@@ -662,20 +666,35 @@ cmd_auto() {
 			[ -n "$ag_el" ] && ag_brief="$((ag_el / 60))min"
 			[ -n "$ag_max" ] && ag_brief="${ag_brief:+$ag_brief }max ${ag_max}C"
 		fi
+		led finish_wait
 		if [ "${FACTORY_AUTO_FINISH:-1}" = 1 ]; then
-			# 0.1s 快闪提示正在做证书复验与清场、勿断电
-			led busy
-			draw 42 "FINISHING   SN=$(sn_get)" \
-				"factory flow complete - rebooting into normal mode${ag_brief:+   $ag_brief}"
-			sleep 3
-			if ! cmd_finish --reboot 2>"$FACTORY_RUN/finish.err"; then
-				cat "$FACTORY_RUN/finish.err" >&2
-				led fail
-				draw 41 "FINISH FAILED   SN=$(sn_get)" \
-					"$(head -1 "$FACTORY_RUN/finish.err" | tr -cd '[:print:]' | cut -c1-80) - send to repair"
+			wait_sec=${FACTORY_AUTO_FINISH_WAIT_SEC:-20}
+			[[ "$wait_sec" =~ ^[0-9]+$ ]] || wait_sec=20
+			draw 42 "AGING PASS   SN=$(sn_get)" \
+				"auto-finish in ${wait_sec}s unless PC connects${ag_brief:+   $ag_brief}"
+			for i in $(seq 1 "$wait_sec"); do
+				if [ -e "$PC_ATTACHED" ]; then
+					pc_seen=1
+					break
+				fi
+				sleep 1
+			done
+			if [ "$pc_seen" = 1 ]; then
+				draw 42 "AGING PASS (PC)   SN=$(sn_get)" \
+					"PC connected - waiting for PC tool to trigger finish${ag_brief:+   $ag_brief}"
+			else
+				# 0.1s 快闪提示正在做证书复验与清场、勿断电
+				led busy
+				draw 42 "FINISHING   SN=$(sn_get)" \
+					"factory flow complete - rebooting into normal mode${ag_brief:+   $ag_brief}"
+				if ! cmd_finish --reboot 2>"$FACTORY_RUN/finish.err"; then
+					cat "$FACTORY_RUN/finish.err" >&2
+					led fail
+					draw 41 "FINISH FAILED   SN=$(sn_get)" \
+						"$(head -1 "$FACTORY_RUN/finish.err" | tr -cd '[:print:]' | cut -c1-80) - send to repair"
+				fi
 			fi
 		else
-			led pass
 			draw 42 "AGING PASS   SN=$(sn_get)" \
 				"waiting for PC tool to trigger finish${ag_brief:+   $ag_brief}"
 		fi

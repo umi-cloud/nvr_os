@@ -440,7 +440,8 @@
       </div>
 
       <div id="finishPanel" style="display:none;">
-        <p class="hint">老化已通过，可执行出货收尾。</p>
+        <p class="hint">老化已通过，请核对装机终检状态后执行出货收尾。</p>
+        <div id="finishQcSummary" class="hw-strip" style="margin:0 0 10px;"></div>
         <details style="margin:0 0 12px;">
           <summary>查看老化原始摘要</summary>
           <pre id="agingSummaryPre"></pre>
@@ -448,7 +449,16 @@
         <label id="qcWrap" style="display:none;margin:12px 0;font-size:14px;">
           <input id="qcCheck" type="checkbox"> 已完成外观与功能复检
         </label>
-        <button id="btnFinish" class="green btn-main" onclick="submitFinish()">出货收尾</button>
+        <div class="actions">
+          <label>收尾动作
+            <select id="finishActionSelect">
+              <option value="poweroff">关机装箱（推荐）</option>
+              <option value="reboot">重启验正式模式</option>
+              <option value="none">仅切出货态</option>
+            </select>
+          </label>
+          <button id="btnFinish" class="green btn-main" onclick="submitFinish()">出货收尾</button>
+        </div>
       </div>
 
       <div id="shippedPanel" style="display:none;">
@@ -513,6 +523,7 @@ let userChoseMode = false;
 let soundEnabled = true;
 let prefsInited = false;
 let sessionInputsInited = false;
+let finishActionInited = false;
 let sessionBusy = false;
 let refreshBusy = false;
 let poolOpBusy = false;
@@ -963,6 +974,22 @@ function render() {
     const ag = snap.aging || {};
     setBanner("green", "老化通过 — 可出货收尾", `时长 ${Math.floor((ag.elapsed_s||0)/60)} 分钟 · 峰值 ${ag.max_temp_c||0}°C`, meta);
     document.getElementById("finishPanel").style.display = "";
+    const links = dev.nic_links || [];
+    const nicChips = links.length
+      ? links.map(n => {
+          const st = n.carrier ? (n.speed_mbps > 0 ? `已连线 ${n.speed_mbps}M` : "已连线") : "未插线";
+          const cls = n.carrier ? "ok" : "warn";
+          return `<span><b>${esc(n.name)}</b><span class="pill ${cls}">${esc(st)}</span></span>`;
+        })
+      : [`<span><b>网口</b>${esc((dev.macs || []).join(", ") || "-")}</span>`];
+    const certChip = `<span><b>证书</b><span class="pill ${snap.cert_verified ? "ok" : "err"}">${snap.cert_verified ? "校验通过" : "异常"}</span></span>`;
+    const tempChip = `<span><b>当前温度</b>${dev.temp_c || 0}°C</span>`;
+    setHTMLIfChanged(document.getElementById("finishQcSummary"), [...nicChips, certChip, tempChip].join(""));
+    const actSel = document.getElementById("finishActionSelect");
+    if (actSel && !finishActionInited && state.finish_action) {
+      finishActionInited = true;
+      actSel.value = state.finish_action;
+    }
     setTextIfChanged(document.getElementById("agingSummaryPre"), snap.aging_summary || JSON.stringify(ag, null, 2));
     document.getElementById("qcWrap").style.display = prof.os_family === "ipc-os" ? "block" : "none";
     document.getElementById("btnFinish").disabled = actionSubmitting || !!state.busy;
@@ -1344,10 +1371,15 @@ async function submitFinish() {
   setActionButtonsBusy(true);
   showOutcome("正在执行出货收尾...", "");
   try {
+    const actSel = document.getElementById("finishActionSelect");
     const resp = await api("/api/finish", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...expectedPayload(), qc_confirmed: document.getElementById("qcCheck").checked })
+      body: JSON.stringify({
+        ...expectedPayload(),
+        qc_confirmed: document.getElementById("qcCheck").checked,
+        finish_action: (actSel && actSel.value) || "poweroff"
+      })
     });
     handleReconcileOutcome(resp);
     lastServerOutcomeKey = "";
