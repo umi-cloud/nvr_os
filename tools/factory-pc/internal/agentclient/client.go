@@ -145,13 +145,73 @@ func (c *HTTPClient) RunQC(ctx context.Context, ip string, req proto.QCRunReques
 	return out, err
 }
 
-// Discover 发现运行 factory-agent 的主板 IP：优先返回 targetIP，否则扫描 scanCIDRs 端口并核验 /api/v1/status。
+// ProbeStatusesDirect 2s 快轮询专用：去掉多余的预拨号短连接，以 Dial=800ms / HTTP=6s 并发直调已知在线板与 DHCP 租约。
+func ProbeStatusesDirect(ctx context.Context, ips []string, port int, factoryKey string) map[string]proto.StatusResponse {
+	if len(ips) == 0 {
+		return nil
+	}
+	if port <= 0 {
+		port = proto.DefaultAgentPort
+	}
+	seen := make(map[string]struct{}, len(ips))
+	unique := make([]string, 0, len(ips))
+	for _, raw := range ips {
+		ip := strings.TrimSpace(raw)
+		if ip == "" {
+			continue
+		}
+		if _, ok := seen[ip]; !ok {
+			seen[ip] = struct{}{}
+			unique = append(unique, ip)
+		}
+	}
+	if len(unique) == 0 {
+		return nil
+	}
+
+	probeClient := &HTTPClient{
+		Port:       port,
+		FactoryKey: factoryKey,
+		Client: &http.Client{
+			Timeout: 6 * time.Second,
+			Transport: &http.Transport{
+				DisableKeepAlives: true,
+				DialContext: (&net.Dialer{
+					Timeout: 800 * time.Millisecond,
+				}).DialContext,
+			},
+		},
+	}
+
+	const maxWorkers = 32
+	sem := make(chan struct{}, maxWorkers)
+	var mu sync.Mutex
+	found := make(map[string]proto.StatusResponse, len(unique))
+	var wg sync.WaitGroup
+	for _, ip := range unique {
+		ip := ip
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if st, err := probeClient.Status(ctx, ip); err == nil && st.OK {
+				mu.Lock()
+				found[ip] = st
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return found
+}
+
+// Discover 发现运行 factory-agent 的主板 IP。
 func Discover(ctx context.Context, targetIP string, scanCIDRs []string, port int, factoryKey string) ([]string, error) {
 	return DiscoverWithPriority(ctx, targetIP, nil, scanCIDRs, port, factoryKey)
 }
 
-// DiscoverWithPriority 优先探测 priorityIPs（例如内置 DHCP 活跃租约 IP，实现秒级上线），
-// 同时合并扫描 scanCIDRs 中的其余地址并去重返回。
+// DiscoverWithPriority 优先探测 priorityIPs，同时合并扫描 scanCIDRs 去重返回。
 func DiscoverWithPriority(ctx context.Context, targetIP string, priorityIPs []string, scanCIDRs []string, port int, factoryKey string) ([]string, error) {
 	if ip := strings.TrimSpace(targetIP); ip != "" {
 		return []string{ip}, nil
@@ -168,9 +228,8 @@ func DiscoverWithPriority(ctx context.Context, targetIP string, priorityIPs []st
 	return found, nil
 }
 
-// DiscoverStatusesWithPriority 探测 priorityIPs 与 scanCIDRs 并返回每个在线主板的 StatusResponse，
-// 供调用方直接复用，避免对满载老化板重复请求第二遍 /api/v1/status。
-// TCP 端口探测保持 250ms 快速跳过空 IP；TCP 连通后 HTTP 状态查询放宽至 6s 以兼容满载老化板。
+// DiscoverStatusesWithPriority 20s 慢扫描发现：
+// priorityIPs 直接走 Dial=800ms HTTP 直连（零预拨号）；scanCIDRs 中其余地址并发探测合并新上线主板。
 func DiscoverStatusesWithPriority(ctx context.Context, targetIP string, priorityIPs []string, scanCIDRs []string, port int, factoryKey string) (map[string]proto.StatusResponse, error) {
 	if ip := strings.TrimSpace(targetIP); ip != "" {
 		return nil, nil
@@ -181,17 +240,24 @@ func DiscoverStatusesWithPriority(ctx context.Context, targetIP string, priority
 	if port <= 0 {
 		port = proto.DefaultAgentPort
 	}
-	seen := make(map[string]struct{}, len(priorityIPs)+256)
-	var candidates []string
+
+	prioSet := make(map[string]struct{}, len(priorityIPs))
+	var prioList []string
 	for _, raw := range priorityIPs {
 		ip := strings.TrimSpace(raw)
 		if ip == "" {
 			continue
 		}
-		if _, ok := seen[ip]; !ok {
-			seen[ip] = struct{}{}
-			candidates = append(candidates, ip)
+		if _, ok := prioSet[ip]; !ok {
+			prioSet[ip] = struct{}{}
+			prioList = append(prioList, ip)
 		}
+	}
+
+	var cidrCandidates []string
+	seen := make(map[string]struct{}, len(prioSet)+256)
+	for ip := range prioSet {
+		seen[ip] = struct{}{}
 	}
 	for _, cidr := range scanCIDRs {
 		ips, err := expandCIDR(strings.TrimSpace(cidr))
@@ -201,48 +267,68 @@ func DiscoverStatusesWithPriority(ctx context.Context, targetIP string, priority
 		for _, ip := range ips {
 			if _, ok := seen[ip]; !ok {
 				seen[ip] = struct{}{}
-				candidates = append(candidates, ip)
+				cidrCandidates = append(cidrCandidates, ip)
 			}
 		}
 	}
 
-	probeClient := &HTTPClient{
-		Port:       port,
-		FactoryKey: factoryKey,
-		Client: &http.Client{
-			Timeout: 6 * time.Second,
-			// 禁用扫描探测长连接复用，避免产线高频换板在全局连接池残留半开 socket
-			Transport: &http.Transport{
-				DisableKeepAlives: true,
-			},
-		},
-	}
-
-	const maxWorkers = 64
-	sem := make(chan struct{}, maxWorkers)
-	var mu sync.Mutex
 	found := make(map[string]proto.StatusResponse)
+	var mu sync.Mutex
 	var wg sync.WaitGroup
-	for _, ip := range candidates {
-		ip := ip
+
+	// 已知/租约 IP 直接 HTTP 探查（无预拨号）
+	if len(prioList) > 0 {
 		wg.Add(1)
-		sem <- struct{}{}
 		go func() {
 			defer wg.Done()
-			defer func() { <-sem }()
-			d := net.Dialer{Timeout: 250 * time.Millisecond}
-			conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip, fmt.Sprintf("%d", port)))
-			if err != nil {
-				return
+			res := ProbeStatusesDirect(ctx, prioList, port, factoryKey)
+			mu.Lock()
+			for k, v := range res {
+				found[k] = v
 			}
-			_ = conn.Close()
-			if st, err := probeClient.Status(ctx, ip); err == nil && st.OK {
-				mu.Lock()
-				found[ip] = st
-				mu.Unlock()
-			}
+			mu.Unlock()
 		}()
 	}
+
+	// 网段未知 IP 慢发现：250ms 跳过空地址，Dial=800ms + HTTP=6s 兼容满载老化板
+	if len(cidrCandidates) > 0 {
+		probeClient := &HTTPClient{
+			Port:       port,
+			FactoryKey: factoryKey,
+			Client: &http.Client{
+				Timeout: 6 * time.Second,
+				Transport: &http.Transport{
+					DisableKeepAlives: true,
+					DialContext: (&net.Dialer{
+						Timeout: 800 * time.Millisecond,
+					}).DialContext,
+				},
+			},
+		}
+		const maxWorkers = 64
+		sem := make(chan struct{}, maxWorkers)
+		for _, ip := range cidrCandidates {
+			ip := ip
+			wg.Add(1)
+			sem <- struct{}{}
+			go func() {
+				defer wg.Done()
+				defer func() { <-sem }()
+				d := net.Dialer{Timeout: 250 * time.Millisecond}
+				conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip, fmt.Sprintf("%d", port)))
+				if err != nil {
+					return
+				}
+				_ = conn.Close()
+				if st, err := probeClient.Status(ctx, ip); err == nil && st.OK {
+					mu.Lock()
+					found[ip] = st
+					mu.Unlock()
+				}
+			}()
+		}
+	}
+
 	wg.Wait()
 	return found, nil
 }

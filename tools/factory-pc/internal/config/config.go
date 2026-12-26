@@ -3,7 +3,9 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"os"
+	"runtime"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -20,7 +22,7 @@ const (
 	DefaultPollSec      = 2
 )
 
-// DHCPConfig 为可选内置 DHCPv4 服务配置（默认关闭，完全兼容既有配置）。
+// DHCPConfig 为可选内置 DHCPv4 服务配置（默认关闭，仅 Windows 平台支持单网卡隔离启用）。
 type DHCPConfig struct {
 	Enabled    bool   `yaml:"enabled"`
 	Interface  string `yaml:"interface"`
@@ -34,21 +36,22 @@ type DHCPConfig struct {
 // Config 为方案 B（零 SSH 私钥）PC 产测工装配置，对应 factory-pc.yaml。
 // FactoryToken 仅驻留内存，绝不写入日志或 CSV，也不发往主板。
 type Config struct {
-	PKIURL       string     `yaml:"pki_url"`
-	PKICAPath    string     `yaml:"pki_ca_path"`
-	FactoryToken string     `yaml:"factory_token"`
-	AgentPort    int        `yaml:"agent_port"`
-	FactoryKey   string     `yaml:"factory_key"`
-	TargetIP     string     `yaml:"target_ip"`
-	ScanCIDRs    []string   `yaml:"scan_cidrs"`
-	ListenAddr   string     `yaml:"listen_addr"`
-	LogDir       string     `yaml:"log_dir"`
-	PoolFile     string     `yaml:"pool_file"`
-	FinishAction string     `yaml:"finish_action"`
-	Operator     string     `yaml:"operator"`
-	PollInterval int        `yaml:"poll_interval_sec"`
-	AutoOpenWeb  *bool      `yaml:"auto_open_web"`
-	DHCP         DHCPConfig `yaml:"dhcp"`
+	PKIURL          string            `yaml:"pki_url"`
+	PKICAPath       string            `yaml:"pki_ca_path"`
+	FactoryToken    string            `yaml:"factory_token"`
+	AgentPort       int               `yaml:"agent_port"`
+	FactoryKey      string            `yaml:"factory_key"`
+	TargetIP        string            `yaml:"target_ip"`
+	ScanCIDRs       []string          `yaml:"scan_cidrs"`
+	ListenAddr      string            `yaml:"listen_addr"`
+	LogDir          string            `yaml:"log_dir"`
+	PoolFile        string            `yaml:"pool_file"`
+	FinishAction    string            `yaml:"finish_action"`
+	Operator        string            `yaml:"operator"`
+	PollInterval    int               `yaml:"poll_interval_sec"`
+	AutoOpenWeb     *bool             `yaml:"auto_open_web"`
+	BoardSNPrefixes map[string]string `yaml:"board_sn_prefixes"`
+	DHCP            DHCPConfig        `yaml:"dhcp"`
 }
 
 // Default 返回带安全默认值的配置。
@@ -133,14 +136,42 @@ func (c *Config) applyDefaults() {
 	}
 }
 
-// Validate 校验安全红线：Web 大屏禁止监听非回环地址，finish_action 与网段合法。
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// Validate 校验安全红线：
+// - Web 大屏禁止监听非回环地址；
+// - 非回环 pki_url 强制 https://；
+// - 非 Windows 平台禁止开启内置未隔离 DHCP；
+// - finish_action 与网段合法。
 func (c Config) Validate() error {
 	host, _, err := net.SplitHostPort(c.ListenAddr)
 	if err != nil {
 		return fmt.Errorf("无效 listen_addr %q: %w", c.ListenAddr, err)
 	}
-	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+	if !isLoopbackHost(host) {
 		return fmt.Errorf("安全红线：listen_addr 仅允许回环地址（127.0.0.1 / localhost），当前为 %q", c.ListenAddr)
+	}
+	if rawPKI := strings.TrimSpace(c.PKIURL); rawPKI != "" {
+		u, uerr := url.Parse(rawPKI)
+		if uerr != nil || u.Host == "" {
+			return fmt.Errorf("无效 pki_url %q", c.PKIURL)
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+		case "http":
+			if !isLoopbackHost(u.Hostname()) {
+				return fmt.Errorf("安全红线：非回环 pki_url 必须使用 https://（防止令牌明文传输），当前为 %q", c.PKIURL)
+			}
+		default:
+			return fmt.Errorf("无效 pki_url 协议 %q（仅支持 https:// 或本地回环 http://）", u.Scheme)
+		}
 	}
 	if c.AgentPort <= 0 || c.AgentPort > 65535 {
 		return fmt.Errorf("无效 agent_port: %d", c.AgentPort)
@@ -165,8 +196,13 @@ func (c Config) Validate() error {
 	}); err != nil {
 		return fmt.Errorf("dhcp 配置无效: %w", err)
 	}
-	if c.DHCP.Enabled && strings.TrimSpace(c.DHCP.Interface) == "" {
-		return fmt.Errorf("dhcp.enabled 为 true 时必须指定 dhcp.interface")
+	if c.DHCP.Enabled {
+		if runtime.GOOS != "windows" {
+			return fmt.Errorf("安全红线：内置单网卡隔离 DHCP 仅支持 Windows 平台（当前 %s 无法实现网卡隔离，禁止开启）", runtime.GOOS)
+		}
+		if strings.TrimSpace(c.DHCP.Interface) == "" {
+			return fmt.Errorf("dhcp.enabled 为 true 时必须指定 dhcp.interface")
+		}
 	}
 	return nil
 }

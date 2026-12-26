@@ -307,6 +307,12 @@
     </div>
   </div>
 
+  <!-- 待核对号池提醒栏（板端已 pcba-pass 且证书有效但本地号池仍为 reserved 时显示） -->
+  <div id="reconcileBar" class="dhcp-warn" style="display:none;margin-top:0;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+    <span id="reconcileText"></span>
+    <button id="btnReconcileAll" class="amber" onclick="reconcilePending('')">一键核销补账</button>
+  </div>
+
   <!-- 直连网卡设置面板（默认收起，主操作极简，网段参数折叠保留） -->
   <div id="dhcpPanel" class="card" style="display:none;">
     <h2>
@@ -411,7 +417,7 @@
             <button id="btnPoolExport" class="ghost" onclick="downloadFile('/api/pool/export','identity-pool.csv')" disabled>导出进度</button>
             <button id="btnPoolClear" class="gray" onclick="clearPool()" disabled>清空</button>
           </div>
-          <div id="poolStatsLine" class="pool-stats">格式：sn,mac1,mac2</div>
+          <div id="poolStatsLine" class="pool-stats">格式：sn,mac1[,mac2[,board]]</div>
           <div id="poolNoticeBox" class="pool-notice" style="display:none;"></div>
           <details id="poolPreviewDet" class="scroll-x" style="display:none;margin-top:8px;">
             <summary>待用号码预览</summary>
@@ -757,7 +763,7 @@ function renderPoolAndScan() {
   const statsEl = document.getElementById("poolStatsLine");
   statsEl.textContent = pool.loaded
     ? `${pool.source_name || "-"} | 待用 ${pool.pending} | 保留 ${pool.reserved} | 已用 ${pool.used} | 跳过 ${pool.skipped}`
-    : "格式：sn,mac1,mac2";
+    : "格式：sn,mac1[,mac2[,board]]";
 
   const noticeEl = document.getElementById("poolNoticeBox");
   if (pool.loaded && pool.next_notice) {
@@ -781,9 +787,21 @@ function renderPoolAndScan() {
   document.getElementById("vSN").textContent = scan.sn || "-";
   document.getElementById("vM1").textContent = scan.m1 || "-";
   document.getElementById("vM2").textContent = scan.m2 || "-";
-  const need2 = !snap || !snap.profile || snap.profile.mac_count !== 1;
+  const caps = (snap && snap.capabilities) || {};
+  const macCount = snap && snap.connected ? (caps.mac_count || (snap.profile && snap.profile.mac_count) || 0) : 0;
+  const need2 = macCount >= 2;
   document.getElementById("kM2").style.display = need2 ? "" : "none";
   document.getElementById("vM2").style.display = need2 ? "" : "none";
+  const scanInpEl = document.getElementById("scanInput");
+  if (scanInpEl) {
+    if (!snap || !snap.connected) {
+      scanInpEl.placeholder = "等待主板接入后按板型能力自动匹配扫码（SN / MAC）";
+    } else if (need2) {
+      scanInpEl.placeholder = "测试通过后直接扫码（SN + MAC1 + MAC2）";
+    } else {
+      scanInpEl.placeholder = "测试通过后直接扫码（SN + MAC1）";
+    }
+  }
 
   const readyIdentity = !!scan.sn && !!scan.m1 && (!need2 || !!scan.m2);
   const canRetrySameSN = snap && snap.stage === "pcba" && snap.sn &&
@@ -971,6 +989,20 @@ function render() {
   document.getElementById("btnExportTxt").disabled = !canExport;
   document.getElementById("btnCopySummary").disabled = !canExport;
 
+  const pendingRec = state.pending_reconcile || [];
+  const recBar = document.getElementById("reconcileBar");
+  if (recBar) {
+    if (pendingRec.length > 0) {
+      recBar.style.display = "flex";
+      const desc = pendingRec.map(r => `${r.sn} (${r.ip})`).join("、");
+      document.getElementById("reconcileText").textContent =
+        `待核对：检测到 ${pendingRec.length} 台主板已完成发证（pcba-pass + 证书有效），但本地号池仍为「已保留」：${desc}`;
+      document.getElementById("btnReconcileAll").disabled = actionSubmitting || !!state.busy || poolOpBusy;
+    } else {
+      recBar.style.display = "none";
+    }
+  }
+
   renderRack(state.boards, state.selected_ip || snap.ip);
 
   const hw = document.getElementById("hwStrip");
@@ -1034,14 +1066,17 @@ function render() {
     const qc = snap.qc || {};
     const qcState = qc.state || "";
     const qcRunning = qcState === "running";
-    const qcGateOK = !!(qc.passed && qc.sn_match && !qcRunning);
+    const bootOK = !snap.boot_id || !!qc.boot_match;
+    const qcGateOK = !!(qc.passed && qc.sn_match && bootOK && !qcRunning);
     const agSub = `老化 ${Math.floor((ag.elapsed_s||0)/60)} 分钟 · 峰值 ${ag.max_temp_c||0}°C`;
     if (qcRunning) {
       setBanner("amber", "老化通过 — 整机快检中...", `${agSub} · 请等待板端快检完成`, meta);
     } else if (qcGateOK) {
-      setBanner("green", "老化与快检通过 — 可出货收尾", `${agSub} · 整机快检与 SN 校验通过`, meta);
+      setBanner("green", "老化与快检通过 — 可出货收尾", `${agSub} · 整机快检、SN 与本轮启动校验通过`, meta);
     } else if (qcState === "fail" || qcState === "timeout" || snap.qc_fail) {
       setBanner("red", "整机快检未通过 — 禁止出货", `${agSub} · 请排查失败项后点击「重测快检」`, meta);
+    } else if (!bootOK && (qcState === "pass" || qc.updated_at)) {
+      setBanner("red", "快检凭证已过时 — 请重测快检", `${agSub} · 快检记录非本轮开机生成`, meta);
     } else if (!qc.sn_match && (qcState === "pass" || qc.updated_at)) {
       setBanner("red", "快检 SN 不匹配 — 请重测快检", `${agSub} · 通过记录与当前 SN 不一致`, meta);
     } else {
@@ -1111,12 +1146,12 @@ function render() {
       actSel.value = state.finish_action;
     }
     setTextIfChanged(document.getElementById("agingSummaryPre"), snap.aging_summary || JSON.stringify(ag, null, 2));
-    const isIPC = prof.os_family === "ipc-os";
-    document.getElementById("qcWrap").style.display = isIPC ? "block" : "none";
+    const needManualQC = !!((snap.capabilities && snap.capabilities.manual_qc_confirm) || snap.qc_required);
+    document.getElementById("qcWrap").style.display = needManualQC ? "block" : "none";
     const qcCheckEl = document.getElementById("qcCheck");
-    const ipcConfirmed = !isIPC || !!(qcCheckEl && qcCheckEl.checked);
+    const manualConfirmed = !needManualQC || !!(qcCheckEl && qcCheckEl.checked);
     document.getElementById("btnRunQc").disabled = qcRunning || actionSubmitting || !!state.busy;
-    document.getElementById("btnFinish").disabled = !qcGateOK || !ipcConfirmed || actionSubmitting || !!state.busy;
+    document.getElementById("btnFinish").disabled = !qcGateOK || !manualConfirmed || actionSubmitting || !!state.busy;
   } else if (snap.stage === "aging") {
     const ag = snap.aging || {};
     const failed = ag.status === "fail" || !!snap.aging_fail;
@@ -1237,7 +1272,8 @@ document.getElementById("scanInput").addEventListener("keydown", (e) => {
         showOutcome("", `已拦截重号：${parsed.duplicate_reason}`);
         return;
       }
-      const need2 = !(state && state.snapshot && state.snapshot.profile && state.snapshot.profile.mac_count === 1);
+      const snapNow = (state && state.snapshot) || {};
+      const need2 = !!(snapNow.connected && ((snapNow.capabilities && snapNow.capabilities.mac_count >= 2) || (snapNow.profile && snapNow.profile.mac_count >= 2)));
       if (parsed.sn) {
         scan.sn = parsed.sn; scan.m1 = ""; scan.m2 = "";
       } else if (!scan.sn) {
@@ -1337,19 +1373,23 @@ function getFinishQCGateReason(snap) {
   if (st === "running") {
     return "整机快检正在执行中，请等待全部通过后再点击「出货收尾」。";
   }
-  if (!qc.passed || !qc.sn_match) {
+  const bootOK = !(snap && snap.boot_id) || !!qc.boot_match;
+  if (!qc.passed || !qc.sn_match || !bootOK) {
     if (st === "fail" || st === "timeout" || (snap && snap.qc_fail)) {
       return "板端整机快检未通过，已拦截出货收尾；请排查上方失败项后点击「重测快检」。";
+    }
+    if (!bootOK && (st === "pass" || qc.updated_at)) {
+      return "板端快检通过记录不是本轮开机生成（boot_id 不匹配），已拦截出货收尾；请点击「重测快检」。";
     }
     if (!qc.sn_match && (st === "pass" || qc.updated_at)) {
       return "板端快检通过记录与当前设备 SN 不匹配，已拦截出货收尾；请点击「重测快检」。";
     }
     return "板端尚未通过整机快检（qc.passed=false），已拦截出货收尾；请等待完成或点击「重测快检」。";
   }
-  const isIPC = !!(snap && snap.profile && snap.profile.os_family === "ipc-os");
+  const needManualQC = !!(snap && ((snap.capabilities && snap.capabilities.manual_qc_confirm) || snap.qc_required));
   const qcCheckEl = document.getElementById("qcCheck");
-  if (isIPC && (!qcCheckEl || !qcCheckEl.checked)) {
-    return "IPC 机型出货前请先勾选下方「已完成外观与功能复检」。";
+  if (needManualQC && (!qcCheckEl || !qcCheckEl.checked)) {
+    return "当前板型出货前请先勾选下方「已完成外观与功能复检」。";
   }
   return "";
 }
@@ -1381,7 +1421,8 @@ async function submitProvision() {
   setActionButtonsBusy(true);
   showOutcome("正在写号并签发证书...", "");
   try {
-    const need2 = !(state && state.snapshot && state.snapshot.profile && state.snapshot.profile.mac_count === 1);
+    const snapNow = (state && state.snapshot) || {};
+    const need2 = !!(snapNow.connected && ((snapNow.capabilities && snapNow.capabilities.mac_count >= 2) || (snapNow.profile && snapNow.profile.mac_count >= 2)));
     const resp = await api("/api/provision", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1457,6 +1498,27 @@ async function releasePoolEntry() {
   finally {
     poolOpBusy = false;
     renderPoolAndScan();
+  }
+}
+
+async function reconcilePending(sn) {
+  if (poolOpBusy) return;
+  poolOpBusy = true;
+  render();
+  try {
+    await api("/api/pool/reconcile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sn: sn || "" })
+    });
+    playTone("ok");
+    await poll();
+  } catch (err) {
+    playTone("err");
+    showOutcome("", "核销补账失败：" + err.message);
+  } finally {
+    poolOpBusy = false;
+    render();
   }
 }
 

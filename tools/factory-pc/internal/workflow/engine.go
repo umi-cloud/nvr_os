@@ -22,30 +22,32 @@ type PKISigner interface {
 
 // BoardSnapshot 为 PC 通过 HTTP GET /api/v1/status 探测到的主板快照，供 Web 大屏渲染。
 type BoardSnapshot struct {
-	IP           string            `json:"ip"`
-	Connected    bool              `json:"connected"`
-	Profile      board.Profile     `json:"profile"`
-	Stage        string            `json:"stage"`
-	SN           string            `json:"sn"`
-	MAC1         string            `json:"mac1,omitempty"`
-	MAC2         string            `json:"mac2,omitempty"`
-	BootNonce    string            `json:"boot_nonce"`
-	Device       proto.DeviceInfo  `json:"device"`
-	ClockSynced  bool              `json:"clock_synced"`
-	ClockNote    string            `json:"clock_note,omitempty"`
-	Result       board.TestSummary `json:"result"`
-	Aging        proto.AgingStatus `json:"aging"`
-	QC           proto.QCStatus    `json:"qc"`
-	QCRequired   bool              `json:"qc_required"`
-	QCFail       string            `json:"qc_fail,omitempty"`
-	RecentLog    string            `json:"recent_log,omitempty"`
-	CertVerified bool              `json:"cert_verified"`
-	CertNote     string            `json:"cert_note,omitempty"`
-	AgingScreen  string            `json:"aging_screen,omitempty"`
-	AgingFail    string            `json:"aging_fail,omitempty"`
-	AgingSummary string            `json:"aging_summary,omitempty"`
-	Error        string            `json:"error,omitempty"`
-	UpdatedAtUTC string            `json:"updated_at_utc"`
+	IP           string             `json:"ip"`
+	Connected    bool               `json:"connected"`
+	Profile      board.Profile      `json:"profile"`
+	Capabilities proto.Capabilities `json:"capabilities"`
+	BootID       string             `json:"boot_id,omitempty"`
+	Stage        string             `json:"stage"`
+	SN           string             `json:"sn"`
+	MAC1         string             `json:"mac1,omitempty"`
+	MAC2         string             `json:"mac2,omitempty"`
+	BootNonce    string             `json:"boot_nonce"`
+	Device       proto.DeviceInfo   `json:"device"`
+	ClockSynced  bool               `json:"clock_synced"`
+	ClockNote    string             `json:"clock_note,omitempty"`
+	Result       board.TestSummary  `json:"result"`
+	Aging        proto.AgingStatus  `json:"aging"`
+	QC           proto.QCStatus     `json:"qc"`
+	QCRequired   bool               `json:"qc_required"`
+	QCFail       string             `json:"qc_fail,omitempty"`
+	RecentLog    string             `json:"recent_log,omitempty"`
+	CertVerified bool               `json:"cert_verified"`
+	CertNote     string             `json:"cert_note,omitempty"`
+	AgingScreen  string             `json:"aging_screen,omitempty"`
+	AgingFail    string             `json:"aging_fail,omitempty"`
+	AgingSummary string             `json:"aging_summary,omitempty"`
+	Error        string             `json:"error,omitempty"`
+	UpdatedAtUTC string             `json:"updated_at_utc"`
 }
 
 // ProvisionRequest 为 PCBA 写号发证请求。
@@ -81,11 +83,11 @@ type FinishResult struct {
 // FinishRequest 为老化后出货收尾请求。
 type FinishRequest struct {
 	FinishAction string `json:"finish_action"` // none / poweroff / reboot
-	QCConfirmed  bool   `json:"qc_confirmed"`  // ipc-os 感官复检确认
+	QCConfirmed  bool   `json:"qc_confirmed"`  // capabilities.manual_qc_confirm=true 时必填
 	Operator     string `json:"operator"`
 }
 
-// Engine 实现方案 B（零 SSH 私钥）双 OS 产线工作流引擎。
+// Engine 实现方案 B（零 SSH 私钥）双 OS 统一产线工作流引擎（全量 capabilities 驱动）。
 type Engine struct {
 	Agent  agentclient.Agent
 	PKI    PKISigner
@@ -114,22 +116,23 @@ func (e *Engine) Inspect(ctx context.Context, ip string) (BoardSnapshot, error) 
 	return e.InspectWithStatus(ctx, ip, st), nil
 }
 
-// InspectWithStatus 直接复用探测阶段已获取的 StatusResponse 组装主板快照并执行必要的校时检查，
-// 避免对满载老化板重复请求第二遍 /api/v1/status。
+// InspectWithStatus 直接复用探测阶段已获取的 StatusResponse 组装主板快照并执行必要的校时检查。
 func (e *Engine) InspectWithStatus(ctx context.Context, ip string, st proto.StatusResponse) BoardSnapshot {
 	snap := BoardSnapshot{
 		IP:           ip,
 		UpdatedAtUTC: e.now().Format(time.RFC3339),
 		Connected:    true,
 	}
-	snap.Profile = board.Profile{
-		Board:    st.Board,
-		OSFamily: st.OSFamily,
-		MACCount: st.MACCount,
+	caps := st.Capabilities
+	if caps.MACCount <= 0 {
+		caps.MACCount = st.MACCount
 	}
-	if snap.Profile.MACCount <= 0 {
-		snap.Profile = board.DetectProfile(st.Board)
+	if !caps.ManualQCConfirm && st.QCRequired {
+		caps.ManualQCConfirm = true
 	}
+	snap.Capabilities = caps
+	snap.BootID = st.BootID
+	snap.Profile = board.ProfileFromCapabilities(st.Board, st.OSFamily, caps.MACCount, caps.SNPrefix)
 	snap.Stage = st.Stage
 	snap.SN = st.SN
 	snap.MAC1 = st.MAC1
@@ -137,8 +140,11 @@ func (e *Engine) InspectWithStatus(ctx context.Context, ip string, st proto.Stat
 	snap.BootNonce = st.BootNonce
 	snap.Device = st.Device
 	snap.Aging = st.Aging
+	if snap.Aging.TempC == 0 && snap.Device.TempC > 0 && snap.Aging.Status != "" && snap.Aging.Status != "idle" {
+		snap.Aging.TempC = snap.Device.TempC
+	}
 	snap.QC = st.QC
-	snap.QCRequired = st.QCRequired
+	snap.QCRequired = caps.ManualQCConfirm
 	snap.QCFail = st.QCFail
 	snap.RecentLog = st.RecentLog
 	snap.CertVerified = st.CertVerified
@@ -146,7 +152,7 @@ func (e *Engine) InspectWithStatus(ctx context.Context, ip string, st proto.Stat
 	snap.AgingFail = st.AgingFail
 	snap.AgingScreen = st.AgingScreen
 	snap.AgingSummary = st.AgingSummary
-	enrichAgingFromFallback(&snap)
+
 	var failedItems []string
 	for _, it := range st.Items {
 		if !it.Pass && !it.Skip {
@@ -163,7 +169,6 @@ func (e *Engine) InspectWithStatus(ctx context.Context, ip string, st proto.Stat
 		Items:    st.Items,
 	}
 
-	// 主动校时检查：年份 < 2026 或偏差 > 60s 时调用 POST /api/v1/sync-time
 	if boardTime, perr := time.Parse(time.RFC3339, st.UTCTime); perr == nil {
 		pcNow := e.now()
 		diff := math.Abs(pcNow.Sub(boardTime).Seconds())
@@ -186,50 +191,7 @@ func (e *Engine) InspectWithStatus(ctx context.Context, ip string, st proto.Stat
 	return snap
 }
 
-// enrichAgingFromFallback 针对断电重启后的老化失败板（或未刷固件的旧版板端 agent），
-// 从 aging_fail 与 aging_screen 回填失败状态、时长、峰值温度与负载明细，
-// 避免页面出现 0/0 分钟、0°C、0% 或被旧 PASS 覆盖的误导展示。
-func enrichAgingFromFallback(snap *BoardSnapshot) {
-	if snap == nil {
-		return
-	}
-	if strings.TrimSpace(snap.AgingFail) != "" {
-		parsed := proto.ParseAgingFailText(snap.AgingFail)
-		if snap.Aging.Status != "fail" {
-			// 旧板端或陈旧 PASS/running 数据整体丢弃，避免旧 Loads/TempC/ElapsedS 污染失败视图
-			snap.Aging = parsed
-		} else {
-			if snap.Aging.FailReason == "" && parsed.FailReason != "" {
-				snap.Aging.FailReason = parsed.FailReason
-			}
-			if snap.Aging.ElapsedS == 0 && parsed.ElapsedS > 0 {
-				snap.Aging.ElapsedS = parsed.ElapsedS
-			}
-			if snap.Aging.TargetS == 0 && parsed.TargetS > 0 {
-				snap.Aging.TargetS = parsed.TargetS
-			}
-			if snap.Aging.MaxTempC == 0 && parsed.MaxTempC > 0 {
-				snap.Aging.MaxTempC = parsed.MaxTempC
-			}
-			if snap.Aging.FinishedAt == "" && parsed.FinishedAt != "" {
-				snap.Aging.FinishedAt = parsed.FinishedAt
-			}
-		}
-	}
-	if snap.Aging.TempC == 0 && snap.Device.TempC > 0 &&
-		(snap.Aging.Status != "" && snap.Aging.Status != "idle" || strings.TrimSpace(snap.AgingFail) != "") {
-		snap.Aging.TempC = snap.Device.TempC
-	}
-	if len(snap.Aging.Loads) == 0 && strings.TrimSpace(snap.AgingScreen) != "" {
-		snap.Aging.Loads = proto.ParseAgingScreenLoads(snap.AgingScreen)
-	}
-}
-
-// ProvisionAndSign 执行方案 B 的 PCBA 原子写号发证流：
-// 1. POST /api/v1/provision-csr（带 boot_nonce + expected_stage）
-// 2. PC 本地 HTTPS POST 平台 /api/v3/pki/factory/sign（令牌永不离开 PC）
-// 3. POST /api/v1/cert-install（灌入 + 验签 + 推进 pcba-pass）
-// 4. 写 14 列当日台账 CSV（不含令牌）
+// ProvisionAndSign 执行方案 B 的 PCBA 原子写号发证流。
 func (e *Engine) ProvisionAndSign(ctx context.Context, snap BoardSnapshot, req ProvisionRequest) (ProvisionResult, error) {
 	req.SN = strings.ToUpper(strings.TrimSpace(req.SN))
 	req.MAC1 = strings.ToLower(strings.TrimSpace(req.MAC1))
@@ -271,14 +233,13 @@ func (e *Engine) ProvisionAndSign(ctx context.Context, snap BoardSnapshot, req P
 	if e.PKI == nil {
 		return failRecord(errors.New("未初始化 PKI 签发客户端"))
 	}
-	// T4：写操作前先预检台账目录可写，不可写则直接阻断不碰主板
 	if e.Ledger != nil {
 		if err := e.Ledger.CheckWritable(); err != nil {
 			return res, err
 		}
 	}
 
-	alreadyWrittenSameSN := snap.Stage == "pcba" && snap.SN == req.SN
+	alreadyWrittenSameSN := snap.Stage == "pcba" && strings.EqualFold(snap.SN, req.SN)
 	if !alreadyWrittenSameSN && !snap.Result.FullPass {
 		return failRecord(errors.New("主板尚未通过全部单项测试（full PASS），禁止写号"))
 	}
@@ -346,7 +307,7 @@ func (e *Engine) ProvisionAndSign(ctx context.Context, snap BoardSnapshot, req P
 	return res, nil
 }
 
-// ResignPCBA 针对已处于 pcba-pass 但缺少有效证书的板子执行幂等补签（--reuse 不重复扣配额）。
+// ResignPCBA 针对已处于 pcba-pass 但缺少有效证书的板子执行幂等补签（传入板端 MAC 列表）。
 func (e *Engine) ResignPCBA(ctx context.Context, snap BoardSnapshot, token, operator string) (ProvisionResult, error) {
 	mac1, mac2 := snapshotMACs(snap)
 	res := ProvisionResult{SN: snap.SN, MAC1: mac1, MAC2: mac2, StageAfter: snap.Stage}
@@ -369,6 +330,8 @@ func (e *Engine) ResignPCBA(ctx context.Context, snap BoardSnapshot, token, oper
 		BootNonce:     snap.BootNonce,
 		ExpectedStage: "pcba-pass",
 		SN:            snap.SN,
+		MAC1:          mac1,
+		MAC2:          mac2,
 	})
 	if err != nil {
 		_, _ = e.appendLedger(ledger.Record{
@@ -379,7 +342,14 @@ func (e *Engine) ResignPCBA(ctx context.Context, snap BoardSnapshot, token, oper
 		return res, err
 	}
 
-	issued, err := e.PKI.FactorySign(ctx, provResp.CSR, token, nil)
+	var macs []string
+	if mac1 != "" {
+		macs = append(macs, mac1)
+	}
+	if mac2 != "" {
+		macs = append(macs, mac2)
+	}
+	issued, err := e.PKI.FactorySign(ctx, provResp.CSR, token, macs)
 	if err != nil {
 		_, _ = e.appendLedger(ledger.Record{
 			Station: "pcba-resign", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
@@ -430,7 +400,7 @@ func (e *Engine) RunQC(ctx context.Context, snap BoardSnapshot) (proto.QCRunResp
 	})
 }
 
-// Finish 执行老化后出货收尾（POST /api/v1/finish：aging-pass -> shipped）。
+// Finish 执行老化后出货收尾（POST /api/v1/finish：aging-pass -> shipped），全量由 capabilities 驱动。
 func (e *Engine) Finish(ctx context.Context, snap BoardSnapshot, req FinishRequest) (FinishResult, error) {
 	var out FinishResult
 	if snap.Stage != "aging-pass" {
@@ -439,14 +409,17 @@ func (e *Engine) Finish(ctx context.Context, snap BoardSnapshot, req FinishReque
 	if snap.QC.State == "running" {
 		return out, errors.New("板端整机快检正在执行中，请等待通过后再出货收尾")
 	}
-	if !snap.QC.Passed || !snap.QC.SNMatch {
+	if !snap.QC.Passed || !snap.QC.SNMatch || (snap.BootID != "" && !snap.QC.BootMatch) {
+		if snap.BootID != "" && !snap.QC.BootMatch && (snap.QC.State == "pass" || snap.QC.UpdatedAt != "") {
+			return out, errors.New("板端快检通过记录不属于本轮开机（boot_id 不匹配），禁止出货收尾，请点击「重测快检」")
+		}
 		if !snap.QC.SNMatch && (snap.QC.State == "pass" || snap.QC.UpdatedAt != "") {
 			return out, errors.New("板端快检通过记录与当前设备 SN 不匹配，禁止出货收尾，请点击「重测快检」")
 		}
 		return out, errors.New("板端整机快检未通过（qc.passed=false），禁止出货收尾，请等待快检通过或点击「重测快检」")
 	}
-	if snap.Profile.OSFamily == "ipc-os" && !req.QCConfirmed {
-		return out, errors.New("ipc-os 出货前必须先确认已完成 factory-qc 感官复检")
+	if snap.Capabilities.ManualQCConfirm && !req.QCConfirmed {
+		return out, errors.New("当前板型出货前必须先勾选确认已完成整机感官复检")
 	}
 	if e.Ledger != nil {
 		if err := e.Ledger.CheckWritable(); err != nil {
@@ -485,7 +458,11 @@ func (e *Engine) Finish(ctx context.Context, snap BoardSnapshot, req FinishReque
 	return out, nil
 }
 
-// snapshotMACs 从主板快照提取 MAC1/MAC2（优先厂商区写号字段，缺失时回退网卡实时 MAC）。
+// SnapshotMACs 从主板快照提取 MAC1/MAC2（优先厂商区写号字段，缺失时回退网卡实时 MAC）。
+func SnapshotMACs(snap BoardSnapshot) (string, string) {
+	return snapshotMACs(snap)
+}
+
 func snapshotMACs(snap BoardSnapshot) (string, string) {
 	m1 := strings.ToLower(strings.TrimSpace(snap.MAC1))
 	m2 := strings.ToLower(strings.TrimSpace(snap.MAC2))
@@ -502,7 +479,6 @@ func snapshotMACs(snap BoardSnapshot) (string, string) {
 		}
 		detected = append(detected, mac)
 	}
-	// 优先 end0/eth0 作为主口 MAC1
 	for _, n := range snap.Device.NICLinks {
 		if n.Name == "end0" || n.Name == "eth0" {
 			appendUnique(n.MAC)
@@ -587,8 +563,8 @@ func FormatReportText(snap BoardSnapshot) string {
 	}
 	if snap.QC.State != "" || len(snap.QC.Items) > 0 || snap.QC.Passed {
 		fmt.Fprintf(&b, "\n--- 整机快检（QC） ---\n")
-		fmt.Fprintf(&b, "状态: %s | passed=%v | sn_match=%v | updated_at=%s\n",
-			snap.QC.State, snap.QC.Passed, snap.QC.SNMatch, snap.QC.UpdatedAt)
+		fmt.Fprintf(&b, "状态: %s | passed=%v | sn_match=%v | boot_match=%v | updated_at=%s\n",
+			snap.QC.State, snap.QC.Passed, snap.QC.SNMatch, snap.QC.BootMatch, snap.QC.UpdatedAt)
 		for _, it := range snap.QC.Items {
 			fmt.Fprintf(&b, "  %-7s %-10s %s\n", it.Status, it.Name, it.Detail)
 		}

@@ -1,0 +1,408 @@
+package items
+
+import (
+	"context"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func (e *Env) runBoard() Result {
+	gotBoard, err := e.readTrimmed(e.BoardFile)
+	if err != nil || gotBoard == "" {
+		return Result{Pass: false, Msg: "cannot read " + e.BoardFile}
+	}
+	if gotBoard != e.Spec.Board {
+		return Result{Pass: false, Msg: fmt.Sprintf("board mismatch: file=%q config=%q", gotBoard, e.Spec.Board)}
+	}
+
+	patterns := e.Spec.PMICCompatiblePatterns
+	if len(patterns) == 0 {
+		return Result{Pass: true, Msg: gotBoard}
+	}
+	dtRoot := e.sysPath("/proc/device-tree")
+	matchedPattern := ""
+	_ = filepath.WalkDir(dtRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || matchedPattern != "" {
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if d.Name() != "compatible" {
+			return nil
+		}
+		raw, rerr := e.readFile(path)
+		if rerr != nil {
+			return nil
+		}
+		text := strings.ToLower(strings.ReplaceAll(string(raw), "\x00", " "))
+		for _, p := range patterns {
+			if lp := strings.ToLower(strings.TrimSpace(p)); lp != "" && strings.Contains(text, lp) {
+				matchedPattern = p
+				return filepath.SkipAll
+			}
+		}
+		return nil
+	})
+	if matchedPattern == "" {
+		return Result{Pass: false, Msg: fmt.Sprintf("no PMIC node matching %v in device-tree", patterns)}
+	}
+	return Result{Pass: true, Msg: fmt.Sprintf("%s (pmic=%s)", gotBoard, matchedPattern)}
+}
+
+func (e *Env) runDDR(ctx context.Context) Result {
+	raw, err := e.readTrimmed(e.sysPath("/proc/meminfo"))
+	if err != nil {
+		return Result{Pass: false, Msg: "cannot read /proc/meminfo"}
+	}
+	memMB := 0
+	for _, line := range strings.Split(raw, "\n") {
+		if strings.HasPrefix(line, "MemTotal:") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				if kb, perr := strconv.Atoi(fields[1]); perr == nil && kb > 0 {
+					memMB = kb / 1024
+				}
+			}
+			break
+		}
+	}
+	if memMB <= 0 {
+		return Result{Pass: false, Msg: "MemTotal unreadable"}
+	}
+	if e.Spec.DDRMinMB > 0 && memMB < e.Spec.DDRMinMB {
+		return Result{Pass: false, Msg: fmt.Sprintf("size %dMB < %dMB", memMB, e.Spec.DDRMinMB)}
+	}
+	if e.Spec.DDRTestMB <= 0 {
+		return Result{Pass: true, Msg: fmt.Sprintf("%dMB (memtester in aging)", memMB)}
+	}
+	loops := e.Spec.DDRTestLoops
+	if loops <= 0 {
+		loops = 1
+	}
+	out, serr, err := e.runner().Run(ctx, "memtester", fmt.Sprintf("%dM", e.Spec.DDRTestMB), strconv.Itoa(loops))
+	if err != nil || strings.Contains(out+serr, "FAILURE") {
+		return Result{Pass: false, Msg: fmt.Sprintf("memtester failed (%dMB)", memMB)}
+	}
+	return Result{Pass: true, Msg: fmt.Sprintf("%dMB, memtester %dM x%d ok", memMB, e.Spec.DDRTestMB, loops)}
+}
+
+func (e *Env) runRTC(ctx context.Context, qcMode bool) Result {
+	if !e.Spec.HasRTCBattery && e.Spec.RTC == nil {
+		return Result{Pass: true, Skip: true, Msg: "no battery-backed RTC configured"}
+	}
+	dev := "rtc0"
+	var drivers []string
+	var minEpoch int64 = 1767225600
+	tickWait := 2
+	if e.Spec.RTC != nil {
+		if strings.TrimSpace(e.Spec.RTC.Dev) != "" {
+			dev = strings.TrimSpace(e.Spec.RTC.Dev)
+		}
+		drivers = e.Spec.RTC.Drivers
+		if e.Spec.RTC.MinEpoch > 0 {
+			minEpoch = e.Spec.RTC.MinEpoch
+		}
+		if e.Spec.RTC.TickWaitSec > 0 {
+			tickWait = e.Spec.RTC.TickWaitSec
+		}
+	}
+
+	rtcDir := e.sysPath(filepath.Join("/sys/class/rtc", dev))
+	if _, err := os.Stat(rtcDir); err != nil {
+		return Result{Pass: false, Msg: "no " + dev}
+	}
+	nameRaw, err := e.readTrimmed(filepath.Join(rtcDir, "name"))
+	if err != nil || nameRaw == "" {
+		return Result{Pass: false, Msg: dev + " name unreadable"}
+	}
+	name := strings.Fields(nameRaw)[0]
+	if len(drivers) > 0 {
+		matched := false
+		for _, drv := range drivers {
+			if strings.Contains(strings.ToLower(name), strings.ToLower(strings.TrimSpace(drv))) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return Result{Pass: false, Msg: fmt.Sprintf("%s is %s, expected one of %v", dev, name, drivers)}
+		}
+	}
+
+	// QC 模式优先校验 cmd_boot 在校时前采样的 rtc-boot-epoch >= min_epoch，防上位机校时绕过死电池
+	if qcMode {
+		bootEpFile := filepath.Join(e.RunDir, "rtc-boot-epoch")
+		if raw, rerr := e.readTrimmed(bootEpFile); rerr == nil && raw != "" {
+			if bootEp, perr := strconv.ParseInt(raw, 10, 64); perr == nil && bootEp < minEpoch {
+				return Result{Pass: false, Msg: fmt.Sprintf("%s lost time at boot (boot_epoch=%d < %d, check battery)", name, bootEp, minEpoch)}
+			}
+		}
+	} else {
+		if _, serr, err := e.runner().Run(ctx, "hwclock", "--systohc"); err != nil {
+			return Result{Pass: false, Msg: fmt.Sprintf("%s hwclock write failed: %s", name, nonEmptyOr(strings.TrimSpace(serr), err.Error()))}
+		}
+	}
+
+	aRaw, err := e.readTrimmed(filepath.Join(rtcDir, "since_epoch"))
+	if err != nil {
+		return Result{Pass: false, Msg: name + " since_epoch unreadable"}
+	}
+	aEp, err := strconv.ParseInt(aRaw, 10, 64)
+	if err != nil {
+		return Result{Pass: false, Msg: name + " invalid since_epoch: " + aRaw}
+	}
+	if qcMode && aEp < minEpoch {
+		return Result{Pass: false, Msg: fmt.Sprintf("%s lost time (epoch=%d < %d, check battery)", name, aEp, minEpoch)}
+	}
+
+	if err := e.sleep(ctx, time.Duration(tickWait)*time.Second); err != nil {
+		return Result{Pass: false, Msg: name + " tick wait interrupted"}
+	}
+	bRaw, err := e.readTrimmed(filepath.Join(rtcDir, "since_epoch"))
+	if err != nil {
+		return Result{Pass: false, Msg: name + " second since_epoch unreadable"}
+	}
+	bEp, err := strconv.ParseInt(bRaw, 10, 64)
+	if err != nil {
+		return Result{Pass: false, Msg: name + " invalid second since_epoch"}
+	}
+	delta := bEp - aEp
+	if delta < 1 || delta > int64(tickWait+2) {
+		return Result{Pass: false, Msg: fmt.Sprintf("%s not ticking (delta=%ds in %ds)", name, delta, tickWait)}
+	}
+	if !qcMode {
+		diff := e.now().Unix() - bEp
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > 3 {
+			return Result{Pass: false, Msg: fmt.Sprintf("%s read-back off by %ds", name, diff)}
+		}
+		return Result{Pass: true, Msg: fmt.Sprintf("%s write/read ok, ticking (+%ds/%ds)", name, delta, tickWait)}
+	}
+	return Result{Pass: true, Msg: fmt.Sprintf("%s %s ticking (+%ds/%ds)", name, time.Unix(bEp, 0).UTC().Format(time.RFC3339), delta, tickWait)}
+}
+
+// MaxTempC 读取全部 thermal_zone 最高温度（摄氏度）。
+func (e *Env) MaxTempC() (int, error) {
+	paths, _ := filepath.Glob(e.sysPath("/sys/class/thermal/thermal_zone*/temp"))
+	sort.Strings(paths)
+	found := false
+	maxMC := 0
+	for _, p := range paths {
+		raw, err := e.readTrimmed(p)
+		if err != nil {
+			continue
+		}
+		v, err := strconv.Atoi(raw)
+		if err != nil {
+			continue
+		}
+		if !found || v > maxMC {
+			maxMC = v
+			found = true
+		}
+	}
+	if !found {
+		return 0, fmt.Errorf("thermal sensor unreadable")
+	}
+	return maxMC / 1000, nil
+}
+
+// runThermal 遍历全部 thermal_zone 与全部 /sys/devices/system/cpu/cpufreq/policy*（覆盖大小核集群），
+// 测试结束保证恢复原 governor。
+func (e *Env) runThermal(ctx context.Context, tempOnly bool) Result {
+	temp, err := e.MaxTempC()
+	if err != nil {
+		return Result{Pass: false, Msg: err.Error()}
+	}
+	limit := e.Spec.ThermalMaxC
+	if limit <= 0 {
+		limit = 80
+	}
+	if temp >= limit {
+		return Result{Pass: false, Msg: fmt.Sprintf("temp %dC >= %dC", temp, limit)}
+	}
+	if tempOnly {
+		return Result{Pass: true, Msg: fmt.Sprintf("SoC %dC (< %dC)", temp, limit)}
+	}
+
+	policies, _ := filepath.Glob(e.sysPath("/sys/devices/system/cpu/cpufreq/policy*"))
+	sort.Strings(policies)
+	if len(policies) == 0 {
+		return Result{Pass: false, Msg: "no cpufreq policy found"}
+	}
+
+	origGovs := make(map[string]string, len(policies))
+	defer func() {
+		for p, gov := range origGovs {
+			_ = e.writeFile(filepath.Join(p, "scaling_governor"), []byte(gov+"\n"), 0o644)
+		}
+	}()
+
+	for _, p := range policies {
+		gov, rerr := e.readTrimmed(filepath.Join(p, "scaling_governor"))
+		if rerr != nil || gov == "" {
+			return Result{Pass: false, Msg: filepath.Base(p) + " scaling_governor unreadable"}
+		}
+		origGovs[p] = gov
+		if werr := e.writeFile(filepath.Join(p, "scaling_governor"), []byte("performance\n"), 0o644); werr != nil {
+			return Result{Pass: false, Msg: filepath.Base(p) + " failed to set performance governor"}
+		}
+	}
+	if err := e.sleep(ctx, time.Second); err != nil {
+		return Result{Pass: false, Msg: "thermal cpufreq wait interrupted"}
+	}
+
+	summaries := make([]string, 0, len(policies))
+	for _, p := range policies {
+		curRaw, _ := e.readTrimmed(filepath.Join(p, "scaling_cur_freq"))
+		capRaw, _ := e.readTrimmed(filepath.Join(p, "scaling_max_freq"))
+		topRaw, _ := e.readTrimmed(filepath.Join(p, "cpuinfo_max_freq"))
+		cur, err1 := strconv.Atoi(curRaw)
+		capF, err2 := strconv.Atoi(capRaw)
+		top, err3 := strconv.Atoi(topRaw)
+		if err1 != nil || err2 != nil || err3 != nil || cur <= 0 || capF <= 0 || top <= 0 {
+			return Result{Pass: false, Msg: fmt.Sprintf("%s invalid cpufreq values (cur=%q cap=%q top=%q)", filepath.Base(p), curRaw, capRaw, topRaw)}
+		}
+		if cur != capF {
+			return Result{Pass: false, Msg: fmt.Sprintf("%s at %dMHz, allowed %dMHz", filepath.Base(p), cur/1000, capF/1000)}
+		}
+		note := ""
+		if capF < top {
+			note = fmt.Sprintf("(capped/%dMHz)", top/1000)
+		}
+		summaries = append(summaries, fmt.Sprintf("%s=%dMHz%s", filepath.Base(p), cur/1000, note))
+	}
+	return Result{Pass: true, Msg: fmt.Sprintf("%dC, %s", temp, strings.Join(summaries, " "))}
+}
+
+func (e *Env) runTEE(ctx context.Context) Result {
+	teeDev := e.sysPath("/dev/tee0")
+	info, err := os.Stat(teeDev)
+	if err != nil || !isCharDev(info) {
+		return Result{Pass: false, Msg: "/dev/tee0 missing"}
+	}
+	secDev := e.sysPath("/dev/block/by-name/security")
+	if sinfo, serr := os.Stat(secDev); serr == nil {
+		if !isBlockDev(sinfo) {
+			return Result{Pass: false, Msg: "security partition is not a block device"}
+		}
+	} else if e.Spec.RequireTEE {
+		return Result{Pass: false, Msg: "security partition missing"}
+	}
+
+	sealBin := e.sysPath("/usr/bin/nvr-tee-seal")
+	if _, err := os.Stat(sealBin); err != nil {
+		return Result{Pass: false, Msg: "/usr/bin/nvr-tee-seal missing"}
+	}
+
+	const payload = "factory-tee-check-0123456789abcdef"
+	tmp, err := os.CreateTemp("", "factory-tee-*")
+	if err != nil {
+		return Result{Pass: false, Msg: "mktemp failed: " + err.Error()}
+	}
+	tmpPath := tmp.Name()
+	_ = tmp.Close()
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	// 通过子进程管道完成 nvr-tee-seal seal -> unseal 闭环
+	sealed, serr, err := e.runWithStdin(ctx, payload, sealBin, "seal")
+	if err != nil || len(sealed) == 0 {
+		return Result{Pass: false, Msg: "nvr-tee-seal seal failed: " + nonEmptyOr(strings.TrimSpace(serr), errString(err))}
+	}
+	got, userr, err := e.runWithStdin(ctx, sealed, sealBin, "unseal")
+	if err != nil {
+		return Result{Pass: false, Msg: "nvr-tee-seal unseal failed: " + nonEmptyOr(strings.TrimSpace(userr), errString(err))}
+	}
+	if got != payload {
+		return Result{Pass: false, Msg: "nvr-tee-seal unseal payload mismatch"}
+	}
+	return Result{Pass: true, Msg: "OP-TEE + nvr-tee-seal ok"}
+}
+
+func (e *Env) runNPU(ctx context.Context) Result {
+	if e.Spec.NPU == nil || strings.TrimSpace(e.Spec.NPU.Bin) == "" || strings.TrimSpace(e.Spec.NPU.Model) == "" {
+		return Result{Pass: false, Msg: "npu binary or model not configured"}
+	}
+	bin := e.sysPath(e.Spec.NPU.Bin)
+	model := e.sysPath(e.Spec.NPU.Model)
+	if _, err := os.Stat(bin); err != nil {
+		return Result{Pass: false, Msg: "npu-check missing: " + e.Spec.NPU.Bin}
+	}
+	if _, err := os.Stat(model); err != nil {
+		return Result{Pass: false, Msg: "npu model missing: " + e.Spec.NPU.Model}
+	}
+	loops := e.Spec.NPU.Loops
+	if loops <= 0 {
+		loops = 10
+	}
+	cores := e.Spec.NPU.CoreCount
+	if cores <= 1 {
+		out, serr, err := e.runner().Run(ctx, bin, model, "--loops", strconv.Itoa(loops))
+		if err != nil {
+			return Result{Pass: false, Msg: nonEmptyOr(lastLine(out), strings.TrimSpace(serr), err.Error())}
+		}
+		return Result{Pass: true, Msg: nonEmptyOr(lastLine(out), "npu ok")}
+	}
+
+	// 多核 NPU（RK3576=2 / RK3588=3）：逐核轮测并核对每核输出
+	results := make([]string, 0, cores)
+	for c := 0; c < cores; c++ {
+		mask := 1 << c
+		out, serr, err := e.runner().Run(ctx, bin, model, "--loops", strconv.Itoa(loops), "--core-mask", strconv.Itoa(mask))
+		if err != nil {
+			return Result{Pass: false, Msg: fmt.Sprintf("core%d failed: %s", c, nonEmptyOr(lastLine(out), strings.TrimSpace(serr), err.Error()))}
+		}
+		results = append(results, fmt.Sprintf("core%d(%s)", c, nonEmptyOr(lastLine(out), "ok")))
+	}
+	return Result{Pass: true, Msg: strings.Join(results, "; ")}
+}
+
+// runWatchdog 直接校验 /sys/class/watchdog/watchdog0/state == "active"（不再只看 systemd 配置假通过）。
+func (e *Env) runWatchdog() Result {
+	if e.Spec.Watchdog == nil {
+		return Result{Pass: true, Skip: true, Msg: "watchdog not configured"}
+	}
+	devPath := e.sysPath("/dev/watchdog0")
+	info, err := os.Stat(devPath)
+	if err != nil || !isCharDev(info) {
+		return Result{Pass: false, Msg: "no /dev/watchdog0"}
+	}
+	statePath := strings.TrimSpace(e.Spec.Watchdog.SysfsState)
+	if statePath == "" {
+		statePath = "/sys/class/watchdog/watchdog0/state"
+	}
+	stateVal, err := e.readTrimmed(e.sysPath(statePath))
+	if err != nil {
+		return Result{Pass: false, Msg: fmt.Sprintf("cannot read %s: %v", statePath, err)}
+	}
+	if e.Spec.Watchdog.ExpectActive && stateVal != "active" {
+		return Result{Pass: false, Msg: fmt.Sprintf("watchdog0 state=%q, expected active", stateVal)}
+	}
+	return Result{Pass: true, Msg: fmt.Sprintf("watchdog0 state=%s", stateVal)}
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func lastLine(s string) string {
+	lines := strings.Split(strings.ReplaceAll(strings.TrimSpace(s), "\r\n", "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if t := strings.TrimSpace(lines[i]); t != "" {
+			return t
+		}
+	}
+	return ""
+}

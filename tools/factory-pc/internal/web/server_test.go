@@ -36,6 +36,7 @@ type spyAgent struct {
 	qcRunLastReq   proto.QCRunRequest
 	qcRunErr       error
 	statusHook     func(ctx context.Context, ip string)
+	finishHook     func()
 }
 
 func (s *spyAgent) Status(ctx context.Context, ip string) (proto.StatusResponse, error) {
@@ -71,6 +72,12 @@ func (s *spyAgent) CertInstall(_ context.Context, _ string, _ proto.CertInstallR
 	return proto.CertInstallResponse{OK: true, Stage: "pcba-pass"}, nil
 }
 func (s *spyAgent) Finish(_ context.Context, _ string, _ proto.FinishRequest) (proto.FinishResponse, error) {
+	s.mu.Lock()
+	hook := s.finishHook
+	s.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	return proto.FinishResponse{OK: true}, nil
 }
 func (s *spyAgent) RunQC(_ context.Context, _ string, req proto.QCRunRequest) (proto.QCRunResponse, error) {
@@ -885,10 +892,6 @@ func TestHandleFinishMultiBoardNoSnapshotPollution(t *testing.T) {
 func TestHandleFinishNeedsReconcilePassesWarning(t *testing.T) {
 	cfg := config.Default()
 	logDir := t.TempDir()
-	// 预先制造同名目录让台账追加失败触发 NeedsReconcile
-	if err := os.MkdirAll(filepath.Join(logDir, "factory-log-20261223.csv"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	cfg.LogDir = logDir
 	cfg.FinishAction = "none"
 
@@ -897,7 +900,11 @@ func TestHandleFinishNeedsReconcilePassesWarning(t *testing.T) {
 			OK: true, OSFamily: "nvr-os", Board: "rv1126b-sata", MACCount: 2,
 			Stage: "aging-pass", SN: "UMI0000000000021", BootNonce: "nonce-21",
 			UTCTime: "2026-12-23T06:00:00Z",
-			QC:      proto.QCStatus{State: "pass", Passed: true, SNMatch: true},
+			QC:      proto.QCStatus{State: "pass", Passed: true, SNMatch: true, BootMatch: true},
+		},
+		// 模拟 CheckWritable 预检通过、板端 Finish 成功后，落盘瞬间目标 CSV 被占/损坏触发 NeedsReconcile
+		finishHook: func() {
+			_ = os.MkdirAll(filepath.Join(logDir, "factory-log-20261223.csv"), 0o755)
 		},
 	}
 	eng := &workflow.Engine{
@@ -1019,4 +1026,130 @@ func TestPollOnceActionGenPreventsStaleOverwrite(t *testing.T) {
 	if gotStage != "shipped" {
 		t.Fatalf("stale pollOnce overwrote shipped state back to %q", gotStage)
 	}
+}
+
+func TestMultiBoardDebounceBusyNonBlockingAndReconcileAndResignMarkUsed(t *testing.T) {
+	t.Run("3 consecutive miss debounce keeps board online on 2 transient misses and evicts on 3rd", func(t *testing.T) {
+		srv := NewServer(config.Default(), &workflow.Engine{})
+		snapA := workflow.BoardSnapshot{IP: "192.168.10.11", Connected: true, Stage: "pcba-pass", SN: "SZNVRN0000000011", BootNonce: "n11"}
+		snapB := workflow.BoardSnapshot{IP: "192.168.10.12", Connected: true, Stage: "pcba-pass", SN: "SZNVRN0000000012", BootNonce: "n12"}
+		srv.boards[snapA.IP] = snapA
+		srv.boards[snapB.IP] = snapB
+		srv.selectedIP = snapA.IP
+		srv.snapshot = snapA
+
+		// 1st & 2nd miss for board A while board B stays responsive -> board A MUST stay online
+		for i := 1; i <= 2; i++ {
+			srv.mergePolledBoards(map[string]workflow.BoardSnapshot{snapB.IP: snapB}, snapA.IP, 0)
+			if _, ok := srv.boards[snapA.IP]; !ok {
+				t.Fatalf("board A evicted too early on miss %d", i)
+			}
+		}
+		// 3rd consecutive miss -> board A evicted
+		srv.mergePolledBoards(map[string]workflow.BoardSnapshot{snapB.IP: snapB}, snapA.IP, 0)
+		if _, ok := srv.boards[snapA.IP]; ok {
+			t.Fatal("board A should be evicted after 3 consecutive misses")
+		}
+	})
+
+	t.Run("busy on board A does not block refresh of board B", func(t *testing.T) {
+		srv := NewServer(config.Default(), &workflow.Engine{})
+		srv.boards["192.168.10.11"] = workflow.BoardSnapshot{IP: "192.168.10.11", Connected: true, Stage: "pcba", BootNonce: "n11"}
+		srv.boards["192.168.10.12"] = workflow.BoardSnapshot{IP: "192.168.10.12", Connected: true, Stage: "pcba-pass", BootNonce: "n12", Aging: proto.AgingStatus{ElapsedS: 100}}
+		_, _, ok := srv.beginActionFor("192.168.10.11")
+		if !ok {
+			t.Fatal("beginActionFor failed")
+		}
+		defer srv.endAction()
+
+		updatedB := workflow.BoardSnapshot{IP: "192.168.10.12", Connected: true, Stage: "pcba-pass", BootNonce: "n12", Aging: proto.AgingStatus{ElapsedS: 200}}
+		srv.mergePolledBoards(map[string]workflow.BoardSnapshot{"192.168.10.12": updatedB}, "192.168.10.11", 0)
+		if srv.boards["192.168.10.12"].Aging.ElapsedS != 200 {
+			t.Fatalf("busy on board A must not block board B refresh: got %+v", srv.boards["192.168.10.12"].Aging)
+		}
+	})
+
+	t.Run("pending_reconcile detected and one-click /api/pool/reconcile marks used and writes ledger", func(t *testing.T) {
+		dir := t.TempDir()
+		poolStore, err := pool.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := poolStore.ImportCSV("r.csv", "sn,mac1,mac2\nSZNVRN0000000077,02:aa:bb:cc:77:01,02:aa:bb:cc:77:02\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := poolStore.Reserve("SZNVRN0000000077", "02:aa:bb:cc:77:01", "02:aa:bb:cc:77:02", "CHIP77", "192.168.10.77", "n77"); err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := config.Default()
+		cfg.LogDir = dir
+		lw := &ledger.Writer{Dir: dir}
+		srv := NewServer(cfg, &workflow.Engine{Ledger: lw})
+		srv.Pool = poolStore
+		srv.boards["192.168.10.77"] = workflow.BoardSnapshot{
+			IP: "192.168.10.77", Connected: true,
+			Profile:      board.ProfileFromCapabilities("rv1126b-sata", "nvr-os", 2, ""),
+			Stage:        "pcba-pass",
+			SN:           "SZNVRN0000000077",
+			MAC1:         "02:aa:bb:cc:77:01",
+			MAC2:         "02:aa:bb:cc:77:02",
+			CertVerified: true,
+		}
+		h := srv.Handler()
+
+		// /api/state 上报 pending_reconcile
+		rrState := httptest.NewRecorder()
+		h.ServeHTTP(rrState, httptest.NewRequest(http.MethodGet, "/api/state", nil))
+		if rrState.Code != http.StatusOK || !strings.Contains(rrState.Body.String(), "SZNVRN0000000077") {
+			t.Fatalf("expected pending_reconcile in /api/state: %s", rrState.Body.String())
+		}
+
+		// POST /api/pool/reconcile 一键核销补账
+		rrRec := httptest.NewRecorder()
+		h.ServeHTTP(rrRec, httptest.NewRequest(http.MethodPost, "/api/pool/reconcile", strings.NewReader(`{"sn":"SZNVRN0000000077"}`)))
+		if rrRec.Code != http.StatusOK {
+			t.Fatalf("reconcile expected 200, got %d: %s", rrRec.Code, rrRec.Body.String())
+		}
+		if _, stillRes := poolStore.FindReservedBySN("SZNVRN0000000077"); stillRes {
+			t.Fatal("entry should be marked used after reconcile")
+		}
+		if sum := lw.ReadTodaySummary(5); sum.PassCount != 1 {
+			t.Fatalf("reconcile should append PASS ledger row, got %+v", sum)
+		}
+	})
+
+	t.Run("handleResign calls Pool.MarkUsed", func(t *testing.T) {
+		dir := t.TempDir()
+		poolStore, _ := pool.Open(dir)
+		_, _ = poolStore.ImportCSV("resign.csv", "sn,mac1,mac2\nSZNVRN0000000088,02:aa:bb:cc:88:01,02:aa:bb:cc:88:02\n")
+		_ = poolStore.Reserve("SZNVRN0000000088", "02:aa:bb:cc:88:01", "02:aa:bb:cc:88:02", "CHIP88", "192.168.10.88", "n88")
+
+		ag := &spyAgent{
+			status: proto.StatusResponse{
+				OK: true, OSFamily: "nvr-os", Board: "rv1126b-sata", MACCount: 2,
+				Capabilities: proto.Capabilities{MACCount: 2},
+				Stage:        "pcba-pass", SN: "SZNVRN0000000088", MAC1: "02:aa:bb:cc:88:01", MAC2: "02:aa:bb:cc:88:02",
+				BootNonce: "n88", UTCTime: "2026-12-26T10:00:00Z",
+			},
+		}
+		cfg := config.Default()
+		cfg.FactoryToken = "tok-resign"
+		cfg.LogDir = dir
+		srv := NewServer(cfg, &workflow.Engine{
+			Agent:  ag,
+			PKI:    fakePKISigner{certSN: "CERT-R88"},
+			Ledger: &ledger.Writer{Dir: dir},
+		})
+		srv.Pool = poolStore
+		body := `{"expected_ip":"192.168.10.88","expected_boot_nonce":"n88","expected_stage":"pcba-pass","expected_sn":"SZNVRN0000000088"}`
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/resign", strings.NewReader(body)))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("resign expected 200, got %d: %s", rr.Code, rr.Body.String())
+		}
+		if _, stillRes := poolStore.FindReservedBySN("SZNVRN0000000088"); stillRes {
+			t.Fatal("handleResign must mark reserved pool entry as used")
+		}
+	})
 }

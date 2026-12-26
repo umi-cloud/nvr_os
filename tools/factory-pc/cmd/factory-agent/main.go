@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -12,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -19,16 +19,24 @@ import (
 
 	"factory-pc/internal/agent"
 	"factory-pc/internal/buildinfo"
+	"factory-pc/internal/factoryctl"
 	"factory-pc/internal/proto"
 )
 
 func main() {
+	// Multi-call 分发：单一静态 ARM64 二进制通过软链名提供 factory-ctl / provision / factory-agent
+	switch filepath.Base(os.Args[0]) {
+	case "factory-ctl":
+		os.Exit(factoryctl.RunCLI(os.Args[1:]))
+	case "provision":
+		os.Exit(factoryctl.RunProvisionCLI(os.Args[1:]))
+	}
+
 	defaultPort := fmt.Sprintf("%d", proto.DefaultAgentPort)
 	if envPort := strings.TrimSpace(os.Getenv("FACTORY_AGENT_PORT")); envPort != "" {
 		defaultPort = envPort
 	}
 	listen := flag.String("listen", ":"+defaultPort, "监听地址（默认 :18080）")
-	ctlBin := flag.String("factory-ctl", agent.DefaultFactoryCtlBin, "factory-ctl 路径")
 	showVersion := flag.Bool("version", false, "打印版本号并退出")
 	flag.Parse()
 
@@ -37,9 +45,14 @@ func main() {
 		return
 	}
 
+	ctrl, cfgErr := factoryctl.NewController(factoryctl.DefaultPaths())
+	if cfgErr != nil {
+		log.Fatalf("加载板级产测配置失败，拒绝启动 factory-agent: %v", cfgErr)
+	}
+
 	factoryKey := strings.TrimSpace(os.Getenv("FACTORY_AGENT_KEY"))
-	if factoryKey == "" {
-		factoryKey = readFactoryConfKey("/etc/nvr/factory.conf", "FACTORY_AGENT_KEY")
+	if factoryKey == "" && ctrl.Cfg != nil {
+		factoryKey = strings.TrimSpace(ctrl.Cfg.AgentKey)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -49,8 +62,8 @@ func main() {
 	var finishOnce sync.Once
 
 	srv, err := agent.NewServer(agent.Options{
-		FactoryCtlBin: *ctlBin,
-		FactoryKey:    factoryKey,
+		Controller: ctrl,
+		FactoryKey: factoryKey,
 		OnFinish: func(action string) {
 			finishOnce.Do(func() {
 				finishCh <- action
@@ -74,11 +87,11 @@ func main() {
 		log.Fatalf("监听 %s 失败: %v", *listen, err)
 	}
 
-	log.Printf("factory-agent %s 启动监听 %s（stage=%s, nonce=%s, key=%v）",
-		buildinfo.Full(), *listen, stage, srv.BootNonce()[:8]+"...", factoryKey != "")
+	log.Printf("factory-agent %s 启动监听 %s（board=%s, stage=%s, nonce=%s, key=%v）",
+		buildinfo.Full(), *listen, ctrl.Cfg.Board, stage, srv.BootNonce()[:8]+"...", factoryKey != "")
 
 	execPower := func(action string) error {
-		return runPowerAction(action, exec.LookPath, func(name string, args ...string) error {
+		return runPowerAction(action, hasSystemdDir, exec.LookPath, func(name string, args ...string) error {
 			out, err := exec.Command(name, args...).CombinedOutput()
 			if err != nil {
 				return fmt.Errorf("%w (%s)", err, strings.TrimSpace(string(out)))
@@ -91,9 +104,14 @@ func main() {
 	}
 }
 
+func hasSystemdDir() bool {
+	st, err := os.Stat("/run/systemd/system")
+	return err == nil && st.IsDir()
+}
+
 // runAgentServer 协调 HTTP 服务、信号退出与出货后电源动作时序：
-// 确保 HTTP 200 刷出后再关闭监听，且 Serve 返回后主协程阻塞等待 shutdownDone，
-// 防止 main 提前退出导致 poweroff/reboot 永远未执行。
+// 先回 HTTP 200 并等待 250ms 刷出 -> Shutdown 彻底关闭 :18080 -> 等待 1s -> 执行 poweroff/reboot，
+// action == "none" 时以退出码 0 正常自退（零残留进程）。
 func runAgentServer(
 	ctx context.Context,
 	stop context.CancelFunc,
@@ -119,7 +137,6 @@ func runAgentServer(
 				time.Sleep(flushWait)
 			}
 		case <-ctx.Done():
-			// 信号到达时若已有出货收尾动作在队列中，优先承接该动作避免被抢退吞掉
 			select {
 			case action := <-finishCh:
 				pendingAction = action
@@ -158,13 +175,23 @@ func runAgentServer(
 	return nil
 }
 
-// runPowerAction 优先走 systemctl（Debian nvr-os），无 systemctl 时回退 /sbin/poweroff 或 /sbin/reboot（Buildroot/BusyBox ipc-os）。
-func runPowerAction(action string, lookPath func(string) (string, error), runCmd func(name string, args ...string) error) error {
+// runPowerAction 检测 /run/systemd/system 存在则优先调 systemctl（失败自动回退 /sbin/<action>），
+// 非 systemd 环境直接调 /sbin/<action>（不存在时再回退 LookPath）。
+func runPowerAction(
+	action string,
+	isSystemd func() bool,
+	lookPath func(string) (string, error),
+	runCmd func(name string, args ...string) error,
+) error {
 	if action != "poweroff" && action != "reboot" {
 		return fmt.Errorf("unsupported power action: %q", action)
 	}
-	if sc, err := lookPath("systemctl"); err == nil && strings.TrimSpace(sc) != "" {
-		return runCmd(sc, action)
+	if isSystemd != nil && isSystemd() {
+		if sc, err := lookPath("systemctl"); err == nil && strings.TrimSpace(sc) != "" {
+			if err := runCmd(sc, action); err == nil {
+				return nil
+			}
+		}
 	}
 	fallback := "/sbin/" + action
 	if _, err := os.Stat(fallback); err != nil {
@@ -173,87 +200,4 @@ func runPowerAction(action string, lookPath func(string) (string, error), runCmd
 		}
 	}
 	return runCmd(fallback)
-}
-
-// readFactoryConfKey 从 /etc/nvr/factory.conf 解析指定键，兼容 KEY=VALUE、export KEY=VALUE 与 : "${KEY:=VALUE}"。
-func readFactoryConfKey(path, key string) string {
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer func() { _ = f.Close() }()
-	val := ""
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		v, isDefault, ok := parseFactoryConfLine(sc.Text(), key)
-		if !ok {
-			continue
-		}
-		if isDefault {
-			if val == "" {
-				val = v
-			}
-		} else {
-			val = v
-		}
-	}
-	return val
-}
-
-func parseFactoryConfLine(rawLine, key string) (val string, isDefault bool, ok bool) {
-	line := strings.TrimSpace(rawLine)
-	if line == "" || strings.HasPrefix(line, "#") {
-		return "", false, false
-	}
-	// 形式 1：: "${KEY:=VALUE}" / : "${KEY:-VALUE}" / : ${KEY:=VALUE}
-	if strings.HasPrefix(line, ":") && (len(line) == 1 || line[1] == ' ' || line[1] == '\t') {
-		expr := parseShellRHS(strings.TrimSpace(line[1:]))
-		for _, op := range []string{":=", ":-"} {
-			prefix := "${" + key + op
-			if strings.HasPrefix(expr, prefix) && strings.HasSuffix(expr, "}") {
-				inner := expr[len(prefix) : len(expr)-1]
-				return stripOuterQuotes(strings.TrimSpace(inner)), true, true
-			}
-		}
-		return "", false, false
-	}
-	// 形式 2：export KEY=VALUE 或 KEY=VALUE
-	if strings.HasPrefix(line, "export") && len(line) > 6 && (line[6] == ' ' || line[6] == '\t') {
-		line = strings.TrimSpace(line[6:])
-	}
-	if !strings.HasPrefix(line, key+"=") {
-		return "", false, false
-	}
-	rhs := strings.TrimSpace(strings.TrimPrefix(line, key+"="))
-	return parseShellRHS(rhs), false, true
-}
-
-func stripOuterQuotes(s string) string {
-	if len(s) >= 2 {
-		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
-			return s[1 : len(s)-1]
-		}
-	}
-	return s
-}
-
-func parseShellRHS(rhs string) string {
-	if rhs == "" {
-		return ""
-	}
-	if rhs[0] == '"' || rhs[0] == '\'' {
-		q := rhs[0]
-		if end := strings.IndexByte(rhs[1:], q); end >= 0 {
-			return rhs[1 : 1+end]
-		}
-		return strings.Trim(rhs, `"'`)
-	}
-	// 非引号值允许行尾空白后跟 # 注释
-	if idx := strings.Index(rhs, " #"); idx >= 0 {
-		rhs = rhs[:idx]
-	}
-	if idx := strings.Index(rhs, "\t#"); idx >= 0 {
-		rhs = rhs[:idx]
-	}
-	return strings.TrimSpace(rhs)
 }

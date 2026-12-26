@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"factory-pc/internal/board"
+	"factory-pc/internal/factoryctl"
 	"factory-pc/internal/proto"
 )
 
@@ -27,13 +28,14 @@ const (
 	DefaultFactoryCtlBin  = "/usr/local/sbin/factory-ctl"
 	DefaultBoardFile      = "/etc/nvr/board"
 	DefaultDTSerialFile   = "/proc/device-tree/serial-number"
-	DefaultAgingFailFile  = "/userdata/.factory-ctl-aging-fail"
-	DefaultAgingScrFile   = "/run/factory-ctl/aging/screen"
+	DefaultAgingFailFile  = "/userdata/.factory-ctl-aging-fail.json"
 	DefaultAgingJSONFile  = "/userdata/.factory-ctl-aging.json"
 	DefaultPCAttachedFile = "/run/factory-ctl/pc-attached"
 
-	defaultWriteTimeout = 60 * time.Second
-	ipcQCRunTimeout     = 330 * time.Second
+	defaultWriteTimeout    = 60 * time.Second
+	certVerifyCacheTTL     = 60 * time.Second
+	certVerifyFailCacheTTL = 10 * time.Second
+	nicSpeedCacheTTL       = 30 * time.Second
 )
 
 // ErrShippedBlocked 表示设备已出货（或老开发板“空 stage + 非空 SN”），硬锁禁止启动或提供服务。
@@ -58,30 +60,54 @@ func (OSExecutor) Run(ctx context.Context, name string, args ...string) (string,
 }
 
 // Options 配置板端 factory-agent。
+// 生产态传入 Controller 与 internal/factoryctl 进程内直接协作；单测可传入 Controller 或 mock Exec/Capabilities。
 type Options struct {
+	Controller     *factoryctl.Controller
 	FactoryCtlBin  string
 	FactoryKey     string
 	Exec           Executor
 	ReadFile       func(path string) ([]byte, error)
-	PCAttachedFile string // 非空时在收到 /api/v1/status 后创建/刷新标记，通知 factory-ctl finish/qc 交由 PC 放行
-	QCReportFile   string // 非空时供 /api/v1/qc/run 超时/异常退出兜底覆写 qc.json（避免永久滞留 running）
+	ReadBootID     func() string
+	Board          string
+	OSFamily       string
+	Capabilities   *proto.Capabilities
+	PCAttachedFile string
+	QCReportFile   string
+	QCPassFile     string
+	QCFailFile     string
 	Now            func() time.Time
 	WriteTimeout   time.Duration       // 写接口独立超时（默认 60s，脱离 HTTP 请求上下文）
 	OnFinish       func(action string) // 写完 HTTP 200 响应后异步触发退出与关机/重启
 }
 
-// Server 为板端受限产测代理（6 个固定 HTTP 接口，无任意命令执行）。
+type nicSpeedCacheEntry struct {
+	carrier   bool
+	speedMbps int
+	cachedAt  time.Time
+}
+
+// Server 为板端受限产测代理（6 个固定 HTTP 白名单接口，进程内直接协作 internal/factoryctl）。
 type Server struct {
+	ctrl           *factoryctl.Controller
 	ctlBin         string
 	factoryKey     string
 	bootNonce      string
 	exec           Executor
 	readFile       func(path string) ([]byte, error)
+	readBootID     func() string
+	staticBoard    string
+	staticOSFamily string
+	staticCaps     *proto.Capabilities
 	nowFn          func() time.Time
 	writeTimeout   time.Duration
 	onFinish       func(action string)
 	pcAttachedFile string
 	qcReportFile   string
+	qcPassFile     string
+	qcFailFile     string
+	agingProgFile  string
+	agingJSONFile  string
+	agingFailFile  string
 	pcAttachedMu   sync.Mutex
 
 	opMu sync.Mutex // 串行化写号/发证/收尾等写操作（锁序严格 opMu -> qcMu）
@@ -91,17 +117,20 @@ type Server struct {
 	finishing bool
 	qcWG      sync.WaitGroup
 
-	certCacheMu       sync.Mutex // 缓存 cert-verify 成功结果，避免老化满载期每 2s fork nvr-edge/OP-TEE
+	certCacheMu       sync.Mutex
+	certCacheValid    bool
 	certCacheSN       string
 	certCacheVerified bool
 	certCacheNote     string
 	certCacheAt       time.Time
-}
 
-const certVerifyCacheTTL = 60 * time.Second
+	nicSpeedMu    sync.Mutex
+	nicSpeedCache map[string]nicSpeedCacheEntry
+}
 
 func (s *Server) invalidateCertCache() {
 	s.certCacheMu.Lock()
+	s.certCacheValid = false
 	s.certCacheSN = ""
 	s.certCacheVerified = false
 	s.certCacheNote = ""
@@ -109,28 +138,53 @@ func (s *Server) invalidateCertCache() {
 	s.certCacheMu.Unlock()
 }
 
+// verifyCertCached 缓存证书校验结果：成功缓存 60s，失败缓存 10s，避免满载/故障态每 2s 高频 fork。
 func (s *Server) verifyCertCached(ctx context.Context, sn string) (bool, string) {
 	now := s.nowFn()
 	s.certCacheMu.Lock()
-	if s.certCacheVerified && s.certCacheSN == sn && now.Sub(s.certCacheAt) < certVerifyCacheTTL {
-		note := s.certCacheNote
-		s.certCacheMu.Unlock()
-		return true, note
+	if s.certCacheValid && s.certCacheSN == sn {
+		ttl := certVerifyFailCacheTTL
+		if s.certCacheVerified {
+			ttl = certVerifyCacheTTL
+		}
+		if now.Sub(s.certCacheAt) < ttl {
+			ok, note := s.certCacheVerified, s.certCacheNote
+			s.certCacheMu.Unlock()
+			return ok, note
+		}
 	}
 	s.certCacheMu.Unlock()
 
-	out, serr, verr := s.exec.Run(ctx, s.ctlBin, "cert-verify", sn)
-	if verr == nil {
-		note := firstNonEmpty(out, "证书与 OP-TEE 私钥校验通过")
-		s.certCacheMu.Lock()
-		s.certCacheSN = sn
-		s.certCacheVerified = true
-		s.certCacheNote = note
-		s.certCacheAt = s.nowFn()
-		s.certCacheMu.Unlock()
-		return true, note
+	var verified bool
+	var note string
+	if s.ctrl != nil {
+		out, verr := s.ctrl.CertVerify(ctx, sn)
+		if verr == nil {
+			verified = true
+			note = firstNonEmpty(out, "证书与 OP-TEE 私钥校验通过")
+		} else {
+			verified = false
+			note = verr.Error()
+		}
+	} else {
+		out, serr, verr := s.exec.Run(ctx, s.ctlBin, "cert-verify", sn)
+		if verr == nil {
+			verified = true
+			note = firstNonEmpty(out, "证书与 OP-TEE 私钥校验通过")
+		} else {
+			verified = false
+			note = firstNonEmpty(serr, out, verr.Error())
+		}
 	}
-	return false, firstNonEmpty(serr, out, verr.Error())
+
+	s.certCacheMu.Lock()
+	s.certCacheValid = true
+	s.certCacheSN = sn
+	s.certCacheVerified = verified
+	s.certCacheNote = note
+	s.certCacheAt = s.nowFn()
+	s.certCacheMu.Unlock()
+	return verified, note
 }
 
 // NewServer 创建板端代理，并在初始化时生成 128-bit 随机 boot_nonce。
@@ -150,6 +204,30 @@ func NewServer(opts Options) (*Server, error) {
 	rf := opts.ReadFile
 	pcAttached := strings.TrimSpace(opts.PCAttachedFile)
 	qcReport := strings.TrimSpace(opts.QCReportFile)
+	qcPass := strings.TrimSpace(opts.QCPassFile)
+	qcFail := strings.TrimSpace(opts.QCFailFile)
+	agingProg := DefaultAgingProgressFile
+	agingJSON := DefaultAgingJSONFile
+	agingFail := DefaultAgingFailFile
+
+	if opts.Controller != nil {
+		if pcAttached == "" {
+			pcAttached = opts.Controller.Paths.PCAttachedFile()
+		}
+		if qcReport == "" {
+			qcReport = opts.Controller.Paths.QCReportFile()
+		}
+		if qcPass == "" {
+			qcPass = opts.Controller.Paths.QCPassFile()
+		}
+		if qcFail == "" {
+			qcFail = opts.Controller.Paths.QCFailFile()
+		}
+		agingProg = opts.Controller.Paths.AgingProgressFile()
+		agingJSON = opts.Controller.Paths.AgingResultFile()
+		agingFail = opts.Controller.Paths.AgingFailFile()
+	}
+
 	if rf == nil {
 		rf = os.ReadFile
 		if pcAttached == "" {
@@ -159,6 +237,15 @@ func NewServer(opts Options) (*Server, error) {
 			qcReport = DefaultQCReportFile
 		}
 	}
+	if qcReport == "" {
+		qcReport = DefaultQCReportFile
+	}
+	if qcPass == "" {
+		qcPass = DefaultQCPassFile
+	}
+	if qcFail == "" {
+		qcFail = DefaultQCFailFile
+	}
 	nf := opts.Now
 	if nf == nil {
 		nf = time.Now
@@ -167,17 +254,33 @@ func NewServer(opts Options) (*Server, error) {
 	if wt <= 0 {
 		wt = defaultWriteTimeout
 	}
+	var capsCopy *proto.Capabilities
+	if opts.Capabilities != nil {
+		c := *opts.Capabilities
+		capsCopy = &c
+	}
 	return &Server{
+		ctrl:           opts.Controller,
 		ctlBin:         bin,
 		factoryKey:     strings.TrimSpace(opts.FactoryKey),
 		bootNonce:      hex.EncodeToString(nonceBytes[:]),
 		exec:           ex,
 		readFile:       rf,
+		readBootID:     opts.ReadBootID,
+		staticBoard:    strings.TrimSpace(opts.Board),
+		staticOSFamily: strings.TrimSpace(opts.OSFamily),
+		staticCaps:     capsCopy,
 		nowFn:          nf,
 		writeTimeout:   wt,
 		onFinish:       opts.OnFinish,
 		pcAttachedFile: pcAttached,
 		qcReportFile:   qcReport,
+		qcPassFile:     qcPass,
+		qcFailFile:     qcFail,
+		agingProgFile:  agingProg,
+		agingJSONFile:  agingJSON,
+		agingFailFile:  agingFail,
+		nicSpeedCache:  make(map[string]nicSpeedCacheEntry),
 	}, nil
 }
 
@@ -185,9 +288,52 @@ func (s *Server) writeContext() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), s.writeTimeout)
 }
 
-func (s *Server) qcRunTimeout(prof board.Profile) time.Duration {
-	if prof.OSFamily == "ipc-os" && s.writeTimeout == defaultWriteTimeout {
-		return ipcQCRunTimeout
+func (s *Server) currentBootID() string {
+	if s.readBootID != nil {
+		return strings.TrimSpace(s.readBootID())
+	}
+	if s.ctrl != nil {
+		return s.ctrl.ReadBootID()
+	}
+	return s.readTrimmed("/proc/sys/kernel/random/boot_id")
+}
+
+func (s *Server) boardProfileAndCaps() (board.Profile, proto.Capabilities) {
+	if s.ctrl != nil && s.ctrl.Cfg != nil {
+		caps := s.ctrl.Cfg.Capabilities.ToProto()
+		prof := s.ctrl.Profile()
+		return prof, caps
+	}
+	bName := s.staticBoard
+	if bName == "" {
+		bName = s.readTrimmed(DefaultBoardFile)
+	}
+	osFam := s.staticOSFamily
+	if osFam == "" {
+		osFam = "nvr-os"
+	}
+	caps := proto.Capabilities{
+		MACCount:     2,
+		QCTimeoutSec: 90,
+	}
+	if s.staticCaps != nil {
+		caps = *s.staticCaps
+	}
+	if caps.MACCount <= 0 {
+		caps.MACCount = 2
+	}
+	if caps.QCTimeoutSec <= 0 {
+		caps.QCTimeoutSec = 90
+	}
+	return board.ProfileFromCapabilities(bName, osFam, caps.MACCount, caps.SNPrefix), caps
+}
+
+func (s *Server) qcRunTimeout(caps proto.Capabilities) time.Duration {
+	if s.writeTimeout != defaultWriteTimeout {
+		return s.writeTimeout
+	}
+	if caps.QCTimeoutSec > 0 {
+		return time.Duration(caps.QCTimeoutSec) * time.Second
 	}
 	return s.writeTimeout
 }
@@ -207,7 +353,6 @@ func (s *Server) WaitQC() {
 func (s *Server) BootNonce() string { return s.bootNonce }
 
 // CheckAllowed 执行启动前与写操作前的硬锁检查：
-// 严格只认 factory-ctl stage 返回的出厂存储区真实产品 SN（严禁读取 /proc/device-tree/serial-number 芯片序号，避免误杀全新空板）。
 // stage == shipped 或（stage == "" 且出厂存储区已有真实 SN）一律硬拒。
 func (s *Server) CheckAllowed(ctx context.Context) (stage string, sn string, err error) {
 	info, err := s.readStageInfo(ctx)
@@ -221,18 +366,31 @@ func (s *Server) CheckAllowed(ctx context.Context) (stage string, sn string, err
 }
 
 func (s *Server) readStageInfo(ctx context.Context) (board.StageInfo, error) {
+	if s.ctrl != nil {
+		vinfo, err := s.ctrl.GetStage(ctx)
+		if err != nil {
+			return board.StageInfo{}, fmt.Errorf("读取厂商区 stage 失败: %w", err)
+		}
+		return board.StageInfo{
+			Stage: vinfo.Stage,
+			SN:    vinfo.SN,
+			MAC1:  vinfo.MAC1,
+			MAC2:  vinfo.MAC2,
+		}, nil
+	}
 	stageOut, stderr, err := s.exec.Run(ctx, s.ctlBin, "stage")
 	if err != nil {
 		return board.StageInfo{}, fmt.Errorf("读取 factory-ctl stage 失败: %v %s", err, strings.TrimSpace(stderr))
 	}
-	info := board.ParseStageInfo(stageOut)
-	// 兼容旧版单行 stage 输出（仅在未输出 sn 键时尝试从 factory-ctl result 摘要补读出厂 SN，绝不读设备树芯片序号）
-	if info.SN == "" && !strings.Contains(strings.ToLower(stageOut), "sn") {
-		if resOut, _, rerr := s.exec.Run(ctx, s.ctlBin, "result"); rerr == nil {
-			info.SN = board.ParseResult(resOut).SN
-		}
+	return board.ParseStageInfo(stageOut), nil
+}
+
+func (s *Server) readSummary(ctx context.Context) board.TestSummary {
+	if s.ctrl != nil {
+		return s.ctrl.ReadSummary()
 	}
-	return info, nil
+	resOut, _, _ := s.exec.Run(ctx, s.ctlBin, "result")
+	return board.ParseResult(resOut)
 }
 
 // Handler 返回仅包含 6 个白名单 HTTP 路由的处理器。
@@ -278,36 +436,37 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	stage, sn := info.Stage, info.SN
 	s.markPCAttached()
 
-	prof := s.detectProfile(ctx)
-	resOut, _, _ := s.exec.Run(ctx, s.ctlBin, "result")
-	summary := board.ParseResult(resOut)
-	if prof.Board == "" && summary.Board != "" {
-		prof = board.DetectProfile(summary.Board)
-	}
+	prof, caps := s.boardProfileAndCaps()
+	summary := s.readSummary(ctx)
 	if sn == "" && summary.SN != "" {
 		sn = summary.SN
 	}
+	bootID := s.currentBootID()
+
+	aging, agingFailSummary := s.collectAgingStatus(stage)
 
 	resp := proto.StatusResponse{
-		OK:         true,
-		OSFamily:   prof.OSFamily,
-		Board:      prof.Board,
-		MACCount:   prof.MACCount,
-		Stage:      stage,
-		SN:         sn,
-		MAC1:       info.MAC1,
-		MAC2:       info.MAC2,
-		BootNonce:  s.bootNonce,
-		UTCTime:    s.nowFn().UTC().Format(time.RFC3339),
-		Device:     s.collectDeviceInfo(ctx),
-		FullPass:   summary.FullPass,
-		Overall:    summary.Status,
-		Items:      summary.Items,
-		Aging:      s.collectAgingStatus(stage),
-		QC:         s.collectQCStatus(sn),
-		QCRequired: prof.OSFamily == "ipc-os",
-		QCFail:     s.readTrimmed(DefaultQCFailFile),
-		RecentLog:  s.readRecentLog(),
+		OK:           true,
+		OSFamily:     prof.OSFamily,
+		Board:        prof.Board,
+		MACCount:     caps.MACCount,
+		Capabilities: caps,
+		BootID:       bootID,
+		Stage:        stage,
+		SN:           sn,
+		MAC1:         info.MAC1,
+		MAC2:         info.MAC2,
+		BootNonce:    s.bootNonce,
+		UTCTime:      s.nowFn().UTC().Format(time.RFC3339),
+		Device:       s.collectDeviceInfo(ctx),
+		FullPass:     summary.FullPass,
+		Overall:      summary.Status,
+		Items:        summary.Items,
+		Aging:        aging,
+		QC:           s.collectQCStatus(sn, bootID),
+		QCRequired:   caps.ManualQCConfirm,
+		QCFail:       s.readQCFailSummary(),
+		RecentLog:    s.readRecentLog(),
 	}
 
 	switch stage {
@@ -316,22 +475,13 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			resp.CertVerified, resp.CertNote = s.verifyCertCached(ctx, sn)
 		}
 		if stage == "pcba-pass" {
-			// 真实 vendor_storage 在老化中与老化失败后 stage 均为 pcba-pass，必须同步读取老化失败/屏幕现场
-			resp.AgingFail = s.readTrimmed(DefaultAgingFailFile)
-			resp.AgingScreen = s.readTrimmed(DefaultAgingScrFile)
-			if resp.AgingScreen == "" && resp.AgingFail != "" {
-				resp.AgingScreen = s.readTrimmed(DefaultAgingFailFile + ".screen")
-			}
+			resp.AgingFail = agingFailSummary
 		}
 		if stage == "aging-pass" {
-			resp.AgingSummary = s.readTrimmed(DefaultAgingJSONFile)
+			resp.AgingSummary = s.readTrimmed(s.agingJSONFile)
 		}
 	case "aging":
-		resp.AgingFail = s.readTrimmed(DefaultAgingFailFile)
-		resp.AgingScreen = s.readTrimmed(DefaultAgingScrFile)
-		if resp.AgingScreen == "" && resp.AgingFail != "" {
-			resp.AgingScreen = s.readTrimmed(DefaultAgingFailFile + ".screen")
-		}
+		resp.AgingFail = agingFailSummary
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -384,7 +534,7 @@ func (s *Server) handleSyncTime(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "sync_time_failed", firstNonEmpty(stderr, err.Error()))
 		return
 	}
-	// aging-pass 阶段不写回硬件 RTC，防止上位机校时覆盖掉电死电池的 rtc0 现场而绕过 qc_check_rtc
+	// aging-pass 阶段禁止 hwclock -w，防止覆盖死电池 rtc0 现场绕过 qc rtc 检验
 	if curStage != "aging-pass" {
 		_, _, _ = s.exec.Run(ctx, "hwclock", "-w")
 	}
@@ -433,8 +583,8 @@ func (s *Server) handleProvisionCSR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	prof := s.detectProfile(ctx)
-	sn := strings.TrimSpace(req.SN)
+	prof, _ := s.boardProfileAndCaps()
+	sn := strings.ToUpper(strings.TrimSpace(req.SN))
 	mac1 := strings.ToLower(strings.TrimSpace(req.MAC1))
 	mac2 := strings.ToLower(strings.TrimSpace(req.MAC2))
 
@@ -445,49 +595,64 @@ func (s *Server) handleProvisionCSR(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_identity", err.Error())
 			return
 		}
-		if curStage == "pcba" && curSN != "" {
-			if curSN != sn {
+		if curSN != "" {
+			if !strings.EqualFold(curSN, sn) {
 				writeError(w, http.StatusConflict, "sn_mismatch",
 					fmt.Sprintf("主板已写入 SN=%s，拒绝覆盖为不同 SN=%s", curSN, sn))
 				return
 			}
-			// #3：同 SN 断网续办前必须同时核对已写 MAC 完整性（缺失或不一致立即 409 阻断转维修）
 			if info.MAC1 == "" || info.MAC1 != mac1 {
 				writeError(w, http.StatusConflict, "mac_mismatch",
-					fmt.Sprintf("主板已写 MAC1=%q 与本次扫码 %q 不一致或缺失，禁止跳过写号，请转维修处理", info.MAC1, mac1))
+					fmt.Sprintf("主板已写 MAC1=%q 与本次提交 %q 不一致或缺失，禁止跳过写号", info.MAC1, mac1))
 				return
 			}
 			if prof.MACCount >= 2 && (info.MAC2 == "" || info.MAC2 != mac2) {
 				writeError(w, http.StatusConflict, "mac_mismatch",
-					fmt.Sprintf("主板已写 MAC2=%q 与本次扫码 %q 不一致或缺失，禁止跳过写号，请转维修处理", info.MAC2, mac2))
+					fmt.Sprintf("主板已写 MAC2=%q 与本次提交 %q 不一致或缺失，禁止跳过写号", info.MAC2, mac2))
 				return
 			}
-			// 断网重扫幂等：SN 与全部 MAC 完全一致，跳过重复 provision 直接复用 OP-TEE 密钥出 CSR
 		} else {
-			args := []string{"provision", "--defer-pass", sn, mac1}
-			if prof.MACCount >= 2 {
-				args = append(args, mac2)
+			if s.ctrl != nil {
+				pres, perr := s.ctrl.Provision(ctx, factoryctl.ProvisionOptions{
+					DeferPass: true,
+					SN:        sn,
+					MAC1:      mac1,
+					MAC2:      mac2,
+				})
+				if perr != nil {
+					if errors.Is(perr, factoryctl.ErrLockBusy) {
+						writeError(w, http.StatusConflict, "provision_busy", perr.Error())
+						return
+					}
+					writeError(w, http.StatusUnprocessableEntity, "provision_failed", perr.Error())
+					return
+				}
+				provisioned = pres.Provisioned
+			} else {
+				args := []string{"provision", "--defer-pass", sn, mac1}
+				if prof.MACCount >= 2 {
+					args = append(args, mac2)
+				}
+				out, stderr, err := s.exec.Run(ctx, s.ctlBin, args...)
+				if err != nil {
+					writeError(w, http.StatusUnprocessableEntity, "provision_failed", firstNonEmpty(stderr, out, err.Error()))
+					return
+				}
+				provisioned = true
 			}
-			out, stderr, err := s.exec.Run(ctx, s.ctlBin, args...)
-			if err != nil {
-				writeError(w, http.StatusUnprocessableEntity, "provision_failed", firstNonEmpty(stderr, out, err.Error()))
-				return
-			}
-			provisioned = true
 		}
 	case "pcba-pass":
-		// 补签态门禁：老化运行中/老化失败或当前证书已有效时一律 409 禁止补签
-		ag := s.collectAgingStatus(curStage)
-		if ag.Status == "running" || ag.Status == "fail" || s.readTrimmed(DefaultAgingFailFile) != "" {
+		ag, agFail := s.collectAgingStatus(curStage)
+		if ag.Status == "running" || ag.Status == "fail" || agFail != "" {
 			writeError(w, http.StatusConflict, "aging_active_or_failed", "主板处于老化中或老化失败态，禁止执行补签")
 			return
 		}
-		if sn == "" || curSN == "" || curSN != sn {
+		if sn == "" || curSN == "" || !strings.EqualFold(curSN, sn) {
 			writeError(w, http.StatusConflict, "sn_mismatch",
 				fmt.Sprintf("补签 SN=%q 与主板 SN=%q 不一致", sn, curSN))
 			return
 		}
-		if _, _, verr := s.exec.Run(ctx, s.ctlBin, "cert-verify", sn); verr == nil {
+		if ok, _ := s.verifyCertCached(ctx, sn); ok {
 			writeError(w, http.StatusConflict, "cert_already_valid", "设备证书已存在且校验通过，无需重复补签")
 			return
 		}
@@ -497,14 +662,25 @@ func (s *Server) handleProvisionCSR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	csrArgs := []string{"csr", sn}
-	if mac1 != "" {
-		csrArgs = append(csrArgs, mac1)
-	}
-	csrOut, csrErr, err := s.exec.Run(ctx, s.ctlBin, csrArgs...)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "csr_failed", firstNonEmpty(csrErr, csrOut, err.Error()))
-		return
+	var csrOut string
+	if s.ctrl != nil {
+		out, cerr := s.ctrl.CSR(ctx, sn, mac1)
+		if cerr != nil {
+			writeError(w, http.StatusInternalServerError, "csr_failed", cerr.Error())
+			return
+		}
+		csrOut = out
+	} else {
+		csrArgs := []string{"csr", sn}
+		if mac1 != "" {
+			csrArgs = append(csrArgs, mac1)
+		}
+		out, csrErr, err := s.exec.Run(ctx, s.ctlBin, csrArgs...)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "csr_failed", firstNonEmpty(csrErr, out, err.Error()))
+			return
+		}
+		csrOut = out
 	}
 	csrJSON := extractJSONObject(csrOut)
 	if csrJSON == "" || !json.Valid([]byte(csrJSON)) {
@@ -533,7 +709,7 @@ func (s *Server) handleCertInstall(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "boot_nonce_mismatch", "boot_nonce 不匹配（可能已换板或重启），请刷新后重试")
 		return
 	}
-	sn := strings.TrimSpace(req.SN)
+	sn := strings.ToUpper(strings.TrimSpace(req.SN))
 	if sn == "" || strings.TrimSpace(req.CertificatePEM) == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "缺少 sn 或 certificate_pem")
 		return
@@ -545,7 +721,7 @@ func (s *Server) handleCertInstall(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := s.writeContext()
 	defer cancel()
-	curStage, _, err := s.CheckAllowed(ctx)
+	curStage, curSN, err := s.CheckAllowed(ctx)
 	if err != nil {
 		writeCheckAllowedError(w, err)
 		return
@@ -560,9 +736,15 @@ func (s *Server) handleCertInstall(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("当前阶段 %q 不允许灌入证书", curStage))
 		return
 	}
+	// 强校主板已烧 SN 与灌证请求 SN 一致（防错灌证书给空板或错误 SN）
+	if curSN == "" || !strings.EqualFold(curSN, sn) {
+		writeError(w, http.StatusConflict, "sn_mismatch",
+			fmt.Sprintf("主板当前 SN=%q 与待灌证书 SN=%q 不一致，禁止灌入证书", curSN, sn))
+		return
+	}
 	if curStage == "pcba-pass" {
-		ag := s.collectAgingStatus(curStage)
-		if ag.Status == "running" || ag.Status == "fail" || s.readTrimmed(DefaultAgingFailFile) != "" {
+		ag, agFail := s.collectAgingStatus(curStage)
+		if ag.Status == "running" || ag.Status == "fail" || agFail != "" {
 			writeError(w, http.StatusConflict, "aging_active_or_failed", "主板处于老化中或老化失败态，禁止灌入证书")
 			return
 		}
@@ -590,6 +772,31 @@ func (s *Server) handleCertInstall(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if s.ctrl != nil {
+		if err := s.ctrl.CertInstall(ctx, certPath, caPath, sn); err != nil {
+			writeError(w, http.StatusUnprocessableEntity, "cert_install_failed", err.Error())
+			return
+		}
+		if _, err := s.ctrl.CertVerify(ctx, sn); err != nil {
+			writeError(w, http.StatusUnprocessableEntity, "cert_verify_failed", err.Error())
+			return
+		}
+		nextStage := curStage
+		if curStage == "pcba" {
+			if err := s.ctrl.Vendor.WriteStage(ctx, "pcba-pass"); err != nil {
+				writeError(w, http.StatusInternalServerError, "stage_set_failed", err.Error())
+				return
+			}
+			nextStage = "pcba-pass"
+		}
+		writeJSON(w, http.StatusOK, proto.CertInstallResponse{
+			OK:       true,
+			Verified: true,
+			Stage:    nextStage,
+		})
+		return
+	}
+
 	if out, stderr, err := s.exec.Run(ctx, s.ctlBin, "cert-install", certPath, caPath, sn); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "cert_install_failed", firstNonEmpty(stderr, out, err.Error()))
 		return
@@ -598,7 +805,6 @@ func (s *Server) handleCertInstall(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "cert_verify_failed", firstNonEmpty(stderr, out, err.Error()))
 		return
 	}
-
 	nextStage := curStage
 	if curStage == "pcba" {
 		if out, stderr, err := s.exec.Run(ctx, s.ctlBin, "stage", "set", "pcba-pass"); err != nil {
@@ -640,7 +846,6 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 锁序严格 opMu -> qcMu，与 handleQCRun 双向互斥防并发竞态
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	defer s.invalidateCertCache()
@@ -680,27 +885,42 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("出货收尾仅允许在 aging-pass 执行，当前阶段为 %q（预期 %q）", curStage, req.ExpectedStage))
 		return
 	}
-	// 板端统一整机快检硬门禁（覆盖开机 cmd_auto 运行 qc 与跨仓直调 finish 的场景）
-	qc := s.collectQCStatus(curSN)
+
+	bootID := s.currentBootID()
+	qc := s.collectQCStatus(curSN, bootID)
 	if qc.State == "running" {
 		writeError(w, http.StatusConflict, "qc_running", "整机快检正在执行中，请等待完成后再出货收尾")
 		return
 	}
-	if !qc.Passed || !qc.SNMatch || s.readTrimmed(DefaultQCFailFile) != "" {
+	if !qc.Passed || !qc.SNMatch || (bootID != "" && !qc.BootMatch) || s.readQCFailSummary() != "" {
 		writeError(w, http.StatusUnprocessableEntity, "qc_not_passed",
-			fmt.Sprintf("板端整机快检未通过或 SN 不匹配（state=%q passed=%v sn_match=%v），禁止出货收尾", qc.State, qc.Passed, qc.SNMatch))
+			fmt.Sprintf("板端整机快检未通过或 SN/boot_id 不匹配（state=%q passed=%v sn_match=%v boot_match=%v），禁止出货收尾",
+				qc.State, qc.Passed, qc.SNMatch, qc.BootMatch))
 		return
 	}
-	prof := s.detectProfile(ctx)
-	if prof.OSFamily == "ipc-os" && !req.QCConfirmed {
-		writeError(w, http.StatusBadRequest, "qc_required", "ipc-os 出货前必须先确认 factory-qc 感官复检通过")
+	_, caps := s.boardProfileAndCaps()
+	if caps.ManualQCConfirm && !req.QCConfirmed {
+		writeError(w, http.StatusUnprocessableEntity, "qc_required", "该板型要求出货前先确认整机感官复检通过（qc_confirmed=true）")
 		return
 	}
 
-	// 显式传 --no-poweroff，先确保完整回传 HTTP 200 JSON 响应再异步退出并按 action 关机/重启
-	if out, stderr, err := s.exec.Run(ctx, s.ctlBin, "finish", "--no-poweroff"); err != nil {
-		writeError(w, http.StatusUnprocessableEntity, "finish_failed", firstNonEmpty(stderr, out, err.Error()))
-		return
+	if s.ctrl != nil {
+		if err := s.ctrl.Finish(ctx, factoryctl.FinishOptions{
+			Action:        "none",
+			SkipAgentStop: true,
+		}); err != nil {
+			if errors.Is(err, factoryctl.ErrLockBusy) {
+				writeError(w, http.StatusConflict, "qc_running", err.Error())
+				return
+			}
+			writeError(w, http.StatusUnprocessableEntity, "finish_failed", err.Error())
+			return
+		}
+	} else {
+		if out, stderr, err := s.exec.Run(ctx, s.ctlBin, "finish", "--no-poweroff"); err != nil {
+			writeError(w, http.StatusUnprocessableEntity, "finish_failed", firstNonEmpty(stderr, out, err.Error()))
+			return
+		}
 	}
 	finishSucceeded = true
 
@@ -743,6 +963,16 @@ func (s *Server) handleQCRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "finish_running", "出货收尾正在执行或已完成，禁止触发快检")
 		return
 	}
+	// 若使用进程内 Controller，先非阻塞探查外部是否已占 qc.lock（如开机 factory-ctl auto 正在跑 QC）
+	if s.ctrl != nil {
+		probeLock, lerr := factoryctl.AcquireLock(s.ctrl.Paths.QCLockFile())
+		if lerr != nil {
+			s.qcMu.Unlock()
+			writeError(w, http.StatusConflict, "qc_running", "整机快检锁已被占用（可能正在开机自检），请稍后重试")
+			return
+		}
+		probeLock.Release()
+	}
 	s.qcRunning = true
 	s.qcMu.Unlock()
 
@@ -766,7 +996,7 @@ func (s *Server) handleQCRun(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("整机快检仅允许在 aging-pass 执行，当前阶段为 %q（预期 %q）", curStage, req.ExpectedStage))
 		return
 	}
-	prof := s.detectProfile(ctx)
+	prof, caps := s.boardProfileAndCaps()
 	s.markPCAttached()
 
 	s.qcWG.Add(1)
@@ -776,9 +1006,32 @@ func (s *Server) handleQCRun(w http.ResponseWriter, r *http.Request) {
 			releaseQC()
 			s.invalidateCertCache()
 		}()
-		runCtx, runCancel := context.WithTimeout(context.Background(), s.qcRunTimeout(prof))
+		runCtx, runCancel := context.WithTimeout(context.Background(), s.qcRunTimeout(caps))
 		defer runCancel()
+
+		if s.ctrl != nil {
+			if err := s.ctrl.RunQC(runCtx, false); err != nil {
+				// 占锁冲突绝不覆写正在运行的 qc.json
+				if errors.Is(err, factoryctl.ErrLockBusy) {
+					log.Printf("factoryctl.RunQC 锁冲突，保持原 qc.json 不动: %v", err)
+					return
+				}
+				log.Printf("factoryctl.RunQC 执行失败: %v", err)
+				failState := "fail"
+				if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+					failState = "timeout"
+				}
+				s.fallbackQCReportIfStillRunning(prof.Board, curSN, failState, err.Error())
+			}
+			return
+		}
+
 		if out, stderr, err := s.exec.Run(runCtx, s.ctlBin, "qc", "--no-finish"); err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) && exitErr.ExitCode() == factoryctl.ExitLockBusy {
+				log.Printf("factory-ctl qc 返回锁冲突(11)，保持原 qc.json 不动")
+				return
+			}
 			log.Printf("factory-ctl qc --no-finish 执行失败: %v (%s)", err, firstNonEmpty(stderr, out))
 			failState := "fail"
 			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
@@ -796,7 +1049,7 @@ func (s *Server) handleQCRun(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// fallbackQCReportIfStillRunning 在后台 factory-ctl qc 异常退出或超时后兜底覆写滞留在 running 态的 qc.json。
+// fallbackQCReportIfStillRunning 在后台 QC 异常退出或超时后兜底覆写滞留在 running 态的 qc.json。
 func (s *Server) fallbackQCReportIfStillRunning(boardName, sn, failState, reason string) {
 	if s.qcReportFile == "" {
 		return
@@ -838,33 +1091,7 @@ func (s *Server) fallbackQCReportIfStillRunning(boardName, sn, failState, reason
 	if err != nil {
 		return
 	}
-	payload = append(payload, '\n')
-	dir := filepath.Dir(s.qcReportFile)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return
-	}
-	tmp, err := os.CreateTemp(dir, ".qc.json.tmp.*")
-	if err != nil {
-		return
-	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(payload); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return
-	}
-	if err := os.Rename(tmpPath, s.qcReportFile); err != nil {
-		_ = os.Remove(tmpPath)
-	}
+	_ = factoryctl.AtomicWriteFile(s.qcReportFile, append(payload, '\n'), 0o644)
 }
 
 func writeCheckAllowedError(w http.ResponseWriter, err error) {
@@ -873,16 +1100,6 @@ func writeCheckAllowedError(w http.ResponseWriter, err error) {
 		return
 	}
 	writeError(w, http.StatusInternalServerError, "stage_read_failed", err.Error())
-}
-
-func (s *Server) detectProfile(ctx context.Context) board.Profile {
-	raw := s.readTrimmed(DefaultBoardFile)
-	if raw != "" {
-		return board.DetectProfile(raw)
-	}
-	resOut, _, _ := s.exec.Run(ctx, s.ctlBin, "result")
-	summary := board.ParseResult(resOut)
-	return board.DetectProfile(summary.Board)
 }
 
 func (s *Server) readTrimmed(path string) string {

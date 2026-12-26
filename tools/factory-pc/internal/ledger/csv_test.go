@@ -2,6 +2,7 @@ package ledger
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -97,5 +98,28 @@ func TestAppendUsesLocalDate(t *testing.T) {
 	}
 	if sum.Recent[0].TimestampUTC != "2026-12-13T23:30:00Z" {
 		t.Fatalf("timestamp column must stay UTC, got %s", sum.Recent[0].TimestampUTC)
+	}
+}
+
+func TestCheckWritableProbesExistingTodayCSVDirectly(t *testing.T) {
+	dir := t.TempDir()
+	fixedNow := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	w := &Writer{Dir: dir, Now: func() time.Time { return fixedNow }, Location: time.UTC}
+	path, err := w.Append(Record{Station: "pcba", DeviceSN: "UMI0000000000001", Result: "PASS"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.CheckWritable(); err != nil {
+		t.Fatalf("writable CSV should pass CheckWritable: %v", err)
+	}
+	// 模拟 Windows Excel 独占占用或只读锁表：置只读后 CheckWritable 必须在触板前直接拦截
+	if err := os.Chmod(path, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(path, 0o644) }()
+	if os.Geteuid() != 0 {
+		if err := w.CheckWritable(); err == nil {
+			t.Fatal("locked/read-only today CSV must fail CheckWritable before touching board")
+		}
 	}
 }
