@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"factory-pc/internal/agent"
+	"factory-pc/internal/buildinfo"
 	"factory-pc/internal/proto"
 )
 
@@ -26,7 +27,13 @@ func main() {
 	}
 	listen := flag.String("listen", ":"+defaultPort, "监听地址（默认 :18080）")
 	ctlBin := flag.String("factory-ctl", agent.DefaultFactoryCtlBin, "factory-ctl 路径")
+	showVersion := flag.Bool("version", false, "打印版本号并退出")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("factory-agent %s\n", buildinfo.Full())
+		return
+	}
 
 	factoryKey := strings.TrimSpace(os.Getenv("FACTORY_AGENT_KEY"))
 	if factoryKey == "" {
@@ -77,8 +84,8 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	log.Printf("factory-agent 启动监听 %s（stage=%s, nonce=%s, key=%v）",
-		*listen, stage, srv.BootNonce()[:8]+"...", factoryKey != "")
+	log.Printf("factory-agent %s 启动监听 %s（stage=%s, nonce=%s, key=%v）",
+		buildinfo.Full(), *listen, stage, srv.BootNonce()[:8]+"...", factoryKey != "")
 
 	go func() {
 		<-ctx.Done()

@@ -21,6 +21,7 @@ import (
 
 	"factory-pc/internal/agentclient"
 	"factory-pc/internal/board"
+	"factory-pc/internal/buildinfo"
 	"factory-pc/internal/config"
 	"factory-pc/internal/dhcpserver"
 	"factory-pc/internal/ledger"
@@ -33,12 +34,12 @@ var staticFS embed.FS
 
 // Server 提供本地回环 Web 大屏与 HTTP JSON 接口，支持单板操作与多板老化架并发监控（零 SSH）。
 type Server struct {
-	Cfg        config.Config
-	Engine     *workflow.Engine
-	Pool       *pool.Store         // 可选本地持久化 SN/MAC 号池（支持 CSV 导入、断点续传与防重号）
-	DHCP       *dhcpserver.Manager // 可选内置单网卡 DHCPv4 管理器（直通网卡发 IP 与秒级发现）
-	Prefs        UIPrefs             // 本地界面偏好（操作员、提示音、直连网卡自动开启等，绝不含令牌）
-	OnShutdown   func()              // 可选优雅退出回调（网页点击“退出工装”时触发，供无黑窗 GUI 模式使用）
+	Cfg          config.Config
+	Engine       *workflow.Engine
+	Pool         *pool.Store            // 可选本地持久化 SN/MAC 号池（支持 CSV 导入、断点续传与防重号）
+	DHCP         *dhcpserver.Manager    // 可选内置单网卡 DHCPv4 管理器（直通网卡发 IP 与秒级发现）
+	Prefs        UIPrefs                // 本地界面偏好（操作员、提示音、直连网卡自动开启等，绝不含令牌）
+	OnShutdown   func()                 // 可选优雅退出回调（网页点击“退出工装”时触发，供无黑窗 GUI 模式使用）
 	OnOpenLogDir func(dir string) error // 可选：在桌面资源管理器中打开日志/台账目录
 
 	baseCtx      context.Context
@@ -48,16 +49,16 @@ type Server struct {
 	uiCloseGen   uint64        // 定时器代际计数，防止旧回调在 cancel/reschedule 后误触发退出
 	uiCloseGrace time.Duration // 页面关闭后等待重连宽限（默认 3s，区分 F5 刷新与真正关窗）
 	token        string        // 仅驻留内存，绝不回传明文或落盘
-	operator    string
-	targetIP    string
-	selectedIP  string
-	discovered  []string
-	boards      map[string]workflow.BoardSnapshot
-	snapshot    workflow.BoardSnapshot
-	busy        bool
-	lastMessage string
-	lastError   string
-	lastResult  *workflow.ProvisionResult
+	operator     string
+	targetIP     string
+	selectedIP   string
+	discovered   []string
+	boards       map[string]workflow.BoardSnapshot
+	snapshot     workflow.BoardSnapshot
+	busy         bool
+	lastMessage  string
+	lastError    string
+	lastResult   *workflow.ProvisionResult
 }
 
 // NewServer 初始化本地 Web 服务。
@@ -459,24 +460,27 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	todaySum := s.readTodaySummary()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"pki_url":       s.Cfg.PKIURL,
-		"agent_port":    s.Cfg.AgentPort,
-		"token_set":     tokenSet,
-		"operator":      operator,
-		"target_ip":     targetIP,
-		"selected_ip":   selectedIP,
-		"discovered":    discovered,
-		"boards":        boardList,
-		"finish_action": s.Cfg.FinishAction,
-		"busy":          busy,
-		"snapshot":      snap,
-		"pool":          poolSummary,
-		"dhcp":          s.dhcpStatus(),
-		"prefs":         prefs,
-		"today":         todaySum,
-		"last_message":  lastMessage,
-		"last_error":    lastError,
-		"last_result":   lastResult,
+		"app_version":    buildinfo.Display(),
+		"app_commit":     buildinfo.Commit,
+		"app_build_time": buildinfo.BuildTime,
+		"pki_url":        s.Cfg.PKIURL,
+		"agent_port":     s.Cfg.AgentPort,
+		"token_set":      tokenSet,
+		"operator":       operator,
+		"target_ip":      targetIP,
+		"selected_ip":    selectedIP,
+		"discovered":     discovered,
+		"boards":         boardList,
+		"finish_action":  s.Cfg.FinishAction,
+		"busy":           busy,
+		"snapshot":       snap,
+		"pool":           poolSummary,
+		"dhcp":           s.dhcpStatus(),
+		"prefs":          prefs,
+		"today":          todaySum,
+		"last_message":   lastMessage,
+		"last_error":     lastError,
+		"last_result":    lastResult,
 	})
 }
 

@@ -489,6 +489,7 @@
         <span id="todayPassPill" class="pill ok">通过 0</span>
         <span id="todayFailPill" class="pill">失败 0</span>
         <span class="push" style="display:flex;gap:8px;align-items:center;">
+          <span id="appVersionBadge" style="font-size:12px;color:var(--text-3);font-family:var(--mono);margin-right:4px;"></span>
           <button class="ghost" onclick="event.preventDefault();event.stopPropagation();openLogDir()">打开日志目录</button>
           <button class="ghost" onclick="event.preventDefault();event.stopPropagation();downloadFile('/api/ledger/today','factory-log-today.csv')">下载今日台账</button>
         </span>
@@ -907,6 +908,18 @@ function render() {
   if (curNonce !== activeNonce) {
     activeNonce = curNonce;
     resetPendingInputs();
+  }
+
+  // 版本号：同步窗口标题与底部角标，方便产线一眼核对工具版本
+  if (state.app_version) {
+    const titleVer = `UMI 产线工具 ${state.app_version}`;
+    if (document.title !== titleVer) document.title = titleVer;
+    const vb = document.getElementById("appVersionBadge");
+    if (vb) {
+      vb.textContent = state.app_version;
+      const metaParts = [state.app_version, state.app_commit, state.app_build_time].filter(Boolean);
+      vb.title = "工具版本：" + metaParts.join(" · ");
+    }
   }
 
   // 三灯状态：令牌

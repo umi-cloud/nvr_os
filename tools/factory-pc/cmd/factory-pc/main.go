@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"factory-pc/internal/agentclient"
+	"factory-pc/internal/buildinfo"
 	"factory-pc/internal/config"
 	"factory-pc/internal/dhcpserver"
 	"factory-pc/internal/ledger"
@@ -67,12 +68,18 @@ func isExistingInstance(url string) bool {
 
 func main() {
 	cfgPath := flag.String("config", "factory-pc.yaml", "配置文件路径")
+	showVersion := flag.Bool("version", false, "打印版本号并退出")
 	setupNICHelper := flag.Bool("setup-nic-helper", false, "内部提权子命令：配置直通网卡静态 IP 与 Windows 防火墙")
 	helperNIC := flag.String("nic", "", "直通网卡名称")
 	helperIP := flag.String("ip", "", "直通网卡静态 IP")
 	helperMask := flag.String("mask", "", "直通网卡子网掩码")
 	helperResult := flag.String("result-file", "", "执行结果 JSON 输出路径")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("factory-pc %s\n", buildinfo.Full())
+		return
+	}
 
 	if *setupNICHelper {
 		os.Exit(dhcpserver.RunSetupNICHelper(*helperNIC, *helperIP, *helperMask, *helperResult))
@@ -178,7 +185,7 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	log.Printf("UMI 产测工装已启动：%s（仅回环监听，板端端口：%d，PKI 上游：%s）", url, cfg.AgentPort, cfg.PKIURL)
+	log.Printf("UMI 产测工装 %s 已启动：%s（仅回环监听，板端端口：%d，PKI 上游：%s）", buildinfo.Full(), url, cfg.AgentPort, cfg.PKIURL)
 	cleanupUI := func() {}
 	if cfg.AutoOpenWeb != nil && *cfg.AutoOpenWeb {
 		cleanupUI = launchUI(ctx, url, srv.RequestUIClose)

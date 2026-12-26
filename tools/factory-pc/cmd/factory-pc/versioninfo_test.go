@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"unicode/utf16"
 )
@@ -96,15 +97,24 @@ func TestWindowsVersionResourceSYSO(t *testing.T) {
 	if len(versionPayload) == 0 {
 		t.Fatal("missing RT_VERSION payload")
 	}
+	verRaw, err := os.ReadFile(filepath.Join("..", "..", "VERSION"))
+	if err != nil {
+		t.Fatalf("read VERSION: %v", err)
+	}
+	wantVer := strings.TrimPrefix(strings.TrimSpace(string(verRaw)), "v")
+	if strings.Count(wantVer, ".") == 2 {
+		wantVer += ".0"
+	}
+
 	gotStrings, gotTrans := walkVSVersionInfo(t, versionPayload)
 	wantStrings := map[string]string{
 		"CompanyName":      "UMI",
 		"FileDescription":  "UMI 产线工具",
-		"FileVersion":      "3.0.0.0",
+		"FileVersion":      wantVer,
 		"InternalName":     "factory-pc",
 		"OriginalFilename": "factory-pc.exe",
 		"ProductName":      "UMI 产线工具",
-		"ProductVersion":   "3.0.0.0",
+		"ProductVersion":   wantVer,
 	}
 	for k, want := range wantStrings {
 		if gotStrings[k] != want {
