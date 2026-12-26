@@ -24,16 +24,17 @@ const (
 	stateFileName = "identity-pool.json"
 )
 
-// ErrConflict 表示号池条目状态冲突（已被使用、被其他板保留或与扫码值不符）。
+// ErrConflict 表示号池条目状态冲突（混板、网口数不匹配、已被使用、被其他板保留或与提交值不符）。
 var ErrConflict = errors.New("号池条目状态冲突")
 
-// Entry 为一条编排好的主板身份（SN + 1~2 个 MAC）及其生命周期状态。
+// Entry 为一条编排好的主板身份（SN + 1~2 个 MAC + 可选目标板型）及其生命周期状态。
 type Entry struct {
 	Index              int    `json:"index"`
 	SN                 string `json:"sn"`
 	MAC1               string `json:"mac1"`
 	MAC2               string `json:"mac2,omitempty"`
-	Status             string `json:"status"` // pending | reserved | used | skipped
+	TargetBoard        string `json:"target_board,omitempty"` // 来自 CSV 可选第 4 列 board，防混板
+	Status             string `json:"status"`                 // pending | reserved | used | skipped
 	ReservedAtUTC      string `json:"reserved_at_utc,omitempty"`
 	ReservedChipSerial string `json:"reserved_chip_serial,omitempty"`
 	ReservedIP         string `json:"reserved_ip,omitempty"`
@@ -66,6 +67,31 @@ type Summary struct {
 	NextEntry  *Entry  `json:"next_entry,omitempty"`
 	NextNotice string  `json:"next_notice,omitempty"`
 	Preview    []Entry `json:"preview,omitempty"`
+}
+
+// MatchQuery 描述当前待匹配主板的精确约束（板型、网口数、SN 前缀、身份与连接上下文）。
+type MatchQuery struct {
+	BoardSN    string
+	ChipSerial string
+	BoardName  string
+	SNPrefix   string
+	MACCount   int
+	IP         string
+	BootNonce  string
+}
+
+// ReserveRequest 描述向主板写号前原子锁定条目的完整校验参数。
+type ReserveRequest struct {
+	SN             string
+	MAC1           string
+	MAC2           string
+	MACCount       int
+	BoardName      string
+	SNPrefix       string
+	ChipSerial     string
+	IP             string
+	BootNonce      string
+	AllowReuseUsed bool // 仅当返修板（stage=pcba 且板端已有同一 SN）续办时置 true
 }
 
 // ImportResult 描述一次 CSV 导入的统计结果。
@@ -129,7 +155,7 @@ func (s *Store) Loaded() bool {
 	return len(s.snap.Entries) > 0
 }
 
-// ParseCSV 解析编排好的号池 CSV（支持 2 列 sn,mac1 或 3 列 sn,mac1,mac2，可选表头与 UTF-8 BOM）。
+// ParseCSV 解析编排好的号池 CSV（支持 sn,mac1[,mac2[,board]]，可选表头与 UTF-8 BOM）。
 // 严格校验 16 位 SN、合法单播 MAC，并拒绝 CSV 内部任何重复 SN 或重复 MAC。
 func ParseCSV(raw string) ([]Entry, error) {
 	clean := strings.TrimPrefix(raw, "\uFEFF")
@@ -175,6 +201,10 @@ func ParseCSV(raw string) ([]Entry, error) {
 				return nil, fmt.Errorf("第 %d 行 MAC2 无效: %w", lineNo, err)
 			}
 		}
+		targetBoard := ""
+		if len(rec) >= 4 && rec[3] != "" {
+			targetBoard = strings.TrimSpace(rec[3])
+		}
 		prof := board.Profile{MACCount: 1}
 		if mac2 != "" {
 			prof.MACCount = 2
@@ -199,11 +229,12 @@ func ParseCSV(raw string) ([]Entry, error) {
 			seenMAC[mac2] = sn
 		}
 		entries = append(entries, Entry{
-			Index:  len(entries) + 1,
-			SN:     sn,
-			MAC1:   mac1,
-			MAC2:   mac2,
-			Status: StatusPending,
+			Index:       len(entries) + 1,
+			SN:          sn,
+			MAC1:        mac1,
+			MAC2:        mac2,
+			TargetBoard: targetBoard,
+			Status:      StatusPending,
 		})
 	}
 	if len(entries) == 0 {
@@ -247,9 +278,14 @@ func normalizeStrictMAC(raw string) (string, error) {
 	return fmt.Sprintf("%s:%s:%s:%s:%s:%s", hex[0:2], hex[2:4], hex[4:6], hex[6:8], hex[8:10], hex[10:12]), nil
 }
 
+type ledgerOccupied struct {
+	usedSNs  map[string]string // sn -> certSN (或备注)
+	usedMACs map[string]string // mac -> sn
+}
+
 type ledgerScanCacheEntry struct {
 	fingerprint string
-	used        map[string]string
+	data        ledgerOccupied
 }
 
 var (
@@ -257,15 +293,20 @@ var (
 	ledgerScanCache = make(map[string]ledgerScanCacheEntry)
 )
 
-// scanUsedLedgerSNs 扫描 <dir>/factory-log-*.csv 中已写号成功（PASS）的 SN，
-// 防止重复导入同一份号池 CSV 或扫码写号时对已出货/已写号 SN 再次分配。
-// 按目录下文件集合的 (文件名, 大小, 修改时间) 做轻量缓存；任一文件 Stat/Open/非 EOF 读错时不写缓存，
-// 避免 Windows Excel 占用台账 CSV 期间把残缺扫描结果缓存下来导致重号风险。
-func scanUsedLedgerSNs(dir string) map[string]string {
+// scanUsedLedger 扫描 <dir>/factory-log-*.csv 中已占用的 SN 与 MAC：
+// 包含 PASS(pcba-pass/shipped/cert_sn!="") 以及 stage_after == "pcba"（写号落板但发证断网）的全部记录，
+// 防止重导 CSV 或扫码把已写板身份再次发给第二块空板。
+func scanUsedLedger(dir string) ledgerOccupied {
+	empty := func() ledgerOccupied {
+		return ledgerOccupied{
+			usedSNs:  make(map[string]string),
+			usedMACs: make(map[string]string),
+		}
+	}
 	cleanDir := filepath.Clean(dir)
 	entries, err := os.ReadDir(cleanDir)
 	if err != nil {
-		return make(map[string]string)
+		return empty()
 	}
 	var files []string
 	var fpBuilder strings.Builder
@@ -291,24 +332,21 @@ func scanUsedLedgerSNs(dir string) map[string]string {
 		ledgerScanMu.Lock()
 		delete(ledgerScanCache, cleanDir)
 		ledgerScanMu.Unlock()
-		return make(map[string]string)
+		return empty()
 	}
 	fp := fpBuilder.String()
 
 	if cacheable {
 		ledgerScanMu.Lock()
 		if cached, ok := ledgerScanCache[cleanDir]; ok && cached.fingerprint == fp {
-			out := make(map[string]string, len(cached.used))
-			for k, v := range cached.used {
-				out[k] = v
-			}
+			out := cloneLedgerOccupied(cached.data)
 			ledgerScanMu.Unlock()
 			return out
 		}
 		ledgerScanMu.Unlock()
 	}
 
-	used := make(map[string]string)
+	occ := empty()
 	for _, file := range files {
 		f, err := os.Open(file)
 		if err != nil {
@@ -325,11 +363,15 @@ func scanUsedLedgerSNs(dir string) map[string]string {
 			_ = f.Close()
 			continue
 		}
-		snCol, resCol, stageAfterCol, certCol := -1, -1, -1, -1
+		snCol, mac1Col, mac2Col, resCol, stageAfterCol, certCol := -1, -1, -1, -1, -1, -1
 		for i, col := range header {
 			switch strings.TrimSpace(strings.TrimPrefix(col, "\uFEFF")) {
 			case "device_sn":
 				snCol = i
+			case "mac1":
+				mac1Col = i
+			case "mac2":
+				mac2Col = i
 			case "result":
 				resCol = i
 			case "stage_after":
@@ -363,22 +405,55 @@ func scanUsedLedgerSNs(dir string) map[string]string {
 			if certCol >= 0 && certCol < len(rec) {
 				certSN = strings.TrimSpace(rec[certCol])
 			}
-			if sn != "" && res == "PASS" && (stageAfter == "pcba-pass" || stageAfter == "shipped" || certSN != "") {
-				used[sn] = certSN
+			mac1 := ""
+			if mac1Col >= 0 && mac1Col < len(rec) {
+				mac1 = strings.ToLower(strings.TrimSpace(rec[mac1Col]))
+			}
+			mac2 := ""
+			if mac2Col >= 0 && mac2Col < len(rec) {
+				mac2 = strings.ToLower(strings.TrimSpace(rec[mac2Col]))
+			}
+
+			occupiedByPass := res == "PASS" && (stageAfter == "pcba-pass" || stageAfter == "shipped" || certSN != "")
+			occupiedByWrittenPCBA := stageAfter == "pcba"
+			if sn != "" && (occupiedByPass || occupiedByWrittenPCBA) {
+				if existing, exists := occ.usedSNs[sn]; !exists || existing == "" {
+					occ.usedSNs[sn] = certSN
+				}
+				if mac1 != "" {
+					occ.usedMACs[mac1] = sn
+				}
+				if mac2 != "" {
+					occ.usedMACs[mac2] = sn
+				}
 			}
 		}
 		_ = f.Close()
 	}
 	if cacheable {
-		cachedCopy := make(map[string]string, len(used))
-		for k, v := range used {
-			cachedCopy[k] = v
-		}
 		ledgerScanMu.Lock()
-		ledgerScanCache[cleanDir] = ledgerScanCacheEntry{fingerprint: fp, used: cachedCopy}
+		ledgerScanCache[cleanDir] = ledgerScanCacheEntry{fingerprint: fp, data: cloneLedgerOccupied(occ)}
 		ledgerScanMu.Unlock()
 	}
-	return used
+	return occ
+}
+
+func cloneLedgerOccupied(src ledgerOccupied) ledgerOccupied {
+	out := ledgerOccupied{
+		usedSNs:  make(map[string]string, len(src.usedSNs)),
+		usedMACs: make(map[string]string, len(src.usedMACs)),
+	}
+	for k, v := range src.usedSNs {
+		out.usedSNs[k] = v
+	}
+	for k, v := range src.usedMACs {
+		out.usedMACs[k] = v
+	}
+	return out
+}
+
+func scanUsedLedgerSNs(dir string) map[string]string {
+	return scanUsedLedger(dir).usedSNs
 }
 
 // ImportCSV 解析、核重历史台账并原子保存新号池。
@@ -391,13 +466,17 @@ func (s *Store) ImportCSV(sourceName, rawCSV string) (ImportResult, error) {
 	defer s.mu.Unlock()
 
 	now := s.nowUTC()
-	usedLedger := scanUsedLedgerSNs(s.Dir)
+	usedLedger := scanUsedLedger(s.Dir).usedSNs
 	alreadyUsed := 0
 	for i := range entries {
 		if certSN, ok := usedLedger[entries[i].SN]; ok {
 			entries[i].Status = StatusUsed
 			entries[i].CertSN = certSN
-			entries[i].Note = "历史台账已签发"
+			if certSN != "" {
+				entries[i].Note = "历史台账已签发"
+			} else {
+				entries[i].Note = "历史台账已写板"
+			}
 			alreadyUsed++
 		}
 	}
@@ -440,8 +519,8 @@ func (s *Store) ImportFileIfEmpty(path string) (ImportResult, bool, error) {
 	return res, err == nil, err
 }
 
-// Summary 返回号池统计、按当前主板自动匹配的下一条待写记录以及后续预览列表。
-func (s *Store) Summary(boardSN, chipSerial string, macCount int) Summary {
+// SummaryFor 返回按当前板型精确匹配（mac_count / board / sn_prefix / 保留身份）后的号池摘要。
+func (s *Store) SummaryFor(q MatchQuery) Summary {
 	if s == nil {
 		return Summary{}
 	}
@@ -470,7 +549,7 @@ func (s *Store) Summary(boardSN, chipSerial string, macCount int) Summary {
 		}
 	}
 
-	next, notice := s.pickForBoardLocked(normalizeSN(boardSN), strings.TrimSpace(chipSerial), macCount)
+	next, notice := s.pickForBoardLocked(q)
 	if next != nil {
 		cp := *next
 		out.NextEntry = &cp
@@ -488,17 +567,67 @@ func (s *Store) Summary(boardSN, chipSerial string, macCount int) Summary {
 	return out
 }
 
-func (s *Store) pickForBoardLocked(boardSN, chipSerial string, macCount int) (*Entry, string) {
-	if macCount <= 0 {
-		macCount = 2
+// Summary 保留便捷调用接口，内部委托给精确匹配的 SummaryFor。
+func (s *Store) Summary(boardSN, chipSerial string, macCount int) Summary {
+	return s.SummaryFor(MatchQuery{
+		BoardSN:    boardSN,
+		ChipSerial: chipSerial,
+		MACCount:   macCount,
+	})
+}
+
+func entryMatchesBoardConstraints(e Entry, macCount int, boardName, snPrefix string) (bool, string) {
+	// 精确匹配网口数：1-MAC 板绝不取 2-MAC 行，2-MAC 板绝不取 1-MAC 行
+	if macCount == 1 && e.MAC2 != "" {
+		return false, fmt.Sprintf("条目 %s 含 MAC2，禁止分配给单网口板型", e.SN)
 	}
-	// 1. 主板已写 SN（如 stage=pcba 断网续签）：精确回填号池中同一条记录
+	if macCount >= 2 && e.MAC2 == "" {
+		return false, fmt.Sprintf("条目 %s 缺少 MAC2，无法匹配双网口板型", e.SN)
+	}
+	if tb := strings.TrimSpace(e.TargetBoard); tb != "" && strings.TrimSpace(boardName) != "" && !strings.EqualFold(tb, strings.TrimSpace(boardName)) {
+		return false, fmt.Sprintf("条目 %s 归属板型 %q，与当前主板 %q 不匹配（防混板拦截）", e.SN, tb, boardName)
+	}
+	if pfx := strings.ToUpper(strings.TrimSpace(snPrefix)); pfx != "" && !strings.HasPrefix(normalizeSN(e.SN), pfx) {
+		return false, fmt.Sprintf("条目 %s 不符合当前板型 SN 前缀 %q（防混板拦截）", e.SN, pfx)
+	}
+	return true, ""
+}
+
+func sameReservedOwner(e Entry, chip, ip, bootNonce string) bool {
+	if e.ReservedChipSerial != "" {
+		return chip != "" && e.ReservedChipSerial == chip
+	}
+	// 无芯片号时：一旦记录了 ReservedBootNonce 则严格按 BootNonce 鉴权，绝不用相同 IP 绕过防抢号
+	if e.ReservedBootNonce != "" {
+		return bootNonce != "" && e.ReservedBootNonce == bootNonce
+	}
+	if e.ReservedIP != "" {
+		return ip != "" && e.ReservedIP == ip
+	}
+	return false
+}
+
+func (s *Store) pickForBoardLocked(q MatchQuery) (*Entry, string) {
+	boardSN := normalizeSN(q.BoardSN)
+	chipSerial := strings.TrimSpace(q.ChipSerial)
+	boardName := strings.TrimSpace(q.BoardName)
+	snPrefix := strings.ToUpper(strings.TrimSpace(q.SNPrefix))
+	macCount := q.MACCount
+	if macCount <= 0 {
+		// 未接入主板或尚未拿到能力时不盲目猜双网口
+		return nil, "等待主板接入并上报网口能力后自动匹配号池条目"
+	}
+
+	// 1. 主板已写 SN（如 stage=pcba 断网续签或返修重测）：精确回填号池中同一条记录并核对防混板约束
 	if boardSN != "" {
 		for i := range s.snap.Entries {
 			if normalizeSN(s.snap.Entries[i].SN) == boardSN {
 				e := &s.snap.Entries[i]
-				if macCount >= 2 && e.MAC2 == "" {
-					return nil, fmt.Sprintf("号池中 SN=%s 缺少 MAC2，无法匹配双网口主板", boardSN)
+				if ok, reason := entryMatchesBoardConstraints(*e, macCount, boardName, snPrefix); !ok {
+					return nil, reason
+				}
+				if e.Status == StatusUsed {
+					return e, "已自动匹配主板当前 SN（返修复用原号）"
 				}
 				return e, "已自动匹配主板当前 SN（断网续办复用原号）"
 			}
@@ -506,66 +635,84 @@ func (s *Store) pickForBoardLocked(boardSN, chipSerial string, macCount int) (*E
 		return nil, fmt.Sprintf("主板已有 SN=%s，但不在当前导入的号池中，请核对号池或切换扫码模式", boardSN)
 	}
 
-	// 2. 空板但同一芯片序号有未结案的保留条目：优先复用原保留条目，防止重试跳号浪费
-	if chipSerial != "" {
-		for i := range s.snap.Entries {
-			e := &s.snap.Entries[i]
-			if e.Status == StatusReserved && e.ReservedChipSerial == chipSerial {
-				if macCount >= 2 && e.MAC2 == "" {
-					continue
-				}
-				return e, "已自动恢复本主板上次未完成的保留号码"
-			}
+	// 2. 空板但同一主板身份（chip_serial 或无芯片号时的 boot_nonce/IP）有未结案保留条目：优先恢复防跳号
+	for i := range s.snap.Entries {
+		e := &s.snap.Entries[i]
+		if e.Status != StatusReserved {
+			continue
 		}
+		if !sameReservedOwner(*e, chipSerial, strings.TrimSpace(q.IP), strings.TrimSpace(q.BootNonce)) {
+			continue
+		}
+		if ok, _ := entryMatchesBoardConstraints(*e, macCount, boardName, snPrefix); !ok {
+			continue
+		}
+		return e, "已自动恢复本主板上次未完成的保留号码"
 	}
 
-	// 3. 取下一条可用 pending 条目
+	// 3. 取下一条精确匹配网口数、板型与 SN 前缀的 pending 条目
 	for i := range s.snap.Entries {
 		e := &s.snap.Entries[i]
 		if e.Status != StatusPending {
 			continue
 		}
-		if macCount >= 2 && e.MAC2 == "" {
+		if ok, _ := entryMatchesBoardConstraints(*e, macCount, boardName, snPrefix); !ok {
 			continue
 		}
 		return e, ""
 	}
-	if macCount >= 2 {
-		return nil, "号池中已无可用双网口号码（需含 MAC1 与 MAC2）"
+	if macCount == 1 {
+		return nil, "号池中已无匹配单网口/当前板型的可用号码（单网口板禁止消费含 MAC2 的双网口条目）"
 	}
-	return nil, "号池已全部用完，请导入新号池 CSV"
+	return nil, "号池中已无匹配双网口/当前板型的可用号码（需含 MAC1 与 MAC2）"
 }
 
-// Reserve 在向主板写号前原子锁定指定条目并落盘，确保同号绝不发给两块不同主板。
-func (s *Store) Reserve(sn, mac1, mac2, chipSerial, ip, bootNonce string) error {
+// ReserveWithCheck 在向主板写号前原子校验网口数、板型/前缀、MAC 全量一致与防抢号规则并落盘。
+func (s *Store) ReserveWithCheck(req ReserveRequest) error {
 	if s == nil {
 		return fmt.Errorf("%w: 号池未初始化", ErrConflict)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	sn = normalizeSN(sn)
+	sn := normalizeSN(req.SN)
 	idx := s.findIndexLocked(sn)
 	if idx < 0 {
 		return fmt.Errorf("%w: SN=%s 不在当前号池中", ErrConflict, sn)
 	}
 	e := &s.snap.Entries[idx]
-	if e.MAC1 != strings.ToLower(strings.TrimSpace(mac1)) ||
-		(strings.TrimSpace(mac2) != "" && e.MAC2 != strings.ToLower(strings.TrimSpace(mac2))) {
-		return fmt.Errorf("%w: 提交的 MAC 与号池条目（SN=%s）不一致，请刷新页面后重试", ErrConflict, sn)
+
+	// 强制精确校验 MAC1 与 MAC2（包括单网口 mac2="" 不得匹配含 MAC2 的双网口行）
+	wantM1 := strings.ToLower(strings.TrimSpace(req.MAC1))
+	wantM2 := strings.ToLower(strings.TrimSpace(req.MAC2))
+	if e.MAC1 != wantM1 || e.MAC2 != wantM2 {
+		return fmt.Errorf("%w: 提交的 MAC（%s / %s）与号池条目（SN=%s：%s / %s）不一致，禁止混板写号",
+			ErrConflict, wantM1, wantM2, sn, e.MAC1, e.MAC2)
+	}
+	if req.MACCount > 0 {
+		if ok, reason := entryMatchesBoardConstraints(*e, req.MACCount, req.BoardName, req.SNPrefix); !ok {
+			return fmt.Errorf("%w: %s", ErrConflict, reason)
+		}
+	} else if ok, reason := entryMatchesBoardConstraints(*e, 0, req.BoardName, req.SNPrefix); !ok {
+		return fmt.Errorf("%w: %s", ErrConflict, reason)
 	}
 
-	chip := strings.TrimSpace(chipSerial)
+	chip := strings.TrimSpace(req.ChipSerial)
+	ip := strings.TrimSpace(req.IP)
+	nonce := strings.TrimSpace(req.BootNonce)
+
 	switch e.Status {
 	case StatusPending:
 		// 正常锁定
 	case StatusReserved:
-		// 允许同一块板（同 chip_serial，或上次未采到 chip_serial 时同 IP）续办；禁止其他板抢号
-		if e.ReservedChipSerial != "" && chip != "" && e.ReservedChipSerial != chip {
-			return fmt.Errorf("%w: SN=%s 已被另一块主板（chip=%s）保留，禁止重复分配", ErrConflict, sn, e.ReservedChipSerial)
+		if !sameReservedOwner(*e, chip, ip, nonce) && !req.AllowReuseUsed {
+			return fmt.Errorf("%w: SN=%s 已被另一块主板保留（chip=%q ip=%q），禁止抢号", ErrConflict, sn, e.ReservedChipSerial, e.ReservedIP)
 		}
 	case StatusUsed:
-		return fmt.Errorf("%w: SN=%s 已标记使用，严禁重复写号", ErrConflict, sn)
+		if !req.AllowReuseUsed {
+			return fmt.Errorf("%w: SN=%s 已标记使用，严禁重复写号", ErrConflict, sn)
+		}
+		// 返修同板续办（主板 stage=pcba 且已有同 SN）：允许复用并重新进入 reserved
 	case StatusSkipped:
 		return fmt.Errorf("%w: SN=%s 已被手动跳过，禁止写号", ErrConflict, sn)
 	default:
@@ -577,8 +724,8 @@ func (s *Store) Reserve(sn, mac1, mac2, chipSerial, ip, bootNonce string) error 
 	ne.Status = StatusReserved
 	ne.ReservedAtUTC = s.nowUTC()
 	ne.ReservedChipSerial = chip
-	ne.ReservedIP = strings.TrimSpace(ip)
-	ne.ReservedBootNonce = strings.TrimSpace(bootNonce)
+	ne.ReservedIP = ip
+	ne.ReservedBootNonce = nonce
 	next.UpdatedAt = s.nowUTC()
 	if err := s.saveLocked(next); err != nil {
 		return err
@@ -587,45 +734,112 @@ func (s *Store) Reserve(sn, mac1, mac2, chipSerial, ip, bootNonce string) error 
 	return nil
 }
 
-// CheckScanSN 扫码模式写号前的防重号检查：号池里已用、已跳过或被别的板保留的号码，
-// 以及历史台账里写号通过的 SN 一律拒绝，返回的错误都是可直接展示的重号原因。
-// 必须在碰主板之前调用：重号一旦写进板端就只能返修。
-func (s *Store) CheckScanSN(sn, chipSerial string) error {
+// Reserve 保留便捷签名，全量比对 MAC1/MAC2 并执行 fail-closed 防抢号。
+func (s *Store) Reserve(sn, mac1, mac2, chipSerial, ip, bootNonce string) error {
+	macCount := 1
+	if strings.TrimSpace(mac2) != "" {
+		macCount = 2
+	}
+	return s.ReserveWithCheck(ReserveRequest{
+		SN:         sn,
+		MAC1:       mac1,
+		MAC2:       mac2,
+		MACCount:   macCount,
+		ChipSerial: chipSerial,
+		IP:         ip,
+		BootNonce:  bootNonce,
+	})
+}
+
+// CheckScanIdentity 扫码模式写号前的防重号与防重 MAC 检查（fail-closed）：
+// 1. 号池中已用、已跳过或被其他板保留的 SN 拒绝（chip_serial=="" 时按 boot_nonce/IP fail-closed）；
+// 2. 历史台账中已通过或已落板（stage_after=="pcba"）的 SN、MAC1、MAC2 一律拒绝。
+func (s *Store) CheckScanIdentity(sn, mac1, mac2, chipSerial, ip, bootNonce string) error {
+	return s.CheckScanIdentityWithExempt(sn, mac1, mac2, "", chipSerial, ip, bootNonce)
+}
+
+// CheckScanIdentityWithExempt 支持传入同板返修/续办豁免 SN（exemptSN）：
+// 当操作员分两步「先扫 SN、再扫 MAC」处理已落板主板时，单独扫 MAC 允许复用该主板自身在台账中登记的 MAC。
+func (s *Store) CheckScanIdentityWithExempt(sn, mac1, mac2, exemptSN, chipSerial, ip, bootNonce string) error {
 	if s == nil {
 		return nil
 	}
 	sn = normalizeSN(sn)
-	if sn == "" {
-		return nil
-	}
-	s.mu.Lock()
-	idx := s.findIndexLocked(sn)
-	var entry Entry
-	if idx >= 0 {
-		entry = s.snap.Entries[idx]
-	}
-	s.mu.Unlock()
+	exemptSN = normalizeSN(exemptSN)
+	m1 := strings.ToLower(strings.TrimSpace(mac1))
+	m2 := strings.ToLower(strings.TrimSpace(mac2))
 
-	if idx >= 0 {
-		chip := strings.TrimSpace(chipSerial)
-		switch entry.Status {
-		case StatusUsed:
-			return fmt.Errorf("SN %s 在号池中已标记使用，严禁重复写号", sn)
-		case StatusSkipped:
-			return fmt.Errorf("SN %s 已在号池中手动跳过，禁止写号", sn)
-		case StatusReserved:
-			if entry.ReservedChipSerial != "" && chip != "" && entry.ReservedChipSerial != chip {
-				return fmt.Errorf("SN %s 已被另一块主板（chip=%s）保留，禁止重复分配", sn, entry.ReservedChipSerial)
+	if sn != "" {
+		s.mu.Lock()
+		idx := s.findIndexLocked(sn)
+		var entry Entry
+		if idx >= 0 {
+			entry = s.snap.Entries[idx]
+		}
+		s.mu.Unlock()
+
+		if idx >= 0 {
+			switch entry.Status {
+			case StatusUsed:
+				return fmt.Errorf("SN %s 在号池中已标记使用，严禁重复写号", sn)
+			case StatusSkipped:
+				return fmt.Errorf("SN %s 已在号池中手动跳过，禁止写号", sn)
+			case StatusReserved:
+				if !sameReservedOwner(entry, strings.TrimSpace(chipSerial), strings.TrimSpace(ip), strings.TrimSpace(bootNonce)) {
+					return fmt.Errorf("SN %s 已被另一块主板（chip=%q ip=%q）保留，禁止重复分配", sn, entry.ReservedChipSerial, entry.ReservedIP)
+				}
 			}
 		}
 	}
-	if certSN, used := scanUsedLedgerSNs(s.Dir)[sn]; used {
-		if certSN != "" {
-			return fmt.Errorf("SN %s 在历史台账中已写号通过（证书 %s），严禁重复写号", sn, certSN)
+
+	occ := scanUsedLedger(s.Dir)
+	if sn != "" {
+		if certSN, used := occ.usedSNs[sn]; used {
+			if certSN != "" {
+				return fmt.Errorf("SN %s 在历史台账中已写号通过（证书 %s），严禁重复写号", sn, certSN)
+			}
+			return fmt.Errorf("SN %s 在历史台账中已落板占用，严禁重复写号", sn)
 		}
-		return fmt.Errorf("SN %s 在历史台账中已写号通过，严禁重复写号", sn)
+	}
+	macOwnerExempt := sn
+	if macOwnerExempt == "" {
+		macOwnerExempt = exemptSN
+	}
+	for _, mac := range []string{m1, m2} {
+		if mac == "" {
+			continue
+		}
+		if ownerSN, used := occ.usedMACs[mac]; used && (macOwnerExempt == "" || ownerSN != macOwnerExempt) {
+			return fmt.Errorf("MAC %s 在历史台账中已被 SN %s 占用，严禁重复写号", mac, ownerSN)
+		}
 	}
 	return nil
+}
+
+// CheckScanSN 保留兼容便捷入口（仅检查 SN，完整写号路径使用 CheckScanIdentity）。
+func (s *Store) CheckScanSN(sn, chipSerial string) error {
+	return s.CheckScanIdentity(sn, "", "", chipSerial, "", "")
+}
+
+// FindReservedBySN 查询号池中是否仍处于 reserved 状态的指定 SN（供三方对账检测使用）。
+func (s *Store) FindReservedBySN(sn string) (Entry, bool) {
+	if s == nil {
+		return Entry{}, false
+	}
+	sn = normalizeSN(sn)
+	if sn == "" {
+		return Entry{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := s.findIndexLocked(sn)
+	if idx < 0 {
+		return Entry{}, false
+	}
+	if s.snap.Entries[idx].Status != StatusReserved {
+		return Entry{}, false
+	}
+	return s.snap.Entries[idx], true
 }
 
 // MarkUsed 写号与发证全部成功后将对应条目原子置为 used；若号池未加载或 SN 不在池中则静默返回 nil。
@@ -645,9 +859,15 @@ func (s *Store) MarkUsed(sn, certSN, boardName, operator string) error {
 	ne := &next.Entries[idx]
 	ne.Status = StatusUsed
 	ne.UsedAtUTC = s.nowUTC()
-	ne.CertSN = strings.TrimSpace(certSN)
-	ne.Board = strings.TrimSpace(boardName)
-	ne.Operator = strings.TrimSpace(operator)
+	if strings.TrimSpace(certSN) != "" {
+		ne.CertSN = strings.TrimSpace(certSN)
+	}
+	if strings.TrimSpace(boardName) != "" {
+		ne.Board = strings.TrimSpace(boardName)
+	}
+	if strings.TrimSpace(operator) != "" {
+		ne.Operator = strings.TrimSpace(operator)
+	}
 	next.UpdatedAt = s.nowUTC()
 	if err := s.saveLocked(next); err != nil {
 		return err
@@ -748,9 +968,9 @@ func (s *Store) ExportCSV() (string, string, error) {
 	var b strings.Builder
 	b.WriteString("\uFEFF")
 	w := csv.NewWriter(&b)
-	_ = w.Write([]string{"sn", "mac1", "mac2", "status", "used_at_utc", "cert_sn", "board", "operator", "note"})
+	_ = w.Write([]string{"sn", "mac1", "mac2", "target_board", "status", "used_at_utc", "cert_sn", "board", "operator", "note"})
 	for _, e := range s.snap.Entries {
-		_ = w.Write([]string{e.SN, e.MAC1, e.MAC2, e.Status, e.UsedAtUTC, e.CertSN, e.Board, e.Operator, e.Note})
+		_ = w.Write([]string{e.SN, e.MAC1, e.MAC2, e.TargetBoard, e.Status, e.UsedAtUTC, e.CertSN, e.Board, e.Operator, e.Note})
 	}
 	w.Flush()
 	if err := w.Error(); err != nil {
@@ -763,13 +983,13 @@ func (s *Store) ExportCSV() (string, string, error) {
 	return base + "-status.csv", b.String(), nil
 }
 
-// TemplateCSV 返回标准号池 CSV 模板。
+// TemplateCSV 返回标准号池 CSV 模板（支持可选第 4 列 board 防混板）。
 func TemplateCSV() string {
 	return "\uFEFF" +
-		"# UMI 产测 SN/MAC 号池模板（单网口 IPC 可留空 mac2，双网口 NVR 必填 mac1 与 mac2）\n" +
-		"sn,mac1,mac2\n" +
-		"UMI2026121400001,aa:bb:cc:dd:00:01,aa:bb:cc:dd:00:02\n" +
-		"UMI2026121400002,aa:bb:cc:dd:00:03,aa:bb:cc:dd:00:04\n"
+		"# UMI 产测 SN/MAC 号池模板（单网口留空 mac2，双网口必填 mac1 与 mac2，可选第 4 列 board 防止混板误烧）\n" +
+		"sn,mac1,mac2,board\n" +
+		"UMI2026121400001,aa:bb:cc:dd:00:01,aa:bb:cc:dd:00:02,rv1126b-sata\n" +
+		"UMI2026121400002,aa:bb:cc:dd:00:03,,rv1126b-ipc\n"
 }
 
 func normalizeSN(sn string) string {
@@ -798,30 +1018,30 @@ func (s *Store) saveLocked(snap Snapshot) error {
 	}
 	raw, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {
-		return fmt.Errorf("序列化号池失败: %w", err)
+		return fmt.Errorf("序列化号池状态失败: %w", err)
 	}
 	tmp, err := os.CreateTemp(s.Dir, ".identity-pool-*.tmp")
 	if err != nil {
 		return fmt.Errorf("创建号池临时文件失败: %w", err)
 	}
-	tmpName := tmp.Name()
+	tmpPath := tmp.Name()
 	if _, err := tmp.Write(raw); err != nil {
 		_ = tmp.Close()
-		_ = os.Remove(tmpName)
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("写入号池临时文件失败: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("刷盘号池临时文件失败: %w", err)
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("同步号池临时文件失败: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("关闭号池临时文件失败: %w", err)
 	}
-	if err := os.Rename(tmpName, s.statePath()); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("原子替换号池文件失败: %w", err)
+	if err := os.Rename(tmpPath, s.statePath()); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("原子替换号池状态文件失败: %w", err)
 	}
 	return nil
 }

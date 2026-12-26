@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p dist
+rm -f dist/factory-agent
 
 VERSION="$(tr -d '[:space:]' < VERSION)"
 COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
@@ -18,8 +19,8 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath \
 
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath \
   -ldflags="-s -w ${VER_FLAGS}" \
-  -o dist/factory-agent ./cmd/factory-agent
+  -o dist/factory-ctl ./cmd/factory-ctl
 
 echo "Built factory-pc v${VERSION} (${COMMIT}, ${BUILD_TIME})"
-ls -lh dist/factory-pc.exe dist/factory-agent
-sha256sum dist/factory-pc.exe dist/factory-agent
+ls -lh dist/factory-pc.exe dist/factory-ctl
+sha256sum dist/factory-pc.exe dist/factory-ctl

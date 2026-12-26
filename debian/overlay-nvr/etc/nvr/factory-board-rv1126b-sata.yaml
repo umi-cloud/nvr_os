@@ -1,0 +1,126 @@
+schema_version: 1
+board: rv1126b-sata
+os_family: nvr-os
+init_system: auto                     # auto 检测 /run/systemd/system -> systemd | sysv
+
+capabilities:
+  mac_count: 2                        # 主千兆口 + 板载 USB 副网口
+  sn_prefix: ""                       # 可选：如配置 "SZNVRN" 则写号与 PC 号池双重强校前缀
+  manual_qc_confirm: false            # NVR 盒子整机快检全自动，无需 PC 人工勾选感官复检
+  qc_timeout_sec: 90                  # agent 与 PC 动态采用此超时
+  auto_finish: false                  # 双 OS 统一默认 false（PC 单主控防漏台账）
+  auto_finish_wait_sec: 20
+  has_display: false
+  has_rtc_battery: true
+  has_vcache: true
+  require_cert: true
+  require_tee: true
+  require_qc: true
+
+vendor_storage:
+  bin: /usr/local/sbin/vendor_storage
+  device: /dev/vendor_storage
+  stage_item_id: VENDOR_CUSTOM_ID_20
+  flush_block_devices: [/dev/mmcblk0] # Go 直接 syscall.Fsync(fd)
+
+led:
+  sysfs_dir: /sys/class/leds/work-led # 切态前强制写 trigger=none 防残留闪烁
+
+hardware:
+  ddr_min_mb: 3800                    # 4GB LPDDR3，实板 ~3951MB
+  emmc_min_gb: 56                     # 64GB eMMC，实板 ~62.8GB
+  emmc_rw_test_mb: 32                 # O_SYNC + O_DIRECT + SHA256
+  thermal_max_c: 80                   # 遍历全部 /sys/devices/system/cpu/cpufreq/policy*
+  pmic_compatible_patterns: ["rockchip,rk801", "rockchip,rk806", "rockchip,rk809"]
+  eth_primary:
+    iface: end0
+    min_speed_mbps: 1000
+    ping_target: ""                   # 留空取默认网关
+    ping_count: 20
+    dhcp_wait_sec: 60
+  eth_secondary:
+    drivers: [r8152, cdc_ether]
+    min_speed_mbps: 100
+    ping_target: ""                   # 支持独立配置副口测试目标
+  sata:
+    mode: jms578_uas                  # native_ahci | jms578_uas | nvme | none
+    min_read_mbps: 60
+  usb2:
+    min_ports: 2                      # 强制双前置 USB-A 全部插盘读通，防止单坏口漏放
+    min_read_mbps: 15
+  rtc:
+    dev: rtc0
+    drivers: [hym8563, rockchip-rtc]
+    min_epoch: 1767225600             # 2026-01-01T00:00:00Z
+    tick_wait_sec: 2                  # 2s 消除 1Hz 边界相位抖动
+  npu:
+    bin: /usr/local/lib/factory-ctl/npu-check
+    model: /usr/local/lib/factory-ctl/npu-check-rv1126b.rknn
+    core_count: 1                     # RK3576=2 / RK3588=3，npu-check 逐核轮测
+  watchdog:
+    sysfs_state: /sys/class/watchdog/watchdog0/state
+    expect_active: true
+
+pcba_items:
+  - board
+  - ddr
+  - emmc
+  - eth
+  - usbeth
+  - sata
+  - usb
+  - rtc
+  - thermal
+  - tee
+  - npu
+  - venc                              # 外部薄插件 /usr/local/lib/factory-ctl/plugins/venc
+  - watchdog
+
+aging:
+  minutes: 120
+  max_temp_c: 85
+  checkpoint_first_sec: 60
+  checkpoint_interval_sec: 300
+  max_short_reboots: 3                # 连续 3 次 <60s 异常掉电直接锁 AGING_FAIL
+  loads:
+    - name: ddr
+      cmd: ["/usr/local/bin/memtester", "768M", "1"]
+      workers: 3                      # 合计 2.3GB 真实压测
+      round_timeout_sec: 5400
+      stall_timeout_sec: 5700
+    - name: npu
+      cmd: ["/usr/local/lib/factory-ctl/npu-check", "/usr/local/lib/factory-ctl/npu-check-rv1126b.rknn", "--loops", "20"]
+      workers: 1
+      round_timeout_sec: 120
+      stall_timeout_sec: 180
+    - name: venc
+      cmd: ["/usr/local/lib/factory-ctl/plugins/venc", "--aging-round"]
+      workers: 1
+      round_timeout_sec: 120
+      stall_timeout_sec: 180
+
+qc:
+  mode: builtin_items                 # builtin_items | external_qc
+  item_timeout_sec: 20
+  items: [sata, usbeth, usb, rtc, cert, led]
+
+finish:
+  verify_root_locked: true            # 只读核验 /etc/shadow 中 root 为 ! 或 *（构建期由 mk-rootfs-bookworm.sh 直接锁定）
+  require_ssh_key_only: true          # 只读强校 10-key-only.conf 与非空 /root/.ssh/authorized_keys
+  require_vcache_mount: true
+  reset_machine_id: true              # 仅在 / 可写时清空 /etc/machine-id（只读 rootfs 自动跳过）
+  vacuum_journal: true
+  clean_ssh_host_keys: true           # 清理 /etc/ssh/ssh_host_*（仅可写路径）
+  clean_paths:
+    - /tmp/factory-*
+    - /userdata/nvr/config/nvr.db*
+    - /userdata/nvr/config/config-snapshot.json
+    - /userdata/nvr/cache             # 仅清空目录内容（含隐藏文件），保留目录本身
+    - /userdata/nvr/logs
+    - /vcache/recordings              # 仅清空录像目录，严禁删 /vcache/lost+found
+    - /root/.bash_history
+    - /root/.ash_history
+  preserve_paths:                     # 硬红线：清理引擎启动时校验 clean_paths 绝不覆盖此集合
+    - /userdata/nvr/certs
+    - /userdata/nvr/secrets/pki
+    - /root/.ssh/authorized_keys

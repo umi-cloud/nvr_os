@@ -3,12 +3,13 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"factory-pc/internal/dhcpserver"
 )
 
-func TestLoadDHCPDefaultsAndValidation(t *testing.T) {
+func TestLoadDHCPDefaultsAndSecurityValidation(t *testing.T) {
 	t.Run("missing file uses defaults with dhcp disabled", func(t *testing.T) {
 		cfg, err := Load(filepath.Join(t.TempDir(), "nonexistent.yaml"))
 		if err != nil {
@@ -22,17 +23,27 @@ func TestLoadDHCPDefaultsAndValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("enabled dhcp requires interface", func(t *testing.T) {
+	t.Run("non-loopback HTTP pki_url rejected", func(t *testing.T) {
 		p := filepath.Join(t.TempDir(), "factory-pc.yaml")
-		if err := os.WriteFile(p, []byte("dhcp:\n  enabled: true\n"), 0o600); err != nil {
+		if err := os.WriteFile(p, []byte("pki_url: \"http://api.example.com/sign\"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := Load(p); err == nil {
-			t.Fatalf("expected error when dhcp.enabled=true and dhcp.interface is empty")
+			t.Fatal("expected non-loopback http:// pki_url to be rejected")
 		}
 	})
 
-	t.Run("valid enabled dhcp config passes", func(t *testing.T) {
+	t.Run("loopback HTTP and remote HTTPS pki_url allowed", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "factory-pc.yaml")
+		if err := os.WriteFile(p, []byte("pki_url: \"http://127.0.0.1:8080/sign\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(p); err != nil {
+			t.Fatalf("loopback http:// should be allowed: %v", err)
+		}
+	})
+
+	t.Run("enabled dhcp requires interface and windows platform", func(t *testing.T) {
 		p := filepath.Join(t.TempDir(), "factory-pc.yaml")
 		raw := `
 dhcp:
@@ -47,21 +58,21 @@ dhcp:
 		if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		cfg, err := Load(p)
-		if err != nil {
-			t.Fatalf("Load() unexpected error: %v", err)
-		}
-		if !cfg.DHCP.Enabled || cfg.DHCP.Interface != "Ethernet 2" || cfg.DHCP.LeaseSec != 1800 {
-			t.Fatalf("unexpected dhcp config: %+v", cfg.DHCP)
+		_, err := Load(p)
+		if runtime.GOOS != "windows" {
+			if err == nil {
+				t.Fatal("non-Windows platform must reject dhcp.enabled=true")
+			}
+		} else if err != nil {
+			t.Fatalf("Windows valid dhcp config failed: %v", err)
 		}
 	})
 
-	t.Run("invalid pool range rejected when enabled", func(t *testing.T) {
+	t.Run("invalid pool range rejected", func(t *testing.T) {
 		p := filepath.Join(t.TempDir(), "factory-pc.yaml")
 		raw := `
 dhcp:
-  enabled: true
-  interface: "Ethernet 2"
+  enabled: false
   server_ip: "192.168.188.1"
   subnet_mask: "255.255.255.0"
   pool_start: "192.168.188.200"

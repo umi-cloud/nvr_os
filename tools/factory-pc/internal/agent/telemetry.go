@@ -13,29 +13,28 @@ import (
 	"strings"
 	"time"
 
+	"factory-pc/internal/factoryctl/items"
 	"factory-pc/internal/proto"
 )
 
 const (
 	DefaultAgingProgressFile = "/run/factory-ctl/aging-progress.json"
 	DefaultQCReportFile      = "/run/factory-ctl/qc.json"
-	DefaultQCPassFile        = "/userdata/.factory-ctl-qc-pass"
-	DefaultQCFailFile        = "/userdata/.factory-ctl-qc-fail"
+	DefaultQCPassFile        = "/run/factory-ctl/qc-pass.json"
+	DefaultQCFailFile        = "/userdata/.factory-ctl-qc-fail.json"
 	DefaultAutoLogFile       = "/run/factory-ctl/auto.log"
 	DefaultAgentLogFile      = "/run/factory-ctl/agent.log"
 	maxRecentLogLines        = 30
 	maxRecentLogBytes        = 4096
 )
 
-var (
-	reEthtoolSpeed = regexp.MustCompile(`(?i)Speed:\s*(\d+)\s*(Mb/s|Gb/s)`)
-)
+var reEthtoolSpeed = regexp.MustCompile(`(?i)Speed:\s*(\d+)\s*(Mb/s|Gb/s)`)
 
 // collectDeviceInfo 读取主板基础硬件与系统状态（内核、固件版本、槽位、运行时间、温度、内存、真实网卡 MAC）。
 func (s *Server) collectDeviceInfo(ctx context.Context) proto.DeviceInfo {
 	info := proto.DeviceInfo{
 		Kernel:     s.readTrimmed("/proc/sys/kernel/osrelease"),
-		ChipSerial: s.readTrimmed(DefaultDTSerialFile), // 仅作硬件芯片序号展示，绝不参与出厂 SN/拒启判断
+		ChipSerial: s.readTrimmed(DefaultDTSerialFile),
 	}
 	info.FWVersion = s.parseFWVersion()
 	info.Slot = parseSlotFromCmdline(s.readTrimmed("/proc/cmdline"))
@@ -53,7 +52,7 @@ func (s *Server) markPCAttached() {
 	s.pcAttachedMu.Lock()
 	defer s.pcAttachedMu.Unlock()
 	_ = os.MkdirAll(filepath.Dir(s.pcAttachedFile), 0o755)
-	_ = os.WriteFile(s.pcAttachedFile, []byte("1\n"), 0o644)
+	_ = os.WriteFile(s.pcAttachedFile, []byte(s.nowFn().UTC().Format(time.RFC3339)+"\n"), 0o644)
 }
 
 func (s *Server) parseFWVersion() string {
@@ -138,7 +137,6 @@ func (s *Server) readRealNICs(ctx context.Context) ([]string, []proto.NICLinkInf
 		if name == "lo" || strings.HasPrefix(name, "docker") || strings.HasPrefix(name, "veth") || strings.HasPrefix(name, "br-") || strings.HasPrefix(name, "sit") {
 			continue
 		}
-		// 仅读取带 device 节点或有效非零 MAC 的真实网卡
 		if _, err := filepath.EvalSymlinks(filepath.Join(dev, "device")); err != nil {
 			continue
 		}
@@ -159,27 +157,60 @@ func (s *Server) readRealNICs(ctx context.Context) ([]string, []proto.NICLinkInf
 	return macs, links
 }
 
+// readNICSpeed 按网卡 carrier 边沿缓存 30s，消除 30 台老化架每 2s 高频 fork ethtool/dmesg 抖动。
 func (s *Server) readNICSpeed(ctx context.Context, name, speedPath string, carrier bool, dmesgCache *string, dmesgLoaded *bool) int {
+	now := s.nowFn()
+	s.nicSpeedMu.Lock()
+	if cached, ok := s.nicSpeedCache[name]; ok && cached.carrier == carrier && now.Sub(cached.cachedAt) < nicSpeedCacheTTL {
+		s.nicSpeedMu.Unlock()
+		return cached.speedMbps
+	}
+	s.nicSpeedMu.Unlock()
+
+	speed := s.probeNICSpeedUncached(ctx, name, speedPath, carrier, dmesgCache, dmesgLoaded)
+
+	s.nicSpeedMu.Lock()
+	s.nicSpeedCache[name] = nicSpeedCacheEntry{
+		carrier:   carrier,
+		speedMbps: speed,
+		cachedAt:  now,
+	}
+	s.nicSpeedMu.Unlock()
+	return speed
+}
+
+func (s *Server) probeNICSpeedUncached(ctx context.Context, name, speedPath string, carrier bool, dmesgCache *string, dmesgLoaded *bool) int {
 	raw, err := s.readFile(speedPath)
 	if err == nil {
 		if sp, perr := strconv.Atoi(strings.TrimSpace(strings.ReplaceAll(string(raw), "\x00", ""))); perr == nil && sp > 0 {
 			return sp
 		}
 	}
-	if !carrier || s.exec == nil {
+	if !carrier {
 		return 0
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// RV1126B stmmac 等驱动读 sysfs speed 返回 EINVAL/-1 时，优先 ethtool 兜底，其次查 dmesg 链路日志
-	ethCtx, cancelEth := context.WithTimeout(ctx, 2*time.Second)
-	ethOut, _, ethErr := s.exec.Run(ethCtx, "ethtool", name)
-	cancelEth()
-	if ethErr == nil {
-		if sp := parseEthtoolSpeedMbps(ethOut); sp > 0 {
+	if s.exec != nil {
+		ethCtx, cancelEth := context.WithTimeout(ctx, 2*time.Second)
+		ethOut, _, ethErr := s.exec.Run(ethCtx, "ethtool", name)
+		cancelEth()
+		if ethErr == nil {
+			if sp := parseEthtoolSpeedMbps(ethOut); sp > 0 {
+				return sp
+			}
+		}
+	}
+	// IEEE 802.3 phydev/phy_registers 解码（无需 fork，解决 rk_gmac-dwmac 在 dmesg 轮转后报 0M 的真机缺陷）
+	phyRegPath := filepath.Join(filepath.Dir(speedPath), "phydev", "phy_registers")
+	if phyRaw, perr := s.readFile(phyRegPath); perr == nil {
+		if sp, _, ok := items.DecodePHYRegisters(string(phyRaw)); ok && sp > 0 {
 			return sp
 		}
+	}
+	if s.exec == nil {
+		return 0
 	}
 	if dmesgLoaded != nil && !*dmesgLoaded {
 		dmCtx, cancelDM := context.WithTimeout(ctx, 2*time.Second)
@@ -230,12 +261,27 @@ func parseDmesgLinkSpeedMbps(dmesgOut, ifname string) int {
 	return v
 }
 
-// collectQCStatus 读取统一整机快检报告 /run/factory-ctl/qc.json 与持久化通过凭证 /userdata/.factory-ctl-qc-pass，
-// 核验 status == "PASS" 与当前设备 SN 一致；文件不存在时返回安全空态。
-func (s *Server) collectQCStatus(sn string) proto.QCStatus {
+func (s *Server) readQCFailSummary() string {
+	raw := s.readTrimmed(s.qcFailFile)
+	if raw == "" {
+		return ""
+	}
+	var doc proto.QCFailDoc
+	if err := json.Unmarshal([]byte(raw), &doc); err == nil && (doc.Reason != "" || len(doc.FailedItems) > 0) {
+		if doc.Reason != "" {
+			return doc.Reason
+		}
+		return strings.Join(doc.FailedItems, ", ")
+	}
+	return raw
+}
+
+// collectQCStatus 读取统一整机快检报告 /run/factory-ctl/qc.json 与 tmpfs 通过凭证 /run/factory-ctl/qc-pass.json，
+// 强校验 status == "PASS"、sn == curSN 且 boot_id == curBootID。
+func (s *Server) collectQCStatus(sn, curBootID string) proto.QCStatus {
 	var out proto.QCStatus
 
-	if raw := s.readTrimmed(DefaultQCReportFile); raw != "" {
+	if raw := s.readTrimmed(s.qcReportFile); raw != "" {
 		var rep struct {
 			State     string         `json:"state"`
 			ElapsedMs int64          `json:"elapsed_ms"`
@@ -266,24 +312,27 @@ func (s *Server) collectQCStatus(sn string) proto.QCStatus {
 
 	var passStatusOK bool
 	var passTS string
-	if raw := s.readTrimmed(DefaultQCPassFile); raw != "" {
-		var passDoc struct {
-			Status string `json:"status"`
-			SN     string `json:"sn"`
-			TS     string `json:"ts"`
-		}
+	if raw := s.readTrimmed(s.qcPassFile); raw != "" {
+		var passDoc proto.QCPassDoc
 		if err := json.Unmarshal([]byte(raw), &passDoc); err == nil {
 			passStatusOK = strings.EqualFold(strings.TrimSpace(passDoc.Status), "PASS")
 			passSN := strings.TrimSpace(passDoc.SN)
+			passBoot := strings.TrimSpace(passDoc.BootID)
 			curSN := strings.TrimSpace(sn)
 			passTS = strings.TrimSpace(passDoc.TS)
+			out.BootID = passBoot
 			if passStatusOK && curSN != "" && passSN == curSN {
 				out.SNMatch = true
+			}
+			if curBootID == "" {
+				out.BootMatch = passStatusOK
+			} else if passStatusOK && passBoot != "" && passBoot == curBootID {
+				out.BootMatch = true
 			}
 		}
 	}
 
-	qcFailRaw := s.readTrimmed(DefaultQCFailFile)
+	qcFailRaw := s.readQCFailSummary()
 	running := s.isQCRunning() || out.State == "running"
 	switch {
 	case running:
@@ -295,7 +344,7 @@ func (s *Server) collectQCStatus(sn string) proto.QCStatus {
 		out.State = "fail"
 		out.Passed = false
 	case passStatusOK:
-		out.Passed = out.SNMatch
+		out.Passed = out.SNMatch && out.BootMatch
 		if out.State == "" {
 			out.State = "pass"
 		}
@@ -327,84 +376,55 @@ func ifaceIPv4(name string) string {
 	return ""
 }
 
-// collectAgingStatus 按优先级解析老化实时进度与历史结论，兼容 nvr-os 与 ipc-os 两种持久化 JSON 结构。
-// 优先级：PCBA 阶段直接 idle → 实时进度（不与 aging-fail 冲突且非陈旧 pass）→ aging-fail 优先 → 持久化 aging.json → stage 兜底。
-func (s *Server) collectAgingStatus(stage string) proto.AgingStatus {
+// collectAgingStatus 从结构化 JSON（aging-progress.json / .factory-ctl-aging-fail.json / .factory-ctl-aging.json）读取老化状态。
+func (s *Server) collectAgingStatus(stage string) (proto.AgingStatus, string) {
 	if stage == "" || stage == "pcba" {
-		return proto.AgingStatus{Status: "idle"}
+		return proto.AgingStatus{Status: "idle"}, ""
 	}
 
-	failRaw := s.readTrimmed(DefaultAgingFailFile)
+	var failSummary string
+	var failStatus proto.AgingStatus
+	hasFail := false
+	if failRaw := s.readTrimmed(s.agingFailFile); failRaw != "" {
+		if ag, doc, ok := proto.ParseAgingFailJSON(failRaw); ok {
+			hasFail = true
+			failStatus = ag
+			failSummary = proto.FormatAgingFailSummary(doc)
+		}
+	}
 
-	// 1. 优先读取实时进度 /run/factory-ctl/aging-progress.json（若 aging-fail 存在则仅放行 fail 态，且非 aging-pass 屏蔽陈旧 pass）
-	if raw := s.readTrimmed(DefaultAgingProgressFile); raw != "" {
+	// 1. 实时进度（若存在持久化 aging-fail.json，仅放行 fail 态，且非 aging-pass 屏蔽陈旧 pass）
+	if raw := s.readTrimmed(s.agingProgFile); raw != "" {
 		if prog, ok := proto.ParseAgingProgressJSON(raw); ok && prog.Status != "" {
-			allowByFail := failRaw == "" || strings.EqualFold(prog.Status, "fail")
+			allowByFail := !hasFail || strings.EqualFold(prog.Status, "fail")
 			allowByPass := !strings.EqualFold(prog.Status, "pass") || stage == "aging-pass"
 			if allowByFail && allowByPass {
-				return prog
+				return prog, failSummary
 			}
 		}
 	}
 
-	// 2. 存在老化失败现场文件时优先判 fail（防止旧 /userdata/.factory-ctl-aging.json PASS 残余截胡）
-	if failRaw != "" {
-		ag := proto.ParseAgingFailText(failRaw)
-		if raw := s.readTrimmed(DefaultAgingJSONFile); raw != "" {
-			if persisted, ok := proto.ParsePersistedAgingJSON(raw); ok && persisted.Status == "fail" {
-				if ag.ElapsedS == 0 {
-					ag.ElapsedS = persisted.ElapsedS
-				}
-				if ag.TargetS == 0 {
-					ag.TargetS = persisted.TargetS
-				}
-				if ag.MaxTempC == 0 {
-					ag.MaxTempC = persisted.MaxTempC
-				}
-				if ag.LimitTempC == 0 {
-					ag.LimitTempC = persisted.LimitTempC
-				}
-				if ag.FinishedAt == "" {
-					ag.FinishedAt = persisted.FinishedAt
-				}
-				if len(ag.Loads) == 0 && len(persisted.Loads) > 0 {
-					ag.Loads = persisted.Loads
-				}
-			}
-		}
-		if len(ag.Loads) == 0 {
-			scrRaw := s.readTrimmed(DefaultAgingFailFile + ".screen")
-			if scrRaw == "" {
-				scrRaw = s.readTrimmed(DefaultAgingScrFile)
-			}
-			if scrRaw != "" {
-				ag.Loads = proto.ParseAgingScreenLoads(scrRaw)
-			}
-		}
-		return ag
+	// 2. 结构化持久化老化失败文档优先
+	if hasFail {
+		return failStatus, failSummary
 	}
 
-	// 3. 回退读取持久化结论 /userdata/.factory-ctl-aging.json（非 aging-pass 阶段忽略陈旧 pass JSON）
-	if raw := s.readTrimmed(DefaultAgingJSONFile); raw != "" {
+	// 3. 结构化持久化老化结论（非 aging-pass 阶段忽略陈旧 pass）
+	if raw := s.readTrimmed(s.agingJSONFile); raw != "" {
 		if ag, ok := proto.ParsePersistedAgingJSON(raw); ok {
 			if ag.Status != "pass" || stage == "aging-pass" {
-				return ag
+				return ag, ""
 			}
 		}
 	}
 
 	if stage == "aging" || (stage == "pcba-pass" && s.readTrimmed("/run/factory-ctl/mode") == "aging") {
-		return proto.AgingStatus{Status: "running"}
+		return proto.AgingStatus{Status: "running"}, ""
 	}
 	if stage == "aging-pass" {
-		return proto.AgingStatus{Status: "pass"}
+		return proto.AgingStatus{Status: "pass"}, ""
 	}
-	return proto.AgingStatus{Status: "idle"}
-}
-
-// ParsePersistedAgingJSON 转发至公共 proto.ParsePersistedAgingJSON，保持调用兼容。
-func ParsePersistedAgingJSON(raw string) (proto.AgingStatus, bool) {
-	return proto.ParsePersistedAgingJSON(raw)
+	return proto.AgingStatus{Status: "idle"}, ""
 }
 
 func (s *Server) readRecentLog() string {

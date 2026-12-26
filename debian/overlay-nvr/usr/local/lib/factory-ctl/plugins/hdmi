@@ -1,0 +1,28 @@
+#!/bin/bash
+# HDMI 外部薄插件：读到 EDID（说明 HPD 与 DDC 通）；画面颜色由操作员看屏判定。
+# 不能看连接器 status：bootargs 的 video=HDMI-A-1:...e 强制打开输出，没接显示器也报 connected。
+set -euo pipefail
+
+HDMI_REQUIRED="${HDMI_REQUIRED:-1}"
+
+c=""
+for cand in /sys/class/drm/card*-HDMI-A-1; do
+	if [ -d "$cand" ]; then
+		c="$cand"
+		break
+	fi
+done
+[ -n "$c" ] || { echo "no HDMI connector"; exit 1; }
+
+edid_bytes=$(wc -c < "$c/edid" 2>/dev/null || echo 0)
+if [ "$edid_bytes" -lt 128 ]; then
+	if [ "$HDMI_REQUIRED" != "1" ]; then
+		echo "no monitor (not required)"
+		exit 0
+	fi
+	echo "no monitor (EDID empty)"
+	exit 1
+fi
+
+mode=$(head -1 "$c/modes" 2>/dev/null || echo "unknown")
+echo "connected ${mode}"

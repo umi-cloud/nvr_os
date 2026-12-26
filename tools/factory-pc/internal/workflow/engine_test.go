@@ -307,7 +307,7 @@ func TestEndToEndPlanBProvisionIdempotentAnd409Guards(t *testing.T) {
 	}
 }
 
-func TestIPCFinishQCGateAndAsyncShutdown(t *testing.T) {
+func TestManualQCConfirmCapabilityGateAndBootIDAndResignMACs(t *testing.T) {
 	finishCh := make(chan string, 1)
 	pcNow := time.Date(2026, 12, 13, 6, 30, 0, 0, time.UTC)
 	ex := &mockExec{
@@ -317,12 +317,17 @@ func TestIPCFinishQCGateAndAsyncShutdown(t *testing.T) {
 		mac1:      "02:aa:bb:cc:dd:91",
 		certOK:    true,
 		boardTime: pcNow,
-		resOut:    `{"board":"rv1126b-ipc","stage":"aging-pass","sn":"IPC0000000000001","overall":"PASS","full_pass":true}`,
+		resOut:    `{"board":"rv1126b-ipc","stage":"aging-pass","sn":"IPC0000000000001","result":"PASS","full":true}`,
 	}
 	var qcPassJSON string
+	curBoot := "boot-ipc-1"
 	agSrv, err := agent.NewServer(agent.Options{
 		FactoryCtlBin: "/usr/local/sbin/factory-ctl",
 		Exec:          ex,
+		Board:         "rv1126b-ipc",
+		OSFamily:      "ipc-os",
+		Capabilities:  &proto.Capabilities{MACCount: 1, ManualQCConfirm: true, QCTimeoutSec: 330},
+		ReadBootID:    func() string { return curBoot },
 		ReadFile: func(path string) ([]byte, error) {
 			switch path {
 			case agent.DefaultBoardFile:
@@ -353,7 +358,7 @@ func TestIPCFinishQCGateAndAsyncShutdown(t *testing.T) {
 		Ledger: &ledger.Writer{Dir: logDir, Now: func() time.Time { return pcNow }, Location: time.UTC},
 		Now:    func() time.Time { return pcNow },
 	}
-	// 1. 板端未过 QC 时（qc.passed=false）必须门禁拦截
+	// 1. 板端未过 QC 时拦截
 	snapNoQC, err := eng.Inspect(context.Background(), ip)
 	if err != nil {
 		t.Fatalf("IPC Inspect failed: %v", err)
@@ -362,21 +367,34 @@ func TestIPCFinishQCGateAndAsyncShutdown(t *testing.T) {
 		t.Fatal("finish without board qc.passed must fail")
 	}
 
-	// 2. 板端落盘 qc-pass（SN 匹配）后，未勾选 QCConfirmed 仍拦截；勾选后放行并记 MAC1 台账
-	qcPassJSON = `{"status":"PASS","sn":"IPC0000000000001","ts":"2026-12-13T06:29:00Z"}`
+	// 2. boot_id 不匹配（跨重启旧 QC 凭证）必须拦截
+	qcPassJSON = `{"status":"PASS","sn":"IPC0000000000001","boot_id":"old-boot-0","ts":"2026-12-13T06:29:00Z"}`
+	snapStaleBoot, err := eng.Inspect(context.Background(), ip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapStaleBoot.QC.Passed || snapStaleBoot.QC.BootMatch {
+		t.Fatalf("stale boot_id must not pass: %+v", snapStaleBoot.QC)
+	}
+	if _, err := eng.Finish(context.Background(), snapStaleBoot, FinishRequest{FinishAction: "reboot", QCConfirmed: true}); err == nil {
+		t.Fatal("finish with stale boot_id must fail")
+	}
+
+	// 3. boot_id + SN 匹配，由 capabilities.manual_qc_confirm=true 驱动拦截未勾选，勾选后成功出货
+	qcPassJSON = `{"status":"PASS","sn":"IPC0000000000001","boot_id":"boot-ipc-1","ts":"2026-12-13T06:29:00Z"}`
 	snap, err := eng.Inspect(context.Background(), ip)
 	if err != nil {
 		t.Fatalf("IPC Inspect with qc-pass failed: %v", err)
 	}
-	if !snap.QC.Passed || !snap.QC.SNMatch {
-		t.Fatalf("expected qc.passed=true sn_match=true, got %+v", snap.QC)
+	if !snap.QC.Passed || !snap.QC.SNMatch || !snap.QC.BootMatch || !snap.Capabilities.ManualQCConfirm {
+		t.Fatalf("expected qc.passed+sn_match+boot_match+manual_qc_confirm, got qc=%+v caps=%+v", snap.QC, snap.Capabilities)
 	}
 	if _, err := eng.Finish(context.Background(), snap, FinishRequest{FinishAction: "reboot", QCConfirmed: false}); err == nil {
-		t.Fatal("ipc-os finish without QCConfirmed must fail")
+		t.Fatal("manual_qc_confirm=true finish without QCConfirmed must fail")
 	}
 	fres, err := eng.Finish(context.Background(), snap, FinishRequest{FinishAction: "reboot", QCConfirmed: true, Operator: "qc1"})
 	if err != nil {
-		t.Fatalf("ipc-os finish with QCConfirmed failed: %v", err)
+		t.Fatalf("finish with QCConfirmed failed: %v", err)
 	}
 	if ex.stage != "shipped" {
 		t.Fatalf("expected stage=shipped, got %s", ex.stage)
@@ -460,71 +478,49 @@ func TestT4LedgerUnwritablePrecheckAndNoSwallow(t *testing.T) {
 	}
 }
 
-func TestEnrichAgingFromFallback(t *testing.T) {
-	eng := &Engine{Now: func() time.Time { return time.Date(2026, 12, 23, 3, 0, 0, 0, time.UTC) }}
-	snap := eng.InspectWithStatus(context.Background(), "192.168.10.100", proto.StatusResponse{
-		OK:          true,
-		OSFamily:    "nvr-os",
-		Board:       "rv1126b-sata",
-		MACCount:    2,
-		Stage:       "pcba-pass",
-		SN:          "SZNVRB1126001964",
-		UTCTime:     "2026-12-23T03:00:00Z",
-		Device:      proto.DeviceInfo{TempC: 28},
-		Aging:       proto.AgingStatus{Status: "fail", FailReason: "thermal 85C >= 85C"},
-		AgingFail:   "thermal 85C >= 85C\nat 86:10 of 120:00, max 85C, 2026-12-22 20:09:05",
-		AgingScreen: "ddr1|RUN||4 rounds\nnpu|RUN||300 rounds\nvenc|FAIL||oom\nthermal|FAIL||now 85C, max 85C, limit 85C",
-	})
-	if snap.Aging.ElapsedS != 86*60+10 || snap.Aging.TargetS != 120*60 || snap.Aging.MaxTempC != 85 || snap.Aging.TempC != 28 {
-		t.Fatalf("unexpected enriched aging: %+v", snap.Aging)
-	}
-	if len(snap.Aging.Loads) != 3 || snap.Aging.Loads[0].Rounds != 4 || snap.Aging.Loads[2].Status != "fail" {
-		t.Fatalf("unexpected enriched loads: %+v", snap.Aging.Loads)
-	}
+type captureMACPKI struct {
+	gotMACs []string
 }
 
-func TestEnrichAgingFromFallbackOverridesStalePass(t *testing.T) {
-	eng := &Engine{Now: func() time.Time { return time.Date(2026, 12, 23, 3, 0, 0, 0, time.UTC) }}
-	// 兼容旧板端 agent：残留旧 PASS JSON 导致 Aging.Status="pass"，但 AgingFail 非空时必须强制覆盖为 fail
-	snap := eng.InspectWithStatus(context.Background(), "192.168.10.101", proto.StatusResponse{
-		OK:          true,
-		OSFamily:    "nvr-os",
-		Board:       "rv1126b-sata",
-		MACCount:    2,
-		Stage:       "pcba-pass",
-		SN:          "SZNVRB1126001948",
-		UTCTime:     "2026-12-23T03:00:00Z",
-		Device:      proto.DeviceInfo{TempC: 38},
-		Aging:       proto.AgingStatus{Status: "pass", ElapsedS: 7200, TargetS: 7200, MaxTempC: 68},
-		AgingFail:   "ddr2 exited unexpectedly\nat 45:30 of 120:00, max 88C, 2026-12-23 02:10:00",
-		AgingScreen: "ddr1|RUN||5 rounds\nddr2|FAIL||load process exited (rounds=3) | oom\nnpu|OK||120 rounds",
-	})
-	if snap.Aging.Status != "fail" || snap.Aging.ElapsedS != 45*60+30 || snap.Aging.MaxTempC != 88 || snap.Aging.TempC != 38 {
-		t.Fatalf("stale pass must be overridden by aging_fail: %+v", snap.Aging)
-	}
-	if len(snap.Aging.Loads) != 3 || snap.Aging.Loads[1].Rounds != 3 || !strings.Contains(snap.Aging.Loads[1].Message, "| oom") {
-		t.Fatalf("unexpected loads parsing: %+v", snap.Aging.Loads)
-	}
+func (c *captureMACPKI) FactorySign(_ context.Context, _ []byte, _ string, macs []string) (pki.IssuedCertificate, error) {
+	c.gotMACs = append([]string(nil), macs...)
+	return pki.IssuedCertificate{
+		CertificateSN:  "CERT-RESIGN-01",
+		CertificatePEM: "-----BEGIN CERTIFICATE-----\nOK\n-----END CERTIFICATE-----\n",
+		ExpiresAtMs:    time.Date(2028, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli(),
+	}, nil
+}
 
-	// 无 AgingScreen 时，整体重置必须清除旧 PASS 残留的 Loads 与 TempC（仅回填当前 Device.TempC）
-	snapNoScreen := eng.InspectWithStatus(context.Background(), "192.168.10.102", proto.StatusResponse{
-		OK:       true,
-		OSFamily: "nvr-os",
-		Board:    "rv1126b-sata",
-		MACCount: 2,
-		Stage:    "pcba-pass",
-		SN:       "SZNVRB1126001949",
-		UTCTime:  "2026-12-23T03:00:00Z",
-		Device:   proto.DeviceInfo{TempC: 35},
-		Aging: proto.AgingStatus{
-			Status: "pass", ElapsedS: 7200, TargetS: 7200, TempC: 68, MaxTempC: 70,
-			Loads: []proto.AgingLoad{{Name: "ddr1", Rounds: 99, Status: "pass"}},
-		},
-		AgingFail: "USERDATA NOT MOUNTED",
-	})
-	if snapNoScreen.Aging.Status != "fail" || len(snapNoScreen.Aging.Loads) != 0 ||
-		snapNoScreen.Aging.ElapsedS != 0 || snapNoScreen.Aging.MaxTempC != 0 || snapNoScreen.Aging.TempC != 35 {
-		t.Fatalf("stale PASS fields must be cleared on reset: %+v", snapNoScreen.Aging)
+func TestResignPCBAPassesSnapshotMACsToPKI(t *testing.T) {
+	pcNow := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	ex := &mockExec{
+		board:     "rv1126b-sata",
+		stage:     "pcba-pass",
+		sn:        "SZNVRN0000000011",
+		mac1:      "02:aa:bb:cc:11:01",
+		mac2:      "02:aa:bb:cc:11:02",
+		certOK:    false,
+		boardTime: pcNow,
+		csrOut:    `{"device_sn":"SZNVRN0000000011","csr_pem":"MOCK"}`,
+	}
+	_, _, agCli, ip := startMockAgent(t, ex, "", nil)
+	capPKI := &captureMACPKI{}
+	eng := &Engine{
+		Agent:  agCli,
+		PKI:    capPKI,
+		Ledger: &ledger.Writer{Dir: t.TempDir(), Now: func() time.Time { return pcNow }, Location: time.UTC},
+		Now:    func() time.Time { return pcNow },
+	}
+	snap, err := eng.Inspect(context.Background(), ip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := eng.ResignPCBA(context.Background(), snap, "tok", "op1")
+	if err != nil {
+		t.Fatalf("ResignPCBA failed: %v", err)
+	}
+	if res.CertSN != "CERT-RESIGN-01" || len(capPKI.gotMACs) != 2 || capPKI.gotMACs[0] != "02:aa:bb:cc:11:01" || capPKI.gotMACs[1] != "02:aa:bb:cc:11:02" {
+		t.Fatalf("ResignPCBA must pass snapshot MACs to PKI: res=%+v gotMACs=%v", res, capPKI.gotMACs)
 	}
 }
 

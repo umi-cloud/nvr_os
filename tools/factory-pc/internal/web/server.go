@@ -26,56 +26,98 @@ import (
 	"factory-pc/internal/dhcpserver"
 	"factory-pc/internal/ledger"
 	"factory-pc/internal/pool"
+	"factory-pc/internal/proto"
 	"factory-pc/internal/workflow"
 )
 
 //go:embed static/*
 var staticFS embed.FS
 
-// Server 提供本地回环 Web 大屏与 HTTP JSON 接口，支持单板操作与多板老化架并发监控（零 SSH）。
+const (
+	defaultSlowScanInterval = 20 * time.Second
+	defaultMissThreshold    = 3
+)
+
+// ReconcileItem 描述「板端已发证进 pcba-pass 且 cert_verified=true，但本地号池仍停留在 reserved」的待核对项。
+type ReconcileItem struct {
+	IP       string `json:"ip"`
+	SN       string `json:"sn"`
+	Board    string `json:"board"`
+	OSFamily string `json:"os_family"`
+	MAC1     string `json:"mac1"`
+	MAC2     string `json:"mac2,omitempty"`
+}
+
+// Server 提供本地回环 Web 大屏与 HTTP JSON 接口，支持单板操作与 30 台多板老化架并发监控（零 SSH）。
 type Server struct {
 	Cfg          config.Config
 	Engine       *workflow.Engine
-	Pool         *pool.Store            // 可选本地持久化 SN/MAC 号池（支持 CSV 导入、断点续传与防重号）
-	DHCP         *dhcpserver.Manager    // 可选内置单网卡 DHCPv4 管理器（直通网卡发 IP 与秒级发现）
-	Prefs        UIPrefs                // 本地界面偏好（操作员、提示音、直连网卡自动开启等，绝不含令牌）
-	OnShutdown   func()                 // 可选优雅退出回调（网页点击“退出工装”时触发，供无黑窗 GUI 模式使用）
-	OnOpenLogDir func(dir string) error // 可选：在桌面资源管理器中打开日志/台账目录
+	Pool         *pool.Store            // 可选本地持久化 SN/MAC 号池
+	DHCP         *dhcpserver.Manager    // 可选内置单网卡 DHCPv4 管理器（仅 Windows）
+	Prefs        UIPrefs                // 本地界面偏好（绝不含令牌）
+	OnShutdown   func()                 // 优雅退出回调
+	OnOpenLogDir func(dir string) error // 打开日志/台账目录回调
 
-	baseCtx      context.Context
-	polling      atomic.Bool // 轮询防重入，避免手动刷新与定时轮询同时叠打老化板
-	mu           sync.RWMutex
-	uiCloseTimer *time.Timer
-	uiCloseGen   uint64        // 定时器代际计数，防止旧回调在 cancel/reschedule 后误触发退出
-	uiCloseGrace time.Duration // 页面关闭后等待重连宽限（默认 3s，区分 F5 刷新与真正关窗）
-	token        string        // 仅驻留内存，绝不回传明文或落盘
-	operator     string
-	targetIP     string
-	selectedIP   string
-	discovered   []string
-	boards       map[string]workflow.BoardSnapshot
-	snapshot     workflow.BoardSnapshot
-	busy         bool
-	actionGen    uint64 // 写操作/选板代数递增计数，防止慢 pollOnce 覆盖刚完成的写号/出货状态
-	lastMessage  string
-	lastError    string
-	lastResult   *workflow.ProvisionResult
+	baseCtx          context.Context
+	polling          atomic.Bool // 快轮询防重入
+	slowScanning     atomic.Bool // 20s 慢扫描防重入
+	slowScanInterval time.Duration
+	missThreshold    int
+
+	mu             sync.RWMutex
+	uiCloseTimer   *time.Timer
+	uiCloseGen     uint64
+	uiCloseGrace   time.Duration
+	token          string // 仅驻留内存，绝不回传明文或落盘
+	operator       string
+	targetIP       string
+	selectedIP     string
+	discovered     []string
+	boards         map[string]workflow.BoardSnapshot
+	missCounts     map[string]int
+	boardActionGen map[string]uint64
+	lastSlowScan   time.Time
+	snapshot       workflow.BoardSnapshot
+	busy           bool   // 仅锁写操作按钮，绝不阻塞其余老化板监控刷新
+	busyIP         string // 当前正在执行写操作的目标主板 IP
+	actionGen      uint64
+	lastMessage    string
+	lastError      string
+	lastResult     *workflow.ProvisionResult
 }
 
 // NewServer 初始化本地 Web 服务。
 func NewServer(cfg config.Config, engine *workflow.Engine) *Server {
 	return &Server{
-		Cfg:      cfg,
-		Engine:   engine,
-		Prefs:    defaultPrefs(),
-		token:    strings.TrimSpace(cfg.FactoryToken),
-		operator: strings.TrimSpace(cfg.Operator),
-		targetIP: strings.TrimSpace(cfg.TargetIP),
-		boards:   make(map[string]workflow.BoardSnapshot),
+		Cfg:              cfg,
+		Engine:           engine,
+		Prefs:            defaultPrefs(),
+		token:            strings.TrimSpace(cfg.FactoryToken),
+		operator:         strings.TrimSpace(cfg.Operator),
+		targetIP:         strings.TrimSpace(cfg.TargetIP),
+		boards:           make(map[string]workflow.BoardSnapshot),
+		missCounts:       make(map[string]int),
+		boardActionGen:   make(map[string]uint64),
+		slowScanInterval: defaultSlowScanInterval,
+		missThreshold:    defaultMissThreshold,
 	}
 }
 
-// StartPolling 启动后台轮询，自动发现并并发刷新全部在线主板状态。
+func (s *Server) effectiveMissThreshold() int {
+	if s.missThreshold > 0 {
+		return s.missThreshold
+	}
+	return defaultMissThreshold
+}
+
+func (s *Server) effectiveSlowScanInterval() time.Duration {
+	if s.slowScanInterval > 0 {
+		return s.slowScanInterval
+	}
+	return defaultSlowScanInterval
+}
+
+// StartPolling 启动后台轮询：2s 快轮询已知在线板与 DHCP 租约 + 20s 异步慢发现合并新板。
 func (s *Server) StartPolling(ctx context.Context) {
 	s.baseCtx = ctx
 	interval := time.Duration(s.Cfg.PollInterval) * time.Second
@@ -83,7 +125,7 @@ func (s *Server) StartPolling(ctx context.Context) {
 		interval = 2 * time.Second
 	}
 	go func() {
-		s.pollOnce(ctx)
+		s.pollWithOptions(ctx, true)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -98,114 +140,315 @@ func (s *Server) StartPolling(ctx context.Context) {
 }
 
 func (s *Server) pollOnce(ctx context.Context) {
+	s.pollWithOptions(ctx, false)
+}
+
+func (s *Server) collectScanCIDRs() []string {
+	scanCIDRs := append([]string(nil), s.Cfg.ScanCIDRs...)
+	if s.DHCP != nil {
+		if dhcpCIDR := s.DHCP.SubnetCIDR(); dhcpCIDR != "" {
+			has := false
+			for _, c := range scanCIDRs {
+				if strings.TrimSpace(c) == dhcpCIDR {
+					has = true
+					break
+				}
+			}
+			if !has {
+				scanCIDRs = append(scanCIDRs, dhcpCIDR)
+			}
+		}
+	}
+	return scanCIDRs
+}
+
+func (s *Server) pollWithOptions(ctx context.Context, forceFullScan bool) {
 	if !s.polling.CompareAndSwap(false, true) {
 		return
 	}
 	defer s.polling.Store(false)
 
 	s.mu.RLock()
-	busy := s.busy
 	curTarget := s.targetIP
 	curSel := s.selectedIP
+	busy := s.busy
+	busyIP := s.busyIP
 	startGen := s.actionGen
-	s.mu.RUnlock()
-	if busy {
-		return
+	lastSlow := s.lastSlowScan
+	knownIPs := make([]string, 0, len(s.boards))
+	for ip := range s.boards {
+		knownIPs = append(knownIPs, ip)
 	}
+	s.mu.RUnlock()
 
 	pollCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 
-	var (
-		ips        []string
-		nextBoards map[string]workflow.BoardSnapshot
-	)
+	// 1. 指定 target_ip 直连路径
 	if curTarget != "" {
-		// 指定 target_ip 直连路径：直接调用 Engine.Inspect
-		snap, _ := s.Engine.Inspect(pollCtx, curTarget)
-		ips = []string{curTarget}
-		nextBoards = map[string]workflow.BoardSnapshot{curTarget: snap}
-	} else {
-		var priorityIPs []string
-		scanCIDRs := s.Cfg.ScanCIDRs
-		if s.DHCP != nil {
-			if leases := s.DHCP.ActiveIPs(); len(leases) > 0 {
-				priorityIPs = leases
-			}
-			if dhcpCIDR := s.DHCP.SubnetCIDR(); dhcpCIDR != "" {
-				if len(scanCIDRs) == 0 {
-					scanCIDRs = []string{dhcpCIDR}
-				} else {
-					has := false
-					for _, c := range scanCIDRs {
-						if strings.TrimSpace(c) == dhcpCIDR {
-							has = true
-							break
-						}
-					}
-					if !has {
-						scanCIDRs = append(append([]string(nil), scanCIDRs...), dhcpCIDR)
-					}
-				}
-			}
+		if busy && busyIP == curTarget {
+			return
 		}
+		snap, err := s.Engine.Inspect(pollCtx, curTarget)
+		s.applyDirectTargetResult(curTarget, snap, err == nil, startGen)
+		return
+	}
 
-		statuses, err := agentclient.DiscoverStatusesWithPriority(pollCtx, "", priorityIPs, scanCIDRs, s.Cfg.AgentPort, s.Cfg.FactoryKey)
+	// 2. 自动发现与多板监控路径：
+	//    - 2s 快轮询：仅对已知在线板 + DHCP 活跃租约直调 /api/v1/status（无预拨号、Dial=800ms）；
+	//    - 20s 慢扫描：后台异步扫 scan_cidrs 合并新板；首轮/手动刷新/无已知板时同步扫一次。
+	var fastTargets []string
+	seenTarget := make(map[string]struct{}, len(knownIPs)+16)
+	addTarget := func(ip string) {
+		ip = strings.TrimSpace(ip)
+		if ip == "" || (busy && busyIP != "" && ip == busyIP) {
+			return
+		}
+		if _, ok := seenTarget[ip]; !ok {
+			seenTarget[ip] = struct{}{}
+			fastTargets = append(fastTargets, ip)
+		}
+	}
+	for _, ip := range knownIPs {
+		addTarget(ip)
+	}
+	if s.DHCP != nil {
+		for _, ip := range s.DHCP.ActiveIPs() {
+			addTarget(ip)
+		}
+	}
+	scanCIDRs := s.collectScanCIDRs()
+
+	now := time.Now()
+	needFullNow := forceFullScan || lastSlow.IsZero() || (len(knownIPs) == 0 && len(fastTargets) == 0)
+
+	var statuses map[string]proto.StatusResponse
+	if needFullNow {
+		if len(fastTargets) == 0 && len(scanCIDRs) == 0 {
+			s.setEmptyDiscoveryState("未配置 target_ip 或 scan_cidrs")
+			return
+		}
+		var err error
+		statuses, err = agentclient.DiscoverStatusesWithPriority(pollCtx, "", fastTargets, scanCIDRs, s.Cfg.AgentPort, s.Cfg.FactoryKey)
 		if err != nil {
-			s.mu.Lock()
-			if s.busy || s.actionGen != startGen {
-				s.mu.Unlock()
-				return
-			}
-			s.discovered = nil
-			s.boards = make(map[string]workflow.BoardSnapshot)
-			s.snapshot = workflow.BoardSnapshot{Connected: false, Error: err.Error(), UpdatedAtUTC: time.Now().UTC().Format(time.RFC3339)}
-			s.mu.Unlock()
+			s.setEmptyDiscoveryState(err.Error())
 			return
 		}
-		if len(statuses) == 0 {
-			s.mu.Lock()
-			if s.busy || s.actionGen != startGen {
-				s.mu.Unlock()
-				return
-			}
-			s.discovered = nil
-			s.selectedIP = ""
-			s.boards = make(map[string]workflow.BoardSnapshot)
-			s.snapshot = workflow.BoardSnapshot{Connected: false, Error: "等待主板接入", UpdatedAtUTC: time.Now().UTC().Format(time.RFC3339)}
-			s.mu.Unlock()
-			return
+		s.mu.Lock()
+		s.lastSlowScan = now
+		s.mu.Unlock()
+	} else {
+		if len(fastTargets) > 0 {
+			statuses = agentclient.ProbeStatusesDirect(pollCtx, fastTargets, s.Cfg.AgentPort, s.Cfg.FactoryKey)
 		}
-
-		ips = make([]string, 0, len(statuses))
-		for ip := range statuses {
-			ips = append(ips, ip)
+		// 到达 20s 周期时后台异步触发慢扫描合并新上线主板，不阻塞当前 2s 快轮询
+		if len(scanCIDRs) > 0 && now.Sub(lastSlow) >= s.effectiveSlowScanInterval() {
+			s.triggerAsyncSlowScan(ctx, scanCIDRs)
 		}
-		sort.Strings(ips)
+	}
 
-		// 直接复用探测阶段已拿到的 StatusResponse，避免对满载老化板连续打第二遍 /api/v1/status
-		nextBoards = make(map[string]workflow.BoardSnapshot, len(ips))
+	// 并发调用 InspectWithStatus（仅执行必要校时，复用已拿到的 StatusResponse；跳过正在执行写操作的 busyIP）
+	inspected := make(map[string]workflow.BoardSnapshot, len(statuses))
+	if len(statuses) > 0 {
 		var bmu sync.Mutex
 		var wg sync.WaitGroup
-		for _, ip := range ips {
+		for ip, st := range statuses {
+			if busy && busyIP != "" && ip == busyIP {
+				continue
+			}
 			ip := ip
-			st := statuses[ip]
+			st := st
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				snap := s.Engine.InspectWithStatus(pollCtx, ip, st)
 				bmu.Lock()
-				nextBoards[ip] = snap
+				inspected[ip] = snap
 				bmu.Unlock()
 			}()
 		}
 		wg.Wait()
 	}
 
-	// 同板双网口（如 end0 + usbeth 同接工位交换机）返回相同 BootNonce 时自动去重，避免单板被当成两台
+	s.mergePolledBoards(inspected, curSel, startGen)
+}
+
+func (s *Server) triggerAsyncSlowScan(parentCtx context.Context, scanCIDRs []string) {
+	if !s.slowScanning.CompareAndSwap(false, true) {
+		return
+	}
+	s.mu.Lock()
+	s.lastSlowScan = time.Now()
+	s.mu.Unlock()
+
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	go func() {
+		defer s.slowScanning.Store(false)
+		scanCtx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
+		defer cancel()
+		statuses, err := agentclient.DiscoverStatusesWithPriority(scanCtx, "", nil, scanCIDRs, s.Cfg.AgentPort, s.Cfg.FactoryKey)
+		if err != nil || len(statuses) == 0 {
+			return
+		}
+		// 仅将尚不在 s.boards 中的新板合并进在线列表
+		s.mu.RLock()
+		existing := make(map[string]bool, len(s.boards))
+		for ip := range s.boards {
+			existing[ip] = true
+		}
+		curSel := s.selectedIP
+		s.mu.RUnlock()
+
+		newSnaps := make(map[string]workflow.BoardSnapshot)
+		for ip, st := range statuses {
+			if existing[ip] {
+				continue
+			}
+			newSnaps[ip] = s.Engine.InspectWithStatus(scanCtx, ip, st)
+		}
+		if len(newSnaps) == 0 {
+			return
+		}
+		s.mergeDiscoveredNewBoards(newSnaps, curSel)
+	}()
+}
+
+func (s *Server) applyDirectTargetResult(ip string, snap workflow.BoardSnapshot, ok bool, startGen uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.actionGen != startGen || (s.busy && s.busyIP == ip) {
+		return
+	}
+	if s.missCounts == nil {
+		s.missCounts = make(map[string]int)
+	}
+	if ok {
+		s.missCounts[ip] = 0
+		s.discovered = []string{ip}
+		s.boards = map[string]workflow.BoardSnapshot{ip: snap}
+		s.selectedIP = ip
+		s.snapshot = snap
+		return
+	}
+	s.missCounts[ip]++
+	if prev, hasPrev := s.boards[ip]; hasPrev && prev.Connected && s.missCounts[ip] < s.effectiveMissThreshold() {
+		// 3 次连续失联防抖内维持原在线快照，避免瞬时高负载抖动清空表单
+		return
+	}
+	s.discovered = []string{ip}
+	s.boards = map[string]workflow.BoardSnapshot{ip: snap}
+	s.selectedIP = ip
+	s.snapshot = snap
+}
+
+func (s *Server) setEmptyDiscoveryState(errMsg string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.busy {
+		return
+	}
+	s.discovered = nil
+	s.boards = make(map[string]workflow.BoardSnapshot)
+	s.missCounts = make(map[string]int)
+	s.selectedIP = ""
+	s.snapshot = workflow.BoardSnapshot{
+		Connected:    false,
+		Error:        errMsg,
+		UpdatedAtUTC: time.Now().UTC().Format(time.RFC3339),
+	}
+}
+
+func (s *Server) mergeDiscoveredNewBoards(newSnaps map[string]workflow.BoardSnapshot, curSel string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.targetIP != "" {
+		// 用户已切至手动指定 target_ip，丢弃在途异步慢扫描结果避免污染 s.boards
+		return
+	}
+	if s.missCounts == nil {
+		s.missCounts = make(map[string]int)
+	}
+	merged := make(map[string]workflow.BoardSnapshot, len(s.boards)+len(newSnaps))
+	for ip, b := range s.boards {
+		merged[ip] = b
+	}
+	for ip, b := range newSnaps {
+		if _, exists := merged[ip]; !exists {
+			merged[ip] = b
+			s.missCounts[ip] = 0
+		}
+	}
+	ips := sortedBoardIPs(merged)
+	ips, merged = dedupeBoardsByBootNonce(ips, merged, curSel)
+	s.discovered = ips
+	s.boards = merged
+	if s.selectedIP == "" && len(ips) > 0 {
+		s.selectedIP = ips[0]
+		s.snapshot = merged[s.selectedIP]
+	}
+}
+
+// mergePolledBoards 将本轮快轮询结果按 3 次连续失联防抖合并进 s.boards；
+// s.busy 期间绝不阻断其余老化板刷新，仅按 busyIP 与每板 boardActionGen 保护刚执行写操作的主板不被陈旧轮询覆盖。
+func (s *Server) mergePolledBoards(inspected map[string]workflow.BoardSnapshot, curSel string, startGen uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.missCounts == nil {
+		s.missCounts = make(map[string]int)
+	}
+	threshold := s.effectiveMissThreshold()
+	nextBoards := make(map[string]workflow.BoardSnapshot, len(s.boards)+len(inspected))
+
+	// 1. 本轮有响应的板卡（跳过正在写操作或在本轮轮询开始后刚完成写操作的板卡）
+	for ip, snap := range inspected {
+		if (s.busy && ip == s.busyIP) || s.boardActionGen[ip] > startGen {
+			if prev, ok := s.boards[ip]; ok {
+				nextBoards[ip] = prev
+			}
+			continue
+		}
+		nextBoards[ip] = snap
+		s.missCounts[ip] = 0
+	}
+
+	// 2. 本轮未响应的既有在线板：连续 3 轮失败前保留在线快照，防高负载抖动误判离线
+	for ip, prev := range s.boards {
+		if _, got := nextBoards[ip]; got {
+			continue
+		}
+		if (s.busy && ip == s.busyIP) || s.boardActionGen[ip] > startGen {
+			nextBoards[ip] = prev
+			continue
+		}
+		s.missCounts[ip]++
+		if s.missCounts[ip] < threshold {
+			nextBoards[ip] = prev
+		} else {
+			delete(s.missCounts, ip)
+		}
+	}
+
+	if len(nextBoards) == 0 {
+		s.discovered = nil
+		s.boards = make(map[string]workflow.BoardSnapshot)
+		s.selectedIP = ""
+		s.snapshot = workflow.BoardSnapshot{
+			Connected:    false,
+			Error:        "等待主板接入",
+			UpdatedAtUTC: time.Now().UTC().Format(time.RFC3339),
+		}
+		return
+	}
+
+	ips := sortedBoardIPs(nextBoards)
 	ips, nextBoards = dedupeBoardsByBootNonce(ips, nextBoards, curSel)
 
-	selected := curSel
+	selected := s.selectedIP
+	if selected == "" {
+		selected = curSel
+	}
 	var activeSnap workflow.BoardSnapshot
 	if selected == "" {
 		selected = ips[0]
@@ -213,11 +456,9 @@ func (s *Server) pollOnce(ctx context.Context) {
 	} else if b, ok := nextBoards[selected]; ok {
 		activeSnap = b
 	} else if len(ips) == 1 {
-		// 单机连续换板场景：旧板已拔出且当前仅 1 台新板在线，自动切换至新板（前端按 boot_nonce 自动清空输入）
 		selected = ips[0]
 		activeSnap = nextBoards[selected]
 	} else {
-		// 多板在线且当前选中板离线时不静默切到列表首板，防止误对其他板提交写操作
 		activeSnap = workflow.BoardSnapshot{
 			IP:           selected,
 			Connected:    false,
@@ -226,16 +467,19 @@ func (s *Server) pollOnce(ctx context.Context) {
 		}
 	}
 
-	s.mu.Lock()
-	if s.busy || s.actionGen != startGen {
-		s.mu.Unlock()
-		return
-	}
 	s.discovered = ips
 	s.boards = nextBoards
 	s.selectedIP = selected
 	s.snapshot = activeSnap
-	s.mu.Unlock()
+}
+
+func sortedBoardIPs(m map[string]workflow.BoardSnapshot) []string {
+	ips := make([]string, 0, len(m))
+	for ip := range m {
+		ips = append(ips, ip)
+	}
+	sort.Strings(ips)
+	return ips
 }
 
 // Handler 返回 HTTP 路由处理器。
@@ -260,6 +504,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/pool/release", s.handlePoolRelease)
 	mux.HandleFunc("/api/pool/clear", s.handlePoolClear)
 	mux.HandleFunc("/api/pool/export", s.handlePoolExport)
+	mux.HandleFunc("/api/pool/reconcile", s.handlePoolReconcile)
 	mux.HandleFunc("/api/dhcp/nics", s.handleDHCPNICs)
 	mux.HandleFunc("/api/dhcp/status", s.handleDHCPStatus)
 	mux.HandleFunc("/api/dhcp/connect", s.handleDHCPConnect)
@@ -274,8 +519,58 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// dedupeBoardsByBootNonce 合并同一块主板双网口（非空 BootNonce 相同）的多余 IP：
-// 若其中之一是当前 selectedIP 则优先保留避免界面跳动，否则取排序靠前的 IP。
+func (s *Server) effectiveSNPrefix(snap workflow.BoardSnapshot) string {
+	if pfx := strings.ToUpper(strings.TrimSpace(snap.Capabilities.SNPrefix)); pfx != "" {
+		return pfx
+	}
+	if pfx := strings.ToUpper(strings.TrimSpace(snap.Profile.SNPrefix)); pfx != "" {
+		return pfx
+	}
+	if len(s.Cfg.BoardSNPrefixes) > 0 && strings.TrimSpace(snap.Profile.Board) != "" {
+		if pfx, ok := s.Cfg.BoardSNPrefixes[snap.Profile.Board]; ok {
+			return strings.ToUpper(strings.TrimSpace(pfx))
+		}
+	}
+	return ""
+}
+
+func (s *Server) detectPendingReconcile(boardList []workflow.BoardSnapshot) []ReconcileItem {
+	if s.Pool == nil || !s.Pool.Loaded() {
+		return nil
+	}
+	var out []ReconcileItem
+	seenSN := make(map[string]bool)
+	for _, b := range boardList {
+		if !b.Connected || b.Stage != "pcba-pass" || !b.CertVerified {
+			continue
+		}
+		sn := strings.ToUpper(strings.TrimSpace(b.SN))
+		if sn == "" || seenSN[sn] {
+			continue
+		}
+		if entry, ok := s.Pool.FindReservedBySN(sn); ok {
+			seenSN[sn] = true
+			m1, m2 := workflow.SnapshotMACs(b)
+			if m1 == "" {
+				m1 = entry.MAC1
+			}
+			if m2 == "" {
+				m2 = entry.MAC2
+			}
+			out = append(out, ReconcileItem{
+				IP:       b.IP,
+				SN:       sn,
+				Board:    b.Profile.Board,
+				OSFamily: b.Profile.OSFamily,
+				MAC1:     m1,
+				MAC2:     m2,
+			})
+		}
+	}
+	return out
+}
+
+// dedupeBoardsByBootNonce 合并同一块主板双网口（非空 BootNonce 相同）的多余 IP。
 func dedupeBoardsByBootNonce(ips []string, boards map[string]workflow.BoardSnapshot, curSel string) ([]string, map[string]workflow.BoardSnapshot) {
 	if len(ips) <= 1 {
 		return ips, boards
@@ -349,8 +644,6 @@ func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleUIClosed 接收前端 pagehide 通知：等待宽限期（默认 3s）后若无新轮询/页面重连且非 busy，
-// 则触发优雅退出，解决 Windows Edge 后台常驻或默认浏览器关窗后进程残留问题（F5 刷新会被 /api/state 取消）。
 func (s *Server) handleUIClosed(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "仅支持 POST"})
@@ -370,8 +663,6 @@ func (s *Server) handleUIClosed(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// RequestUIClose 供独立窗口关闭回调调用：空闲时立即触发 OnShutdown，busy 时复用宽限定时器顺延退出，
-// 防止写号/签发/收尾中途被窗口关闭强行打断。
 func (s *Server) RequestUIClose() {
 	s.mu.Lock()
 	if s.OnShutdown == nil {
@@ -415,7 +706,6 @@ func (s *Server) scheduleUICloseLocked(grace time.Duration) {
 				s.mu.Unlock()
 				return
 			}
-			// 若关窗时正在执行写号/签发/收尾，顺延宽限等待操作结束后再退出，防后台进程孤儿化
 			s.scheduleUICloseLocked(grace)
 			s.mu.Unlock()
 			return
@@ -465,37 +755,50 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 
 	var poolSummary pool.Summary
 	if s.Pool != nil {
-		macCount := snap.Profile.MACCount
-		if !snap.Connected || macCount <= 0 {
-			macCount = 2
+		macCount := 0
+		if snap.Connected {
+			macCount = snap.Profile.MACCount
 		}
-		poolSummary = s.Pool.Summary(snap.SN, snap.Device.ChipSerial, macCount)
+		poolSummary = s.Pool.SummaryFor(pool.MatchQuery{
+			BoardSN:    snap.SN,
+			ChipSerial: snap.Device.ChipSerial,
+			BoardName:  snap.Profile.Board,
+			SNPrefix:   s.effectiveSNPrefix(snap),
+			MACCount:   macCount,
+			IP:         snap.IP,
+			BootNonce:  snap.BootNonce,
+		})
 	}
 
+	pendingReconcile := s.detectPendingReconcile(boardList)
+	if pendingReconcile == nil {
+		pendingReconcile = []ReconcileItem{}
+	}
 	todaySum := s.readTodaySummary()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"app_version":    buildinfo.Display(),
-		"app_commit":     buildinfo.Commit,
-		"app_build_time": buildinfo.BuildTime,
-		"pki_url":        s.Cfg.PKIURL,
-		"agent_port":     s.Cfg.AgentPort,
-		"token_set":      tokenSet,
-		"operator":       operator,
-		"target_ip":      targetIP,
-		"selected_ip":    selectedIP,
-		"discovered":     discovered,
-		"boards":         boardList,
-		"finish_action":  s.Cfg.FinishAction,
-		"busy":           busy,
-		"snapshot":       snap,
-		"pool":           poolSummary,
-		"dhcp":           s.dhcpStatus(),
-		"prefs":          prefs,
-		"today":          todaySum,
-		"last_message":   lastMessage,
-		"last_error":     lastError,
-		"last_result":    lastResult,
+		"app_version":       buildinfo.Display(),
+		"app_commit":        buildinfo.Commit,
+		"app_build_time":    buildinfo.BuildTime,
+		"pki_url":           s.Cfg.PKIURL,
+		"agent_port":        s.Cfg.AgentPort,
+		"token_set":         tokenSet,
+		"operator":          operator,
+		"target_ip":         targetIP,
+		"selected_ip":       selectedIP,
+		"discovered":        discovered,
+		"boards":            boardList,
+		"finish_action":     s.Cfg.FinishAction,
+		"busy":              busy,
+		"snapshot":          snap,
+		"pool":              poolSummary,
+		"pending_reconcile": pendingReconcile,
+		"dhcp":              s.dhcpStatus(),
+		"prefs":             prefs,
+		"today":             todaySum,
+		"last_message":      lastMessage,
+		"last_error":        lastError,
+		"last_result":       lastResult,
 	})
 }
 
@@ -530,8 +833,6 @@ func (s *Server) handleSelect(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleReport 导出单板完整产测与老化报告（format=json|txt，绝不含任何令牌）。
-// T5：若指定了 ip 但该设备离线或不在在线列表，直接返回 404，严禁回退导出当前选中的其他板。
 func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
 	if format == "" {
@@ -637,14 +938,23 @@ func (s *Server) handleParseBarcode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sn = strings.ToUpper(strings.TrimSpace(sn))
+	m1, m2 := "", ""
+	if len(macs) >= 1 {
+		m1 = macs[0]
+	}
+	if len(macs) >= 2 {
+		m2 = macs[1]
+	}
 	duplicateReason := ""
-	if sn != "" {
-		s.mu.RLock()
-		current := s.snapshot
-		s.mu.RUnlock()
-		// 当前板已写入同一 SN 属于续办重试（板端复用密钥、平台返回同一证书），不算重号
-		if strings.ToUpper(strings.TrimSpace(current.SN)) != sn {
-			if err := s.Pool.CheckScanSN(sn, current.Device.ChipSerial); err != nil {
+	s.mu.RLock()
+	current := s.snapshot
+	s.mu.RUnlock()
+	if sn != "" || m1 != "" {
+		curBoardSN := strings.TrimSpace(current.SN)
+		// 当前板已写入同一 SN 属于续办重试，不算重号；
+		// 若仅扫 MAC（第 2 步分步扫码），传入当前板已写入的 curBoardSN 作为 MAC 归属豁免，防断网续办/返修被历史 MAC 误拦截
+		if sn == "" || !strings.EqualFold(curBoardSN, sn) {
+			if err := s.Pool.CheckScanIdentityWithExempt(sn, m1, m2, curBoardSN, current.Device.ChipSerial, current.IP, current.BootNonce); err != nil {
 				duplicateReason = err.Error()
 			}
 		}
@@ -900,10 +1210,34 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 	}
 
 	body.SN = strings.ToUpper(strings.TrimSpace(body.SN))
+	body.MAC1 = strings.ToLower(strings.TrimSpace(body.MAC1))
+	body.MAC2 = strings.ToLower(strings.TrimSpace(body.MAC2))
 
-	// 扫码模式没有号池保留这道锁，写号前在服务端核重：同板续办（板端已是该 SN）放行
-	if !body.FromPool && strings.ToUpper(strings.TrimSpace(snap.SN)) != body.SN {
-		if err := s.Pool.CheckScanSN(body.SN, snap.Device.ChipSerial); err != nil {
+	// 叠加板端 capabilities.sn_prefix 与 PC 配置 board_sn_prefixes 双重防混板强校（409 拦截）
+	effectivePrefix := s.effectiveSNPrefix(snap)
+	if effectivePrefix != "" {
+		snap.Profile.SNPrefix = effectivePrefix
+		snap.Capabilities.SNPrefix = effectivePrefix
+		if !strings.HasPrefix(body.SN, effectivePrefix) {
+			msg := fmt.Sprintf("SN %s 不符合板型 %s 要求的前缀 %s（疑似混板，已拦截）", body.SN, snap.Profile.Board, effectivePrefix)
+			s.setOutcome("", msg, nil)
+			writeJSON(w, http.StatusConflict, map[string]string{"error": msg, "code": "sn_prefix_mismatch"})
+			return
+		}
+	}
+
+	// 校验精确 mac_count（例如单网口板禁止传 MAC2）
+	if err := board.ValidateIdentity(snap.Profile, body.SN, body.MAC1, body.MAC2); err != nil {
+		s.setOutcome("", err.Error(), nil)
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "identity_mismatch"})
+		return
+	}
+
+	sameBoardRework := snap.Stage == "pcba" && strings.EqualFold(strings.TrimSpace(snap.SN), body.SN)
+
+	// 扫码模式防重号与防重 MAC（同板续办放行）
+	if !body.FromPool && !sameBoardRework {
+		if err := s.Pool.CheckScanIdentity(body.SN, body.MAC1, body.MAC2, snap.Device.ChipSerial, body.ExpectedIP, snap.BootNonce); err != nil {
 			s.setOutcome("", err.Error(), nil)
 			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "sn_duplicate"})
 			return
@@ -918,7 +1252,18 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": msg, "code": "pool_empty"})
 			return
 		}
-		if err := s.Pool.Reserve(body.SN, body.MAC1, body.MAC2, snap.Device.ChipSerial, body.ExpectedIP, snap.BootNonce); err != nil {
+		if err := s.Pool.ReserveWithCheck(pool.ReserveRequest{
+			SN:             body.SN,
+			MAC1:           body.MAC1,
+			MAC2:           body.MAC2,
+			MACCount:       snap.Profile.MACCount,
+			BoardName:      snap.Profile.Board,
+			SNPrefix:       effectivePrefix,
+			ChipSerial:     snap.Device.ChipSerial,
+			IP:             body.ExpectedIP,
+			BootNonce:      snap.BootNonce,
+			AllowReuseUsed: sameBoardRework,
+		}); err != nil {
 			s.setOutcome("", err.Error(), nil)
 			code := http.StatusInternalServerError
 			if errors.Is(err, pool.ErrConflict) {
@@ -938,8 +1283,7 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 		Operator: op,
 	})
 	if err != nil {
-		// 仅当回查确认主板未写入该 SN 时释放保留号码；否则维持 reserved 绑定原板以便续办防重号
-		if poolReserved && s.Pool != nil {
+		if poolReserved && !sameBoardRework && s.Pool != nil {
 			if snapCheck, ierr := s.Engine.Inspect(ctx, body.ExpectedIP); ierr == nil && snapCheck.Connected && strings.TrimSpace(snapCheck.SN) == "" {
 				_ = s.Pool.Release(body.SN)
 			}
@@ -952,13 +1296,14 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 	if s.Pool != nil {
 		poolMarkErr = s.Pool.MarkUsed(res.SN, res.CertSN, snap.Profile.Board, op)
 	}
-	snapAfter, _ := s.Engine.Inspect(ctx, body.ExpectedIP)
-	s.mu.Lock()
-	s.boards[body.ExpectedIP] = snapAfter
-	if s.selectedIP == "" || s.selectedIP == body.ExpectedIP {
-		s.snapshot = snapAfter
+	if snapAfter, ierr := s.Engine.Inspect(ctx, body.ExpectedIP); ierr == nil && snapAfter.Connected {
+		s.mu.Lock()
+		s.boards[body.ExpectedIP] = snapAfter
+		if s.selectedIP == "" || s.selectedIP == body.ExpectedIP {
+			s.snapshot = snapAfter
+		}
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 	if res.NeedsReconcile || poolMarkErr != nil {
 		warnParts := []string{}
 		if res.NeedsReconcile {
@@ -1031,17 +1376,34 @@ func (s *Server) handleResign(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 		return
 	}
-	snapAfter, _ := s.Engine.Inspect(ctx, body.ExpectedIP)
-	s.mu.Lock()
-	s.boards[body.ExpectedIP] = snapAfter
-	if s.selectedIP == "" || s.selectedIP == body.ExpectedIP {
-		s.snapshot = snapAfter
+	// 补签成功后同步核销号池（消除 reserved 悬挂）
+	var poolMarkErr error
+	if s.Pool != nil {
+		poolMarkErr = s.Pool.MarkUsed(res.SN, res.CertSN, snap.Profile.Board, op)
 	}
-	s.mu.Unlock()
-	if res.NeedsReconcile {
-		warn := "板端补签已完成（" + res.SN + "），但台账写盘失败，请人工核对台账：" + res.LedgerError
+	if snapAfter, ierr := s.Engine.Inspect(ctx, body.ExpectedIP); ierr == nil && snapAfter.Connected {
+		s.mu.Lock()
+		s.boards[body.ExpectedIP] = snapAfter
+		if s.selectedIP == "" || s.selectedIP == body.ExpectedIP {
+			s.snapshot = snapAfter
+		}
+		s.mu.Unlock()
+	}
+	if res.NeedsReconcile || poolMarkErr != nil {
+		warnParts := []string{}
+		if res.NeedsReconcile {
+			warnParts = append(warnParts, "台账写盘失败（"+res.LedgerError+"）")
+		}
+		if poolMarkErr != nil {
+			warnParts = append(warnParts, "号池状态写盘失败（"+poolMarkErr.Error()+"）")
+		}
+		warn := "板端补签已完成（" + res.SN + "），但" + strings.Join(warnParts, "且") + "，请人工核对"
 		s.setOutcome("", warn, &res)
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "needs_reconcile": true, "warning": warn, "ledger_error": res.LedgerError, "result": res})
+		respBody := map[string]any{"ok": true, "needs_reconcile": true, "warning": warn, "ledger_error": res.LedgerError, "result": res}
+		if poolMarkErr != nil {
+			respBody["pool_error"] = poolMarkErr.Error()
+		}
+		writeJSON(w, http.StatusOK, respBody)
 		return
 	}
 	s.setOutcome("幂等补签成功（"+res.SN+"），证书校验已通过", "", &res)
@@ -1184,7 +1546,7 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
-	s.pollOnce(r.Context())
+	s.pollWithOptions(r.Context(), true)
 	s.handleState(w, r)
 }
 
@@ -1195,15 +1557,41 @@ func (s *Server) beginActionFor(ip string) (token, operator string, ok bool) {
 		return "", "", false
 	}
 	s.busy = true
+	s.busyIP = ip
 	s.actionGen++
+	if s.boardActionGen == nil {
+		s.boardActionGen = make(map[string]uint64)
+	}
+	s.boardActionGen[ip] = s.actionGen
 	s.lastError = ""
 	return s.token, s.operator, true
 }
 
+func (s *Server) beginGlobalAction() (operator string, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.busy {
+		return "", false
+	}
+	s.busy = true
+	s.busyIP = ""
+	s.actionGen++
+	s.lastError = ""
+	return s.operator, true
+}
+
 func (s *Server) endAction() {
 	s.mu.Lock()
+	ip := s.busyIP
 	s.busy = false
+	s.busyIP = ""
 	s.actionGen++
+	if ip != "" {
+		if s.boardActionGen == nil {
+			s.boardActionGen = make(map[string]uint64)
+		}
+		s.boardActionGen[ip] = s.actionGen
+	}
 	s.mu.Unlock()
 }
 

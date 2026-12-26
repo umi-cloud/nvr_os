@@ -11,10 +11,10 @@ import (
 	"factory-pc/internal/ledger"
 )
 
-func TestParseCSVValidationAndDeduplication(t *testing.T) {
-	csvText := "\uFEFF# comment\nsn,mac1,mac2\n" +
-		"UMI0000000000001,AA-BB-CC-DD-00-01,aabbccdd0002\n" +
-		"UMI0000000000002,aa:bb:cc:dd:00:03,\n"
+func TestParseCSVValidationBoardColAndDeduplication(t *testing.T) {
+	csvText := "\uFEFF# comment\nsn,mac1,mac2,board\n" +
+		"SZNVRN0000000001,AA-BB-CC-DD-00-01,aabbccdd0002,rv1126b-sata\n" +
+		"SZNVRB0000000002,aa:bb:cc:dd:00:03,,rv1126b-ipc\n"
 	entries, err := ParseCSV(csvText)
 	if err != nil {
 		t.Fatalf("ParseCSV valid failed: %v", err)
@@ -22,189 +22,233 @@ func TestParseCSVValidationAndDeduplication(t *testing.T) {
 	if len(entries) != 2 {
 		t.Fatalf("len=%d, want 2", len(entries))
 	}
-	if entries[0].MAC1 != "aa:bb:cc:dd:00:01" || entries[0].MAC2 != "aa:bb:cc:dd:00:02" {
-		t.Fatalf("normalized MACs mismatch: %+v", entries[0])
+	if entries[0].MAC1 != "aa:bb:cc:dd:00:01" || entries[0].MAC2 != "aa:bb:cc:dd:00:02" || entries[0].TargetBoard != "rv1126b-sata" {
+		t.Fatalf("entry 0 mismatch: %+v", entries[0])
 	}
-	if entries[1].MAC2 != "" {
-		t.Fatalf("single NIC entry mac2=%q, want empty", entries[1].MAC2)
+	if entries[1].MAC2 != "" || entries[1].TargetBoard != "rv1126b-ipc" {
+		t.Fatalf("entry 1 mismatch: %+v", entries[1])
 	}
 
-	// 拒绝重复 SN
 	if _, err := ParseCSV("sn,mac1\nUMI0000000000001,aa:bb:cc:dd:00:01\nUMI0000000000001,aa:bb:cc:dd:00:02\n"); err == nil {
 		t.Fatal("duplicate SN should fail")
 	}
-	// 拒绝重复 MAC
 	if _, err := ParseCSV("sn,mac1,mac2\nUMI0000000000001,aa:bb:cc:dd:00:01,aa:bb:cc:dd:00:02\nUMI0000000000002,aa:bb:cc:dd:00:02,aa:bb:cc:dd:00:03\n"); err == nil {
 		t.Fatal("duplicate MAC across rows should fail")
 	}
-	// 拒绝组播 MAC
 	if _, err := ParseCSV("sn,mac1\nUMI0000000000001,01:bb:cc:dd:00:01\n"); err == nil {
 		t.Fatal("multicast MAC should fail")
 	}
 }
 
-func TestPoolPersistenceLedgerDedupReserveAndRecovery(t *testing.T) {
+// P0-1 回归：精确 mac_count 匹配 + board 列 + sn_prefix 防混板（单网口 IPC 绝不能消费双网口 NVR 行）。
+func TestPoolMixBoardPreventionExactMACCountAndPrefix(t *testing.T) {
 	dir := t.TempDir()
-	// 先写入一条历史台账，验证导入 CSV 时自动识别已使用 SN 防重发
-	lw := &ledger.Writer{Dir: dir, Now: func() time.Time { return time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC) }}
-	if _, err := lw.Append(ledger.Record{
-		Station: "pcba", Board: "rv1126b-sata", DeviceSN: "UMI0000000000001",
-		MAC1: "aa:bb:cc:dd:00:01", MAC2: "aa:bb:cc:dd:00:02", CertSN: "CERT001",
-		StageAfter: "pcba-pass", Result: "PASS",
-	}); err != nil {
-		t.Fatalf("append ledger: %v", err)
-	}
-
 	st, err := Open(dir)
 	if err != nil {
-		t.Fatalf("Open: %v", err)
+		t.Fatal(err)
 	}
-	res, err := st.ImportCSV("batch1.csv", "sn,mac1,mac2\n"+
-		"UMI0000000000001,aa:bb:cc:dd:00:01,aa:bb:cc:dd:00:02\n"+
-		"UMI0000000000002,aa:bb:cc:dd:00:03,aa:bb:cc:dd:00:04\n"+
-		"UMI0000000000003,aa:bb:cc:dd:00:05,\n")
+	_, err = st.ImportCSV("mixed.csv", "sn,mac1,mac2,board\n"+
+		"SZNVRN0000000001,aa:bb:cc:dd:01:01,aa:bb:cc:dd:01:02,rv1126b-sata\n"+
+		"SZNVRB0000000002,aa:bb:cc:dd:02:01,,rv1126b-ipc\n")
 	if err != nil {
-		t.Fatalf("ImportCSV: %v", err)
-	}
-	if res.Total != 3 || res.AlreadyUsed != 1 || res.Pending != 2 {
-		t.Fatalf("ImportResult=%+v, want total=3 already_used=1 pending=2", res)
+		t.Fatal(err)
 	}
 
-	// 双网口板应跳过已用 0001，拿到 0002
-	sum := st.Summary("", "CHIP-A", 2)
-	if sum.NextEntry == nil || sum.NextEntry.SN != "UMI0000000000002" {
-		t.Fatalf("NextEntry=%+v, want UMI0000000000002", sum.NextEntry)
+	// 单网口 IPC 必须跳过 2-MAC 行 0001，精准命中 1-MAC 行 0002
+	sumIPC := st.SummaryFor(MatchQuery{BoardName: "rv1126b-ipc", SNPrefix: "SZNVRB", MACCount: 1, ChipSerial: "CHIP-I"})
+	if sumIPC.NextEntry == nil || sumIPC.NextEntry.SN != "SZNVRB0000000002" {
+		t.Fatalf("1-MAC IPC must skip 2-MAC row and pick 0002, got %+v", sumIPC.NextEntry)
 	}
-
-	// 保留给 CHIP-A 后，CHIP-B 严禁抢占 0002，且另一块双网口板因 0003 缺 MAC2 提示无双网口号
-	if err := st.Reserve("UMI0000000000002", "aa:bb:cc:dd:00:03", "aa:bb:cc:dd:00:04", "CHIP-A", "192.168.10.2", "nonce-a"); err != nil {
-		t.Fatalf("Reserve CHIP-A: %v", err)
+	// 单网口 IPC 硬传 2-MAC 行的 SN + mac2="" 试图 Reserve -> 必须 409 ErrConflict
+	if err := st.ReserveWithCheck(ReserveRequest{
+		SN: "SZNVRN0000000001", MAC1: "aa:bb:cc:dd:01:01", MAC2: "", MACCount: 1, BoardName: "rv1126b-ipc",
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("1-MAC board reserving 2-MAC entry must fail with ErrConflict, got %v", err)
 	}
-	if err := st.Reserve("UMI0000000000002", "aa:bb:cc:dd:00:03", "aa:bb:cc:dd:00:04", "CHIP-B", "192.168.10.3", "nonce-b"); !errors.Is(err, ErrConflict) {
-		t.Fatalf("Reserve by different chip should conflict, got %v", err)
+	// 板型不匹配必须拦截
+	if err := st.ReserveWithCheck(ReserveRequest{
+		SN: "SZNVRN0000000001", MAC1: "aa:bb:cc:dd:01:01", MAC2: "aa:bb:cc:dd:01:02", MACCount: 2, BoardName: "other-board",
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("mismatched TargetBoard must fail with ErrConflict, got %v", err)
 	}
-	// 重启后重新 Open：CHIP-A 仍自动恢复自己的保留号码 0002；单网口板拿到 0003
-	st2, err := Open(dir)
-	if err != nil {
-		t.Fatalf("re-Open: %v", err)
-	}
-	sumA := st2.Summary("", "CHIP-A", 2)
-	if sumA.NextEntry == nil || sumA.NextEntry.SN != "UMI0000000000002" {
-		t.Fatalf("CHIP-A recovery got %+v, want 0002", sumA.NextEntry)
-	}
-	sumIPC := st2.Summary("", "CHIP-IPC", 1)
-	if sumIPC.NextEntry == nil || sumIPC.NextEntry.SN != "UMI0000000000003" {
-		t.Fatalf("IPC got %+v, want 0003", sumIPC.NextEntry)
-	}
-	// 断网续签（主板已有 SN=0002）精确匹配回原条目
-	sumRetry := st2.Summary("UMI0000000000002", "CHIP-A", 2)
-	if sumRetry.NextEntry == nil || sumRetry.NextEntry.SN != "UMI0000000000002" {
-		t.Fatalf("boardSN retry got %+v, want 0002", sumRetry.NextEntry)
-	}
-
-	// 标记使用后严禁再次保留，且导出 CSV 含状态与证书号
-	if err := st2.MarkUsed("UMI0000000000002", "CERT002", "rv1126b-sata", "op1"); err != nil {
-		t.Fatalf("MarkUsed: %v", err)
-	}
-	if err := st2.Reserve("UMI0000000000002", "aa:bb:cc:dd:00:03", "aa:bb:cc:dd:00:04", "CHIP-A", "192.168.10.2", "nonce-a2"); !errors.Is(err, ErrConflict) {
-		t.Fatalf("Reserve used entry should conflict, got %v", err)
-	}
-	fn, exported, err := st2.ExportCSV()
-	if err != nil || fn != "batch1-status.csv" || !strings.Contains(exported, "UMI0000000000002,aa:bb:cc:dd:00:03,aa:bb:cc:dd:00:04,used") || !strings.Contains(exported, "CERT002") {
-		t.Fatalf("ExportCSV unexpected: fn=%q err=%v\n%s", fn, err, exported)
-	}
-
-	// 验证持久化文件已生成且跳过/释放生效
-	if _, err := os.Stat(filepath.Join(dir, stateFileName)); err != nil {
-		t.Fatalf("state file missing: %v", err)
-	}
-	if err := st2.Reserve("UMI0000000000003", "aa:bb:cc:dd:00:05", "", "CHIP-IPC", "192.168.10.4", "nonce-i"); err != nil {
-		t.Fatalf("Reserve 0003: %v", err)
-	}
-	if err := st2.Release("UMI0000000000003"); err != nil {
-		t.Fatalf("Release 0003: %v", err)
-	}
-	if err := st2.Skip("UMI0000000000003", "贴纸破损"); err != nil {
-		t.Fatalf("Skip 0003: %v", err)
-	}
-	sumFinal := st2.Summary("", "CHIP-NEW", 1)
-	if sumFinal.Pending != 0 || sumFinal.Skipped != 1 || sumFinal.Used != 2 {
-		t.Fatalf("final summary=%+v, want pending=0 skipped=1 used=2", sumFinal)
+	// sn_prefix 不匹配必须拦截
+	if err := st.ReserveWithCheck(ReserveRequest{
+		SN: "SZNVRN0000000001", MAC1: "aa:bb:cc:dd:01:01", MAC2: "aa:bb:cc:dd:01:02", MACCount: 2, BoardName: "rv1126b-sata", SNPrefix: "WRONGP",
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("mismatched SNPrefix must fail with ErrConflict, got %v", err)
 	}
 }
 
-func TestCheckScanSN(t *testing.T) {
+// P0-2 回归：stage_after=pcba 断网占号、MAC 查重、chip_serial=="" fail-closed 防抢号、返修复用 StatusUsed。
+func TestPoolReconciliationFailClosedAndReworkReuse(t *testing.T) {
 	dir := t.TempDir()
-	lw := &ledger.Writer{Dir: dir, Location: time.UTC, Now: func() time.Time { return time.Date(2026, 12, 10, 3, 0, 0, 0, time.UTC) }}
+	lw := &ledger.Writer{Dir: dir, Location: time.UTC, Now: func() time.Time { return time.Date(2026, 12, 26, 8, 0, 0, 0, time.UTC) }}
+	// 1. 写板后发证断网失败记录（result=FAIL 但 stage_after=pcba）：SN 与 MAC 必须被视作已占用
 	if _, err := lw.Append(ledger.Record{
-		Station: "pcba", DeviceSN: "UMI0000000000900", CertSN: "CERT900",
-		StageAfter: "pcba-pass", Result: "PASS",
+		Station: "pcba", DeviceSN: "SZNVRN0000000090", MAC1: "02:aa:bb:cc:90:01", MAC2: "02:aa:bb:cc:90:02",
+		StageBefore: "<empty>", StageAfter: "pcba", Result: "FAIL", ErrorMessage: "pki timeout",
 	}); err != nil {
-		t.Fatalf("append ledger: %v", err)
+		t.Fatal(err)
 	}
-	// 失败记录不算占号
-	if _, err := lw.Append(ledger.Record{Station: "pcba", DeviceSN: "UMI0000000000901", Result: "FAIL"}); err != nil {
-		t.Fatalf("append ledger: %v", err)
-	}
-	// 兼容历史台账中小写 SN
+	// 未落板的普通 FAIL（stage_after=""）不占号
 	if _, err := lw.Append(ledger.Record{
-		Station: "pcba", DeviceSN: "umi0000000000902", CertSN: "CERT902",
-		StageAfter: "pcba-pass", Result: "PASS",
+		Station: "pcba", DeviceSN: "SZNVRN0000000091", MAC1: "02:aa:bb:cc:91:01",
+		StageBefore: "<empty>", StageAfter: "", Result: "FAIL",
 	}); err != nil {
-		t.Fatalf("append legacy lowercase ledger: %v", err)
+		t.Fatal(err)
 	}
 
 	st, err := Open(dir)
 	if err != nil {
-		t.Fatalf("Open: %v", err)
+		t.Fatal(err)
 	}
-	if _, err := st.ImportCSV("batch.csv", "sn,mac1\n"+
-		"UMI0000000000001,aa:bb:cc:dd:00:01\n"+
-		"UMI0000000000002,aa:bb:cc:dd:00:02\n"+
-		"UMI0000000000003,aa:bb:cc:dd:00:03\n"+
-		"UMI0000000000004,aa:bb:cc:dd:00:04\n"); err != nil {
-		t.Fatalf("ImportCSV: %v", err)
+	res, err := st.ImportCSV("b.csv", "sn,mac1,mac2\n"+
+		"SZNVRN0000000090,02:aa:bb:cc:90:01,02:aa:bb:cc:90:02\n"+
+		"SZNVRN0000000092,02:aa:bb:cc:92:01,02:aa:bb:cc:92:02\n")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := st.Reserve("UMI0000000000002", "aa:bb:cc:dd:00:02", "", "CHIP-A", "192.168.10.2", "nonce-a"); err != nil {
-		t.Fatalf("Reserve: %v", err)
-	}
-	if err := st.MarkUsed("UMI0000000000003", "CERT003", "rv1126b", "OP1"); err != nil {
-		t.Fatalf("MarkUsed: %v", err)
-	}
-	if err := st.Skip("UMI0000000000004", "标签损坏"); err != nil {
-		t.Fatalf("Skip: %v", err)
+	if res.AlreadyUsed != 1 || res.Pending != 1 {
+		t.Fatalf("stage_after=pcba must mark 0090 already used on import: %+v", res)
 	}
 
-	cases := []struct {
-		sn, chip string
-		blocked  bool
-		reason   string
-	}{
-		{"UMI0000000000001", "CHIP-B", false, ""},
-		{"UMI0000000000002", "CHIP-A", false, ""},
-		{"UMI0000000000002", "CHIP-B", true, "另一块主板"},
-		{"UMI0000000000003", "CHIP-B", true, "已标记使用"},
-		{"umi0000000000003", "CHIP-B", true, "已标记使用"},
-		{"UMI0000000000004", "CHIP-B", true, "手动跳过"},
-		{"UMI0000000000900", "CHIP-B", true, "CERT900"},
-		{"umi0000000000900", "CHIP-B", true, "CERT900"},
-		{"UMI0000000000902", "CHIP-B", true, "CERT902"},
-		{"umi0000000000902", "CHIP-B", true, "CERT902"},
-		{"UMI0000000000901", "CHIP-B", false, ""},
-		{"UMI0000000000999", "CHIP-B", false, ""},
+	// 扫码 MAC 查重拦截（新 SN 撞用 0090 的历史 MAC2）
+	if err := st.CheckScanIdentity("SZNVRN0000000999", "02:aa:bb:cc:99:01", "02:aa:bb:cc:90:02", "CHIP-X", "192.168.10.9", "n9"); err == nil || !strings.Contains(err.Error(), "MAC") {
+		t.Fatalf("duplicate historical MAC must be blocked, got %v", err)
 	}
-	for _, tc := range cases {
-		err := st.CheckScanSN(tc.sn, tc.chip)
-		if (err != nil) != tc.blocked {
-			t.Fatalf("CheckScanSN(%s, %s) err=%v, blocked want %v", tc.sn, tc.chip, err, tc.blocked)
-		}
-		if err != nil && !strings.Contains(err.Error(), tc.reason) {
-			t.Fatalf("CheckScanSN(%s) reason=%q, want contains %q", tc.sn, err.Error(), tc.reason)
-		}
+	// 普通未落板 FAIL 0091 不拦截
+	if err := st.CheckScanIdentity("SZNVRN0000000091", "02:aa:bb:cc:91:01", "", "CHIP-X", "192.168.10.9", "n9"); err != nil {
+		t.Fatalf("unwritten FAIL SN 0091 should not be blocked, got %v", err)
 	}
 
-	var nilStore *Store
-	if err := nilStore.CheckScanSN("UMI0000000000900", "CHIP-B"); err != nil {
-		t.Fatalf("nil store should skip check, got %v", err)
+	// chip_serial=="" 保留后，另一块无 chip_serial 的陌生板（不同 IP 与 boot_nonce）必须 fail-closed 拦截
+	if err := st.ReserveWithCheck(ReserveRequest{
+		SN: "SZNVRN0000000092", MAC1: "02:aa:bb:cc:92:01", MAC2: "02:aa:bb:cc:92:02",
+		MACCount: 2, ChipSerial: "", IP: "192.168.10.20", BootNonce: "nonce-20",
+	}); err != nil {
+		t.Fatalf("reserve without chip_serial failed: %v", err)
+	}
+	if err := st.ReserveWithCheck(ReserveRequest{
+		SN: "SZNVRN0000000092", MAC1: "02:aa:bb:cc:92:01", MAC2: "02:aa:bb:cc:92:02",
+		MACCount: 2, ChipSerial: "", IP: "192.168.10.21", BootNonce: "nonce-21",
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("different board with empty chip_serial must fail-closed, got %v", err)
+	}
+	// 同 IP/同 boot_nonce 允许续办
+	if err := st.ReserveWithCheck(ReserveRequest{
+		SN: "SZNVRN0000000092", MAC1: "02:aa:bb:cc:92:01", MAC2: "02:aa:bb:cc:92:02",
+		MACCount: 2, ChipSerial: "", IP: "192.168.10.20", BootNonce: "nonce-20",
+	}); err != nil {
+		t.Fatalf("same board empty chip_serial retry should succeed, got %v", err)
+	}
+
+	// 返修同板复用 StatusUsed：AllowReuseUsed=false 拒绝，AllowReuseUsed=true 放行
+	if err := st.MarkUsed("SZNVRN0000000092", "CERT92", "rv1126b-sata", "op1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReserveWithCheck(ReserveRequest{
+		SN: "SZNVRN0000000092", MAC1: "02:aa:bb:cc:92:01", MAC2: "02:aa:bb:cc:92:02",
+		MACCount: 2, AllowReuseUsed: false,
+	}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("used entry without AllowReuseUsed must conflict, got %v", err)
+	}
+	if err := st.ReserveWithCheck(ReserveRequest{
+		SN: "SZNVRN0000000092", MAC1: "02:aa:bb:cc:92:01", MAC2: "02:aa:bb:cc:92:02",
+		MACCount: 2, AllowReuseUsed: true, ChipSerial: "CHIP-REWORK",
+	}); err != nil {
+		t.Fatalf("rework same-board reuse of StatusUsed must succeed, got %v", err)
+	}
+}
+
+func TestPoolPersistenceExportAndLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ImportCSV("batch1.csv", "sn,mac1,mac2\n"+
+		"UMI0000000000002,aa:bb:cc:dd:00:03,aa:bb:cc:dd:00:04\n"+
+		"UMI0000000000003,aa:bb:cc:dd:00:05,\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Reserve("UMI0000000000002", "aa:bb:cc:dd:00:03", "aa:bb:cc:dd:00:04", "CHIP-A", "192.168.10.2", "nonce-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.FindReservedBySN("UMI0000000000002"); !ok {
+		t.Fatal("expected FindReservedBySN to find reserved 0002")
+	}
+	if err := st.MarkUsed("UMI0000000000002", "CERT002", "rv1126b-sata", "op1"); err != nil {
+		t.Fatal(err)
+	}
+	fn, exported, err := st.ExportCSV()
+	if err != nil || fn != "batch1-status.csv" || !strings.Contains(exported, "UMI0000000000002,aa:bb:cc:dd:00:03,aa:bb:cc:dd:00:04,,used") || !strings.Contains(exported, "CERT002") {
+		t.Fatalf("ExportCSV unexpected: fn=%q err=%v\n%s", fn, err, exported)
+	}
+	if _, err := os.Stat(filepath.Join(dir, stateFileName)); err != nil {
+		t.Fatalf("state file missing: %v", err)
+	}
+	if err := st.Reserve("UMI0000000000003", "aa:bb:cc:dd:00:05", "", "CHIP-IPC", "192.168.10.4", "nonce-i"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Release("UMI0000000000003"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Skip("UMI0000000000003", "贴纸破损"); err != nil {
+		t.Fatal(err)
+	}
+	sumFinal := st.Summary("", "CHIP-NEW", 1)
+	if sumFinal.Pending != 0 || sumFinal.Skipped != 1 || sumFinal.Used != 1 {
+		t.Fatalf("final summary=%+v, want pending=0 skipped=1 used=1", sumFinal)
+	}
+}
+
+func TestSameReservedOwnerBootNonceStrictAndAllowReuseAndExemptMAC(t *testing.T) {
+	dir := t.TempDir()
+	// 写入一条历史台账记录用于 MAC 查重与同板 2 步扫码豁免校验
+	lw := &ledger.Writer{Dir: dir}
+	if _, err := lw.Append(ledger.Record{
+		Station: "pcba", Board: "rv1126b-sata", DeviceSN: "SZNVRN0000000001",
+		MAC1: "02:aa:bb:cc:01:01", MAC2: "02:aa:bb:cc:01:02", StageAfter: "pcba", Result: "FAIL",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ImportCSV("pool.csv", "sn,mac1,mac2\n"+
+		"SZNVRN0000000002,02:aa:bb:cc:02:01,02:aa:bb:cc:02:02\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	// P1-10：有 ReservedBootNonce 时不得用相同 IP 绕过防抢号
+	if err := st.ReserveWithCheck(ReserveRequest{
+		SN: "SZNVRN0000000002", MAC1: "02:aa:bb:cc:02:01", MAC2: "02:aa:bb:cc:02:02",
+		MACCount: 2, ChipSerial: "", IP: "10.0.0.88", BootNonce: "nonce-A",
+	}); err != nil {
+		t.Fatalf("reserve with boot_nonce failed: %v", err)
+	}
+	if err := st.ReserveWithCheck(ReserveRequest{
+		SN: "SZNVRN0000000002", MAC1: "02:aa:bb:cc:02:01", MAC2: "02:aa:bb:cc:02:02",
+		MACCount: 2, ChipSerial: "", IP: "10.0.0.88", BootNonce: "nonce-B",
+	}); err == nil {
+		t.Fatal("same IP with different boot_nonce must NOT bypass reservation guard")
+	}
+	// P1-10：AllowReuseUsed 在 StatusReserved 下也放行同板续办
+	if err := st.ReserveWithCheck(ReserveRequest{
+		SN: "SZNVRN0000000002", MAC1: "02:aa:bb:cc:02:01", MAC2: "02:aa:bb:cc:02:02",
+		MACCount: 2, ChipSerial: "", IP: "10.0.0.88", BootNonce: "nonce-B",
+		AllowReuseUsed: true,
+	}); err != nil {
+		t.Fatalf("same-board rework AllowReuseUsed must succeed on StatusReserved: %v", err)
+	}
+
+	// P1-11：分步扫码（第 2 步单独扫 MAC）传入 exemptSN 允许复用本板历史 MAC，不同板仍拒绝
+	if err := st.CheckScanIdentityWithExempt("", "02:aa:bb:cc:01:01", "", "SZNVRN0000000001", "chip-1", "10.0.0.1", "nonce-1"); err != nil {
+		t.Fatalf("2-step scan MAC with matching exemptSN must be allowed, got: %v", err)
+	}
+	if err := st.CheckScanIdentityWithExempt("", "02:aa:bb:cc:01:01", "", "SZNVRN0000000099", "chip-other", "10.0.0.5", "nonce-5"); err == nil {
+		t.Fatal("2-step scan MAC with non-matching exemptSN must still be rejected")
 	}
 }

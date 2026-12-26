@@ -69,7 +69,8 @@ type Writer struct {
 	cacheSum   TodaySummary
 }
 
-// CheckWritable 在触碰主板写操作前预检台账目录可写，避免写完板端才发现磁盘不可写。
+// CheckWritable 在触碰主板写操作前预检台账目录及当日 CSV 文件可写：
+// 若当日台账已存在，直接以 O_WRONLY|O_APPEND 探测，提前拦截 Windows Excel 独占锁表。
 func (w *Writer) CheckWritable() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -87,6 +88,15 @@ func (w *Writer) CheckWritable() error {
 	name := probe.Name()
 	_ = probe.Close()
 	_ = os.Remove(name)
+
+	todayPath := w.TodayFilePath()
+	if _, err := os.Stat(todayPath); err == nil {
+		f, oerr := os.OpenFile(todayPath, os.O_WRONLY|os.O_APPEND, 0o644)
+		if oerr != nil {
+			return fmt.Errorf("当日台账文件 %s 当前被占用或不可写（请先关闭 Excel 等程序再重试）: %w", filepath.Base(todayPath), oerr)
+		}
+		_ = f.Close()
+	}
 	return nil
 }
 
