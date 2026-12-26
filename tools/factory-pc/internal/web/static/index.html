@@ -1427,14 +1427,30 @@ async function shutdownApp() {
   }
 }
 
+let pkiChecking = false;
+
+function scheduleNextPKICheck(ok) {
+  if (pkiTimer) clearTimeout(pkiTimer);
+  // 平台不通时每 5 秒快速复检，恢复后回落到 30 秒常规巡检
+  pkiTimer = setTimeout(() => checkPKI(false), ok ? 30000 : 5000);
+}
+
 async function checkPKI(manual) {
+  if (pkiChecking && !manual) return;
+  pkiChecking = true;
+  if (pkiTimer) {
+    clearTimeout(pkiTimer);
+    pkiTimer = null;
+  }
   const dot = document.getElementById("dotPki");
   const lbl = document.getElementById("lblPki");
   const btn = document.getElementById("btnPkiCheck");
   if (manual) lbl.textContent = "检测中...";
+  let ok = false;
   try {
     const res = await api("/api/pki-check");
     if (res.ok) {
+      ok = true;
       dot.className = "dot ok";
       lbl.textContent = `平台正常 (${res.latency_ms}ms)`;
       if (btn) btn.title = `平台连通正常（延迟 ${res.latency_ms}ms），点击重新检测`;
@@ -1447,6 +1463,9 @@ async function checkPKI(manual) {
     dot.className = "dot err";
     lbl.textContent = "平台不通";
     if (btn) btn.title = "平台检测失败：" + (err && err.message ? err.message : "网络异常");
+  } finally {
+    pkiChecking = false;
+    scheduleNextPKICheck(ok);
   }
 }
 
@@ -1747,7 +1766,6 @@ window.addEventListener("pagehide", () => {
 poll();
 checkPKI(false);
 pollTimer = setInterval(poll, 1500);
-pkiTimer = setInterval(() => checkPKI(false), 30000);
 </script>
 </body>
 </html>

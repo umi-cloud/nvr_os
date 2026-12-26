@@ -57,16 +57,27 @@ func NewClient(url, caPath string) (*Client, error) {
 		}
 		tlsCfg.RootCAs = pool
 	}
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
 	return &Client{
 		URL: strings.TrimSpace(url),
 		HTTPClient: &http.Client{
 			Timeout: 20 * time.Second,
 			Transport: &http.Transport{
 				Proxy: http.ProxyFromEnvironment,
-				DialContext: (&net.Dialer{
-					Timeout:   10 * time.Second,
-					KeepAlive: 30 * time.Second,
-				}).DialContext,
+				// 域名与 IPv4 目标优先走 tcp4，避免双网卡 Windows 下触发无意义的 AAAA 解析超时。
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					if network == "tcp" {
+						if host, _, err := net.SplitHostPort(addr); err == nil {
+							if ip := net.ParseIP(host); ip == nil || ip.To4() != nil {
+								return dialer.DialContext(ctx, "tcp4", addr)
+							}
+						}
+					}
+					return dialer.DialContext(ctx, network, addr)
+				},
 				TLSClientConfig:       tlsCfg,
 				TLSHandshakeTimeout:   10 * time.Second,
 				ResponseHeaderTimeout: 15 * time.Second,

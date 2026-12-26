@@ -169,6 +169,24 @@ func executeSetupSteps(nic, ip, mask string) SetupResult {
 	}
 	steps = append(steps, fmt.Sprintf("已配置网卡 %s 静态 IP %s / %s（gateway=none）", nic, ip, mask))
 
+	// 1b. 清空直连网卡残留 DNS 并调高跃点数，避免双有线网卡下与办公外网争抢 DNS 或路由优先级
+	if out, err := runNetsh(
+		"interface", "ipv4", "set", "dnsservers",
+		"name="+nic, "source=static", "address=none",
+	); err == nil {
+		steps = append(steps, fmt.Sprintf("已清空网卡 %s DNS（仅直连板端使用）", nic))
+	} else {
+		steps = append(steps, fmt.Sprintf("提示：清空网卡 %s DNS 未生效（%s）", nic, out))
+	}
+	if out, err := runNetsh(
+		"interface", "ipv4", "set", "interface",
+		"interface="+nic, "metric=5000",
+	); err == nil {
+		steps = append(steps, fmt.Sprintf("已将网卡 %s 跃点数调高至 5000（降低外网路由优先级）", nic))
+	} else {
+		steps = append(steps, fmt.Sprintf("提示：设置网卡 %s 跃点数未生效（%s）", nic, out))
+	}
+
 	// 2. 幂等放行入站 UDP 67（DHCP）
 	_, _ = runNetsh("advfirewall", "firewall", "delete", "rule", "name="+fwRuleDHCP)
 	if out, err := runNetsh(

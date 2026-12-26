@@ -126,6 +126,27 @@ func ParseResult(out string) TestSummary {
 		if _, hasItem := m["item"]; hasItem {
 			var it ItemResult
 			if err := json.Unmarshal([]byte(line), &it); err == nil {
+				// 兼容 ipc-os 单项字段：status ("PASS"/"FAIL"/"SKIP") / seconds / message
+				if st, ok := m["status"].(string); ok {
+					switch strings.ToUpper(strings.TrimSpace(st)) {
+					case "PASS", "OK":
+						it.Pass = true
+					case "SKIP", "SKIPPED":
+						it.Skip = true
+					case "FAIL", "ERROR":
+						it.Pass = false
+					}
+				}
+				if _, hasMsg := m["msg"]; !hasMsg {
+					if msg, ok := m["message"].(string); ok {
+						it.Msg = msg
+					}
+				}
+				if _, hasSec := m["sec"]; !hasSec {
+					if sec, ok := m["seconds"].(float64); ok {
+						it.Sec = int(sec)
+					}
+				}
 				if it.Skip {
 					res.SkippedAny = true
 				}
@@ -133,7 +154,7 @@ func ParseResult(out string) TestSummary {
 			}
 			continue
 		}
-		// 汇总行：同时兼容 nvr-os (result/full) 与 ipc-os (overall/full_pass)
+		// 汇总行：同时兼容 nvr-os (result/full/time) 与 ipc-os (overall/full_pass/ts)
 		if v, ok := m["board"].(string); ok {
 			res.Board = v
 		}
@@ -143,7 +164,9 @@ func ParseResult(out string) TestSummary {
 		if v, ok := m["sn"].(string); ok {
 			res.SN = strings.TrimSpace(v)
 		}
-		if v, ok := m["time"].(string); ok {
+		if v, ok := m["time"].(string); ok && v != "" {
+			res.Time = v
+		} else if v, ok := m["ts"].(string); ok && v != "" {
 			res.Time = v
 		}
 		if v, ok := m["result"].(string); ok && v != "" {

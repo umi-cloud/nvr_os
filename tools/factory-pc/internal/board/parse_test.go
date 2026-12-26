@@ -38,12 +38,32 @@ func TestParseResultDualOS(t *testing.T) {
 		t.Fatalf("nvr ParseResult unexpected: %+v", res)
 	}
 
-	ipcOut := `{"item":"tee","pass":true,"msg":"ok","sec":1}
-{"board":"rv1126b-ipc","stage":"pcba","sn":"IPC1234567890123","overall":"PASS","full_pass":true}
+	ipcOut := `{"item":"board","status":"PASS","seconds":1,"message":"umi-rv1126b-ipc"}
+{"item":"ddr","status":"PASS","seconds":2,"message":"1986MB ok"}
+{"item":"tf","status":"SKIP","seconds":0,"message":"skipped by FACTORY_SKIP"}
+{"item":"eth","status":"FAIL","seconds":12,"message":"eth0 no link"}
+{"board":"umi-rv1126b-ipc","overall":"FAIL","full_pass":false,"total":4,"passed":2,"failed":1,"skipped":1,"ts":"2026-12-26T08:00:00Z"}
 `
 	res = ParseResult(ipcOut)
-	if !res.FullPass || res.SN != "IPC1234567890123" || res.Status != "PASS" {
+	if res.Status != "FAIL" || res.FullPass || !res.SkippedAny || res.Time != "2026-12-26T08:00:00Z" || len(res.Items) != 4 {
 		t.Fatalf("ipc ParseResult unexpected: %+v", res)
+	}
+	if !res.Items[0].Pass || res.Items[0].Sec != 1 || res.Items[0].Msg != "umi-rv1126b-ipc" {
+		t.Fatalf("ipc pass item mismatch: %+v", res.Items[0])
+	}
+	if !res.Items[2].Skip || res.Items[2].Pass || res.Items[2].Msg != "skipped by FACTORY_SKIP" {
+		t.Fatalf("ipc skip item mismatch: %+v", res.Items[2])
+	}
+	if res.Items[3].Pass || res.Items[3].Skip || res.Items[3].Sec != 12 || res.Items[3].Msg != "eth0 no link" {
+		t.Fatalf("ipc fail item mismatch: %+v", res.Items[3])
+	}
+
+	ipcPassOut := `{"item":"tee","status":"PASS","seconds":1,"message":"ok"}
+{"board":"rv1126b-ipc","stage":"pcba","sn":"IPC1234567890123","overall":"PASS","full_pass":true}
+`
+	res = ParseResult(ipcPassOut)
+	if !res.FullPass || res.SN != "IPC1234567890123" || res.Status != "PASS" || len(res.Items) != 1 || !res.Items[0].Pass {
+		t.Fatalf("ipc pass ParseResult unexpected: %+v", res)
 	}
 
 	skippedOut := `{"item":"ddr","pass":true,"skip":true,"msg":"skipped","sec":0}

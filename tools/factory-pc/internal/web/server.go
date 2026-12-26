@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -710,28 +711,53 @@ func (s *Server) handlePKICheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	host := u.Host
-	if _, _, err := net.SplitHostPort(host); err != nil {
+	hostOnly, _, splitErr := net.SplitHostPort(host)
+	if splitErr != nil {
+		hostOnly = host
 		if u.Scheme == "http" {
 			host = net.JoinHostPort(host, "80")
 		} else {
 			host = net.JoinHostPort(host, "443")
 		}
 	}
-	start := time.Now()
-	conn, err := net.DialTimeout("tcp", host, 3*time.Second)
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":    false,
-			"host":  u.Host,
-			"error": "无法连接平台服务器",
-		})
-		return
+	network := "tcp4"
+	if ip := net.ParseIP(hostOnly); ip != nil && ip.To4() == nil {
+		network = "tcp"
 	}
-	_ = conn.Close()
+
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	var lastErr error
+	for attempt := 1; attempt <= 2; attempt++ {
+		if attempt > 1 {
+			select {
+			case <-r.Context().Done():
+				writeJSON(w, http.StatusOK, map[string]any{
+					"ok":    false,
+					"host":  u.Host,
+					"error": "平台检测已取消",
+				})
+				return
+			case <-time.After(300 * time.Millisecond):
+			}
+		}
+		start := time.Now()
+		conn, dialErr := dialer.DialContext(r.Context(), network, host)
+		if dialErr == nil {
+			_ = conn.Close()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":         true,
+				"host":       u.Host,
+				"latency_ms": time.Since(start).Milliseconds(),
+			})
+			return
+		}
+		lastErr = dialErr
+	}
+	log.Printf("pki-check: 平台连通检测失败 (%s): %v", host, lastErr)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"host":       u.Host,
-		"latency_ms": time.Since(start).Milliseconds(),
+		"ok":    false,
+		"host":  u.Host,
+		"error": fmt.Sprintf("无法连接平台服务器: %v", lastErr),
 	})
 }
 
