@@ -1,0 +1,29 @@
+#!/bin/bash
+# 视频编解码外部薄插件：
+# - 默认（PCBA）：MPP 720p H.264 硬编 60 帧测试码流并硬解回环校验；
+# - --aging-round（老化单轮）：MPP 1080p H.264 硬编 300 帧满载压测。
+# mpp_log_level=2：避免 MPP 默认逐帧写 syslog 冲满 journal。
+set -euo pipefail
+
+mode="pcba"
+if [ "${1:-}" = "--aging-round" ]; then
+	mode="aging"
+fi
+
+f=$(mktemp /tmp/factory-ctl-venc.XXXXXX.h264) || { echo "mktemp failed"; exit 1; }
+trap 'rm -f "$f"' EXIT
+export mpp_log_level=2
+
+if [ "$mode" = "aging" ]; then
+	mpi_enc_test -w 1920 -h 1080 -t 7 -n 300 -o "$f" >&2 || { echo "hw aging encode failed"; exit 1; }
+	sz=$(stat -c %s "$f" 2>/dev/null || echo 0)
+	[ "$sz" -gt 10240 ] || { echo "aging encoded stream too small (${sz}B)"; exit 1; }
+	echo "1080p H.264 aging encode ${sz}B ok"
+	exit 0
+fi
+
+mpi_enc_test -w 1280 -h 720 -t 7 -n 60 -o "$f" >&2 || { echo "hw encode failed"; exit 1; }
+sz=$(stat -c %s "$f" 2>/dev/null || echo 0)
+[ "$sz" -gt 10240 ] || { echo "encoded stream too small (${sz}B)"; exit 1; }
+mpi_dec_test -t 7 -i "$f" >&2 || { echo "hw decode failed"; exit 1; }
+echo "720p H.264 encode ${sz}B, decode ok"

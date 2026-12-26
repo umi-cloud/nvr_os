@@ -86,11 +86,16 @@ sudo rm -rf $TARGET_ROOTFS_DIR/etc/NetworkManager
 # 只内置 nvr-edge 一个组件,sidecar/ffmpeg/ffprobe/go2rtc 与引擎 .so、模型均远程下发
 if [ -x overlay-nvr/usr/local/lib/nvr/nvr-edge ]; then
 	sudo cp -rpf overlay-nvr/* $TARGET_ROOTFS_DIR/
-	# 若宿主机已预先通过 tools/factory-pc/build.sh 编译出静态 arm64 factory-agent,一并装入镜像(二进制不入 git)
-	if [ -f ../tools/factory-pc/dist/factory-agent ]; then
-		sudo install -m 755 -o root -g root ../tools/factory-pc/dist/factory-agent \
+	# 若宿主机已预先通过 tools/factory-pc/build.sh 编译出静态 arm64 factory-agent,一并装入镜像并建 multi-call 软链(二进制不入 git)
+	FACTORY_AGENT_BIN="${FACTORY_PC_DIST_DIR:-../tools/factory-pc/dist}/factory-agent"
+	if [ -f "$FACTORY_AGENT_BIN" ]; then
+		sudo install -m 755 -o root -g root "$FACTORY_AGENT_BIN" \
 			$TARGET_ROOTFS_DIR/usr/local/sbin/factory-agent
-		echo -e "\033[36m factory-agent(linux/arm64) 已装入 /usr/local/sbin/factory-agent \033[0m"
+		sudo ln -sfn factory-agent $TARGET_ROOTFS_DIR/usr/local/sbin/factory-ctl
+		sudo ln -sfn factory-agent $TARGET_ROOTFS_DIR/usr/local/sbin/provision
+		echo -e "\033[36m factory-agent(linux/arm64) 已装入 /usr/local/sbin/factory-agent 并建 factory-ctl/provision 软链 \033[0m"
+	else
+		echo -e "\033[33m 未找到 $FACTORY_AGENT_BIN,请先运行 tools/factory-pc/build.sh 编入统一产测二进制 \033[0m"
 	fi
 	# cp -p 连属主一起保留,装进镜像就成了构建机的 UID 1000(builder/song)。
 	# 设备上 1000 可能是别的用户甚至不存在,系统文件必须归 root。
@@ -101,8 +106,8 @@ if [ -x overlay-nvr/usr/local/lib/nvr/nvr-edge ]; then
 		$TARGET_ROOTFS_DIR/etc/udev $TARGET_ROOTFS_DIR/etc/dbus-1 $TARGET_ROOTFS_DIR/etc/rauc
 	# cp -p 原样保留权限,源文件漏了可执行位就会装出一个 203/EXEC 起不来的服务
 	# (vsync 启动脚本踩过:真机手动 chmod 过,恰好掩盖了镜像里的 644)
-	for f in $TARGET_ROOTFS_DIR/usr/local/bin/* $TARGET_ROOTFS_DIR/usr/local/sbin/*; do
-		[ -f "$f" ] && [ ! -x "$f" ] && {
+	for f in $TARGET_ROOTFS_DIR/usr/local/bin/* $TARGET_ROOTFS_DIR/usr/local/sbin/* $TARGET_ROOTFS_DIR/usr/local/lib/factory-ctl/plugins/*; do
+		[ -f "$f" ] && [ ! -L "$f" ] && [ ! -x "$f" ] && {
 			echo -e "\033[33m 补可执行位: ${f#$TARGET_ROOTFS_DIR} \033[0m"
 			sudo chmod 755 "$f"
 		}
@@ -162,7 +167,7 @@ if [ -n "$CROSS_GCC" ] && [ -f $NPU_MODEL ]; then
 else
 	echo -e "\033[31m 未找到交叉编译器或 external/rknpu2,产测 npu 项将判失败 \033[0m"
 fi
-# RV1126B 板的 NPU 模型(rknn 模型不跨平台,common.sh 按板型选文件)。rknpu2 示例树里没有
+# RV1126B 板的 NPU 模型(rknn 模型不跨平台,/etc/nvr/factory-board.yaml 按板型指定路径)。rknpu2 示例树里没有
 # RV1126B 目录,文件取自 /data/backup/sdk-inspect/rknpu2x/usr/share/model/RV1126B/,手工放到这里
 NPU_MODEL_RV1126B=$RKNPU2/examples/rknn_mobilenet_demo/model/RV1126B/mobilenet_v1.rknn
 if [ -f $NPU_MODEL_RV1126B ]; then
@@ -173,7 +178,7 @@ else
 fi
 
 # 串口 getty:Rockchip overlay 的 serial-getty@.service 写死 --autologin root,串口敲回车
-# 直接进 root shell、连密码都不要。去掉它,串口按 root/root 登录(CLAUDE.md 记的兜底方式)。
+# 直接进 root shell、连密码都不要。去掉它,配合下方构建期 passwd -l root 封闭无密钥串口登录。
 sudo sed -i 's/ --autologin root//' $TARGET_ROOTFS_DIR/usr/lib/systemd/system/serial-getty@.service
 
 # ssh root 密钥登录:公钥来自 debian/authorized_keys(公钥入库是安全的,私钥永远不入)
@@ -435,15 +440,14 @@ ldconfig
 # 时钟:SATA 板有 HYM8563 RTC(内核 hctosys 开机恢复,timesyncd NTP 校准并回写);
 # 无 SATA 板(v1.0)无 RTC,靠 timesyncd clock file(每分钟落盘)恢复,已不用 fake-hwclock
 
-# 开发期账号: root/root。密码保留给串口 console —— 密钥丢失时的唯一后路,
-# 且 ssh 已禁密码认证,密码弱不构成远程风险
-echo root:root | chpasswd
-
-# ssh 策略写成 drop-in:sshd_config 第 12 行的 Include 在主文件设置之前,
-# 先出现的配置生效,drop-in 因此权威,且回滚只需删这一个文件
+# 账号与 SSH 安全基线:
+# - 有 /root/.ssh/authorized_keys（所有量产与标准镜像）：构建期直接 passwd -l root 锁定口令（/etc/shadow 为 !），
+#   并写入 10-key-only.conf 强制仅公钥登录；factory-ctl finish 只读核验该状态，兼容未来只读 rootfs。
+# - 仅当无 authorized_keys 时才给出开发回退（root/root + SSH 密码登录），此类镜像不可通过出货安全门禁。
 if [ -s /root/.ssh/authorized_keys ]; then
+	passwd -l root
 	cat > /etc/ssh/sshd_config.d/10-key-only.conf <<'SSHD'
-# 仅密钥登录。密码认证关闭后,root 密码只对串口 console 有效。
+# 仅密钥登录；root 密码已在构建期通过 passwd -l root 锁定。
 PermitRootLogin prohibit-password
 PubkeyAuthentication yes
 PasswordAuthentication no
@@ -452,7 +456,8 @@ SSHD
 	# 主文件里那行显式的 yes 会让人误判实际策略,一并对齐
 	sed -i 's/#\?PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config
 else
-	echo "无 authorized_keys:保持密码登录,避免造出登不上的机器"
+	echo "警告: 无 authorized_keys,开发回退设置 root/root 并保持 SSH 密码登录(不满足出货安全门禁)"
+	echo root:root | chpasswd
 	sed -i 's/#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
 fi
 
@@ -518,9 +523,7 @@ if [ -f /lib/systemd/system/factory-agent.service ]; then
 	systemctl enable factory-agent.service
 fi
 
-# 串口控制台:内核 cmdline 是 console=tty1 console=ttyFIQ0,但 Debian 只自动启用
-# getty@tty1(要接 HDMI+键盘)。不显式开这个,串口就只有单向打印、敲回车没反应,
-# 而 ssh 又只认密钥 —— 密钥一丢就只能重烧,所谓"串口 root/root 兜底"根本不存在。
+# 串口控制台:内核 cmdline 是 console=tty1 console=ttyFIQ0,启用串口登录服务(量产镜像已锁定 root 密码,仅观察启动日志;无密钥开发镜像可用开发回退密码登录)。
 # ttyFIQ0 由 Rockchip FIQ debugger 提供(CONFIG_FIQ_DEBUGGER_CONSOLE_DEFAULT_ENABLE=y)。
 systemctl enable serial-getty@ttyFIQ0.service
 
@@ -623,6 +626,14 @@ if [ -n "$BOARD_ID" ]; then
 	sudo mkdir -p $TARGET_ROOTFS_DIR/etc/nvr $TARGET_ROOTFS_DIR/etc/rauc
 	printf '%s\n' "$BOARD_ID" | sudo tee $TARGET_ROOTFS_DIR/etc/nvr/board > /dev/null
 	sudo chmod 644 $TARGET_ROOTFS_DIR/etc/nvr/board
+	if [ -f "$TARGET_ROOTFS_DIR/etc/nvr/factory-board-${BOARD_ID}.yaml" ]; then
+		sudo install -m 644 -o root -g root \
+			"$TARGET_ROOTFS_DIR/etc/nvr/factory-board-${BOARD_ID}.yaml" \
+			"$TARGET_ROOTFS_DIR/etc/nvr/factory-board.yaml"
+		echo -e "\033[36m 已装配产测板型配置: /etc/nvr/factory-board.yaml (<- factory-board-${BOARD_ID}.yaml) \033[0m"
+	else
+		echo -e "\033[33m 警告: 未找到 factory-board-${BOARD_ID}.yaml,板端产测 boot 将按 unknown 红灯阻断 \033[0m"
+	fi
 	sudo sed -i '/^UMI_BOARD=/d; /^BOARD=/d' $TARGET_ROOTFS_DIR/etc/os-release
 	printf 'BOARD="%s"\n' "$BOARD_ID" | sudo tee -a $TARGET_ROOTFS_DIR/etc/os-release > /dev/null
 	if [ -f $TARGET_ROOTFS_DIR/etc/rauc/system.conf.in ]; then

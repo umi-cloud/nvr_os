@@ -1,10 +1,10 @@
 [Unit]
 Description=NVR factory stage check
-# 读厂商区阶段标记,产测期间创建 /run/factory-ctl/active,
-# getty@tty1/nvr/vsync 的 drop-in 据此不启动(见 /usr/local/sbin/factory-ctl 文件头)
+# 读厂商区阶段标记,产测期间创建 /run/factory-ctl/active 与 /run/factory-ctl/agent-enabled,
+# nvr/vsync/led-watch/systemd-timesyncd/getty@tty1 的 drop-in 据此不启动
 DefaultDependencies=no
-After=local-fs.target
-Before=sysinit.target getty@tty1.service nvr.service vsync.service factory-ctl.service factory-agent.service
+After=local-fs.target userdata.mount vcache.mount
+Before=sysinit.target nvr.service vsync.service led-watch.service systemd-timesyncd.service getty@tty1.service factory-ctl.service factory-agent.service
 
 [Service]
 Type=oneshot
