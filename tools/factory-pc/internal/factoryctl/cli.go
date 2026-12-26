@@ -10,36 +10,11 @@ import (
 	"syscall"
 )
 
-// RunCLI 作为 multi-call `factory-ctl` 入口执行全部产测子命令并返回约定退出码。
+// RunCLI 作为统一单二进制 `factory-ctl` 入口执行全部产测子命令并返回约定退出码。
 func RunCLI(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return runCLIWithPaths(ctx, DefaultPaths(), args)
-}
-
-// RunProvisionCLI 作为 multi-call `provision` 软链入口，等价于 `factory-ctl provision`（兼容 `provision show`）。
-func RunProvisionCLI(args []string) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	paths := DefaultPaths()
-	if len(args) == 1 && args[0] == "show" {
-		ctrl, _ := NewController(paths)
-		info, err := ctrl.GetStage(ctx)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err.Error())
-			return ExitCode(err)
-		}
-		fmt.Printf("SN : %s\n", info.SN)
-		if info.MAC1 != "" {
-			if info.MAC2 != "" {
-				fmt.Printf("MAC: %s  %s\n", info.MAC1, info.MAC2)
-			} else {
-				fmt.Printf("MAC: %s\n", info.MAC1)
-			}
-		}
-		return ExitOK
-	}
-	return runCLIWithPaths(ctx, paths, append([]string{"provision"}, args...))
 }
 
 func runCLIWithPaths(ctx context.Context, paths Paths, args []string) int {
@@ -313,6 +288,7 @@ func emptyPlaceholder(s string) string {
 
 func printUsage() {
 	fmt.Fprintln(os.Stderr, `usage: factory-ctl <command>
+  agent [--listen :18080] [--version]
   boot | auto
   test [item...]
   result
@@ -323,7 +299,7 @@ func printUsage() {
   aging
   qc [--no-finish]
   finish [--poweroff|--reboot|--no-poweroff]
-  status | profile
+  status | profile | version
   stage [get | set <pcba|pcba-pass|aging-pass|shipped>]
   led <off|busy|finish_wait|aging|pass|fail>`)
 }

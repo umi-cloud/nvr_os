@@ -272,8 +272,14 @@ func (c *Controller) verifySSHKeyOnly() error {
 			return fmt.Errorf("security gate failed: missing %s: %w", dropbearInit, derr)
 		}
 		hasS, hasG := parseDropbearFlags(string(initRaw))
+		// Buildroot/SysVinit 常见将参数外置至 /etc/default/dropbear（如 DROPBEAR_ARGS="-s -g -R"），存在时联合解析
+		if defRaw, err := os.ReadFile(c.Paths.InRoot("/etc/default/dropbear")); err == nil {
+			defS, defG := parseDropbearFlags(string(defRaw))
+			hasS = hasS || defS
+			hasG = hasG || defG
+		}
 		if !hasS || !hasG {
-			return fmt.Errorf("security gate failed: %s must enable dropbear with both -s and -g (got -s=%v -g=%v)", dropbearInit, hasS, hasG)
+			return fmt.Errorf("security gate failed: %s (and /etc/default/dropbear) must enable dropbear with both -s and -g (got -s=%v -g=%v)", dropbearInit, hasS, hasG)
 		}
 	}
 	return nil
@@ -556,8 +562,38 @@ func (c *Controller) markBootSlotGood(ctx context.Context) error {
 	return nil
 }
 
+func cmdlineTokens(raw []byte) []string {
+	parts := strings.Split(string(raw), "\x00")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func cmdlineMatchesFactorySubcmd(raw []byte, binBase, subcmd string) bool {
+	toks := cmdlineTokens(raw)
+	if len(toks) == 0 {
+		return false
+	}
+	if filepath.Base(toks[0]) != binBase {
+		return false
+	}
+	if subcmd == "" {
+		return true
+	}
+	for _, arg := range toks[1:] {
+		if arg == subcmd {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Controller) stopFactoryChildProcesses() {
-	stopByPIDFile := func(pidFile string, expectSubstr string) {
+	stopByPIDFile := func(pidFile string, match func([]byte) bool) {
 		raw, err := os.ReadFile(pidFile)
 		if err != nil {
 			return
@@ -568,11 +604,7 @@ func (c *Controller) stopFactoryChildProcesses() {
 			return
 		}
 		cmdline, cerr := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-		if cerr != nil {
-			return
-		}
-		cmdStr := strings.ReplaceAll(string(cmdline), "\x00", " ")
-		if !strings.Contains(cmdStr, expectSubstr) {
+		if cerr != nil || !match(cmdline) {
 			return
 		}
 		_ = killProcess(pid, syscall.SIGTERM)
@@ -585,8 +617,12 @@ func (c *Controller) stopFactoryChildProcesses() {
 		}
 		_ = killProcess(pid, syscall.SIGKILL)
 	}
-	stopByPIDFile(c.Paths.QCScreenPIDFile(), "factory-qc")
-	stopByPIDFile(c.Paths.AutoPIDFile(), "factory-ctl")
+	stopByPIDFile(c.Paths.QCScreenPIDFile(), func(raw []byte) bool {
+		return cmdlineMatchesFactorySubcmd(raw, "factory-qc", "")
+	})
+	stopByPIDFile(c.Paths.AutoPIDFile(), func(raw []byte) bool {
+		return cmdlineMatchesFactorySubcmd(raw, "factory-ctl", "auto")
+	})
 }
 
 func (c *Controller) stopAgentProcess(ctx context.Context) {
@@ -608,7 +644,7 @@ func (c *Controller) stopAgentProcess(ctx context.Context) {
 		return
 	}
 	cmdline, cerr := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-	if cerr == nil && strings.Contains(strings.ReplaceAll(string(cmdline), "\x00", " "), "factory-agent") {
+	if cerr == nil && cmdlineMatchesFactorySubcmd(cmdline, "factory-ctl", "agent") {
 		_ = killProcess(pid, syscall.SIGTERM)
 	}
 }
@@ -661,9 +697,7 @@ func (c *Controller) validateCleanPreserveDisjoint() error {
 		"/userdata/nvr/secrets/pki",
 		"/root/.ssh/authorized_keys",
 		"/etc/nvr/board",
-		"/usr/local/sbin/factory-agent",
 		"/usr/local/sbin/factory-ctl",
-		"/usr/local/sbin/provision",
 		"/etc/nvr/factory-board.yaml",
 		"/etc/shadow",
 		"/vcache/lost+found",

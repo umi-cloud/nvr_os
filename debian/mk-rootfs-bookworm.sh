@@ -86,16 +86,16 @@ sudo rm -rf $TARGET_ROOTFS_DIR/etc/NetworkManager
 # 只内置 nvr-edge 一个组件,sidecar/ffmpeg/ffprobe/go2rtc 与引擎 .so、模型均远程下发
 if [ -x overlay-nvr/usr/local/lib/nvr/nvr-edge ]; then
 	sudo cp -rpf overlay-nvr/* $TARGET_ROOTFS_DIR/
-	# 若宿主机已预先通过 tools/factory-pc/build.sh 编译出静态 arm64 factory-agent,一并装入镜像并建 multi-call 软链(二进制不入 git)
-	FACTORY_AGENT_BIN="${FACTORY_PC_DIST_DIR:-../tools/factory-pc/dist}/factory-agent"
-	if [ -f "$FACTORY_AGENT_BIN" ]; then
-		sudo install -m 755 -o root -g root "$FACTORY_AGENT_BIN" \
-			$TARGET_ROOTFS_DIR/usr/local/sbin/factory-agent
-		sudo ln -sfn factory-agent $TARGET_ROOTFS_DIR/usr/local/sbin/factory-ctl
-		sudo ln -sfn factory-agent $TARGET_ROOTFS_DIR/usr/local/sbin/provision
-		echo -e "\033[36m factory-agent(linux/arm64) 已装入 /usr/local/sbin/factory-agent 并建 factory-ctl/provision 软链 \033[0m"
+	# 若宿主机已预先通过 tools/factory-pc/build.sh 编译出静态 arm64 factory-ctl,装入镜像(单一可执行文件,不建软链,二进制不入 git)
+	FACTORY_CTL_BIN="${FACTORY_PC_DIST_DIR:-../tools/factory-pc/dist}/factory-ctl"
+	if [ -f "$FACTORY_CTL_BIN" ]; then
+		sudo rm -f $TARGET_ROOTFS_DIR/usr/local/sbin/factory-agent \
+			$TARGET_ROOTFS_DIR/usr/local/sbin/provision
+		sudo install -m 755 -o root -g root "$FACTORY_CTL_BIN" \
+			$TARGET_ROOTFS_DIR/usr/local/sbin/factory-ctl
+		echo -e "\033[36m factory-ctl(linux/arm64) 已装入 /usr/local/sbin/factory-ctl \033[0m"
 	else
-		echo -e "\033[31m 错误: 未找到 $FACTORY_AGENT_BIN,中止构建;请先运行 tools/factory-pc/build.sh 编入统一产测二进制 \033[0m" >&2
+		echo -e "\033[31m 错误: 未找到 $FACTORY_CTL_BIN,中止构建;请先运行 tools/factory-pc/build.sh 编入统一产测二进制 \033[0m" >&2
 		exit 1
 	fi
 	# cp -p 连属主一起保留,装进镜像就成了构建机的 UID 1000(builder/song)。

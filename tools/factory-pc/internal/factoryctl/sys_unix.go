@@ -73,8 +73,11 @@ func RunCommandWithPgid(ctx context.Context, name string, args ...string) (strin
 	case <-done:
 		return outBuf.String(), errBuf.String(), waitErr
 	case <-ctx.Done():
-		TerminateProcessGroup(cmd.Process.Pid, 5*time.Second, done)
-		return outBuf.String(), errBuf.String(), ctx.Err()
+		if TerminateProcessGroup(cmd.Process.Pid, 5*time.Second, done) {
+			return outBuf.String(), errBuf.String(), ctx.Err()
+		}
+		// 极端 D-state 僵死导致 cmd.Wait() 仍未退出时，禁止触碰 outBuf/errBuf 防止数据竞态
+		return "", "", ctx.Err()
 	}
 }
 
@@ -94,10 +97,10 @@ func ConfigureProcessGroup(cmd *exec.Cmd) {
 	}
 }
 
-// TerminateProcessGroup 按 SIGTERM -> grace -> SIGKILL 顺序强杀整个进程组。
-func TerminateProcessGroup(pid int, grace time.Duration, done <-chan struct{}) {
+// TerminateProcessGroup 按 SIGTERM -> grace -> SIGKILL 顺序强杀整个进程组，返回进程是否已完全退出回收。
+func TerminateProcessGroup(pid int, grace time.Duration, done <-chan struct{}) bool {
 	if pid <= 0 {
-		return
+		return true
 	}
 	_ = syscall.Kill(-pid, syscall.SIGTERM)
 	if grace <= 0 {
@@ -107,14 +110,17 @@ func TerminateProcessGroup(pid int, grace time.Duration, done <-chan struct{}) {
 	defer timer.Stop()
 	select {
 	case <-done:
-		return
+		return true
 	case <-timer.C:
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
-		if done != nil {
-			select {
-			case <-done:
-			case <-time.After(2 * time.Second):
-			}
+		if done == nil {
+			return false
+		}
+		select {
+		case <-done:
+			return true
+		case <-time.After(2 * time.Second):
+			return false
 		}
 	}
 }

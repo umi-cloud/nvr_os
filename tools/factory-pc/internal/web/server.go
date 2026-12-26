@@ -220,7 +220,7 @@ func (s *Server) pollWithOptions(ctx context.Context, forceFullScan bool) {
 	scanCIDRs := s.collectScanCIDRs()
 
 	now := time.Now()
-	needFullNow := forceFullScan || lastSlow.IsZero() || len(fastTargets) == 0
+	needFullNow := forceFullScan || lastSlow.IsZero() || (len(knownIPs) == 0 && len(fastTargets) == 0)
 
 	var statuses map[string]proto.StatusResponse
 	if needFullNow {
@@ -238,7 +238,9 @@ func (s *Server) pollWithOptions(ctx context.Context, forceFullScan bool) {
 		s.lastSlowScan = now
 		s.mu.Unlock()
 	} else {
-		statuses = agentclient.ProbeStatusesDirect(pollCtx, fastTargets, s.Cfg.AgentPort, s.Cfg.FactoryKey)
+		if len(fastTargets) > 0 {
+			statuses = agentclient.ProbeStatusesDirect(pollCtx, fastTargets, s.Cfg.AgentPort, s.Cfg.FactoryKey)
+		}
 		// 到达 20s 周期时后台异步触发慢扫描合并新上线主板，不阻塞当前 2s 快轮询
 		if len(scanCIDRs) > 0 && now.Sub(lastSlow) >= s.effectiveSlowScanInterval() {
 			s.triggerAsyncSlowScan(ctx, scanCIDRs)

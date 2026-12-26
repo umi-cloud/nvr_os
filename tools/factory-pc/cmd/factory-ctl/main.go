@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,30 +23,37 @@ import (
 )
 
 func main() {
-	// Multi-call 分发：单一静态 ARM64 二进制通过软链名提供 factory-ctl / provision / factory-agent
-	switch filepath.Base(os.Args[0]) {
-	case "factory-ctl":
-		os.Exit(factoryctl.RunCLI(os.Args[1:]))
-	case "provision":
-		os.Exit(factoryctl.RunProvisionCLI(os.Args[1:]))
+	if len(os.Args) >= 2 {
+		switch os.Args[1] {
+		case "agent":
+			runAgentCLI(os.Args[2:])
+			return
+		case "version", "--version", "-version":
+			fmt.Printf("factory-ctl %s\n", buildinfo.Full())
+			return
+		}
 	}
+	os.Exit(factoryctl.RunCLI(os.Args[1:]))
+}
 
+func runAgentCLI(args []string) {
+	fs := flag.NewFlagSet("agent", flag.ExitOnError)
 	defaultPort := fmt.Sprintf("%d", proto.DefaultAgentPort)
 	if envPort := strings.TrimSpace(os.Getenv("FACTORY_AGENT_PORT")); envPort != "" {
 		defaultPort = envPort
 	}
-	listen := flag.String("listen", ":"+defaultPort, "监听地址（默认 :18080）")
-	showVersion := flag.Bool("version", false, "打印版本号并退出")
-	flag.Parse()
+	listen := fs.String("listen", ":"+defaultPort, "监听地址（默认 :18080）")
+	showVersion := fs.Bool("version", false, "打印版本号并退出")
+	_ = fs.Parse(args)
 
 	if *showVersion {
-		fmt.Printf("factory-agent %s\n", buildinfo.Full())
+		fmt.Printf("factory-ctl agent %s\n", buildinfo.Full())
 		return
 	}
 
 	ctrl, cfgErr := factoryctl.NewController(factoryctl.DefaultPaths())
 	if cfgErr != nil {
-		log.Fatalf("加载板级产测配置失败，拒绝启动 factory-agent: %v", cfgErr)
+		log.Fatalf("加载板级产测配置失败，拒绝启动 factory-ctl agent: %v", cfgErr)
 	}
 
 	factoryKey := strings.TrimSpace(os.Getenv("FACTORY_AGENT_KEY"))
@@ -71,7 +77,7 @@ func main() {
 		},
 	})
 	if err != nil {
-		log.Fatalf("初始化 factory-agent 失败: %v", err)
+		log.Fatalf("初始化 factory-ctl agent 失败: %v", err)
 	}
 
 	// 启动硬锁：shipped 或“空 stage + 非空 SN”老开发板立即退出，绝不监听端口
@@ -87,7 +93,7 @@ func main() {
 		log.Fatalf("监听 %s 失败: %v", *listen, err)
 	}
 
-	log.Printf("factory-agent %s 启动监听 %s（board=%s, stage=%s, nonce=%s, key=%v）",
+	log.Printf("factory-ctl agent %s 启动监听 %s（board=%s, stage=%s, nonce=%s, key=%v）",
 		buildinfo.Full(), *listen, ctrl.Cfg.Board, stage, srv.BootNonce()[:8]+"...", factoryKey != "")
 
 	execPower := func(action string) error {

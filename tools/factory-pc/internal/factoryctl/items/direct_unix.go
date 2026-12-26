@@ -19,10 +19,10 @@ import (
 
 const pgidKillGrace = 5 * time.Second
 
-// terminatePgid 按 SIGTERM -> grace -> SIGKILL 回收整个进程组（彻底避免孙进程泄漏）。
-func terminatePgid(pid int, grace time.Duration, waitCh <-chan error) error {
+// terminatePgid 按 SIGTERM -> grace -> SIGKILL 回收整个进程组（彻底避免孙进程泄漏），返回是否已回收完毕。
+func terminatePgid(pid int, grace time.Duration, done <-chan struct{}) bool {
 	if pid <= 0 {
-		return nil
+		return true
 	}
 	_ = syscall.Kill(-pid, syscall.SIGTERM)
 	if grace <= 0 {
@@ -31,15 +31,15 @@ func terminatePgid(pid int, grace time.Duration, waitCh <-chan error) error {
 	timer := time.NewTimer(grace)
 	defer timer.Stop()
 	select {
-	case err := <-waitCh:
-		return err
+	case <-done:
+		return true
 	case <-timer.C:
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 		select {
-		case err := <-waitCh:
-			return err
+		case <-done:
+			return true
 		case <-time.After(2 * time.Second):
-			return errors.New("process group did not exit after SIGKILL")
+			return false
 		}
 	}
 }
@@ -63,17 +63,22 @@ func runCmdWithPgidOpts(ctx context.Context, extraEnv []string, stdin string, ha
 		return "", "", err
 	}
 
-	waitCh := make(chan error, 1)
+	done := make(chan struct{})
+	var waitErr error
 	go func() {
-		waitCh <- cmd.Wait()
+		waitErr = cmd.Wait()
+		close(done)
 	}()
 
 	select {
-	case err := <-waitCh:
-		return outBuf.String(), errBuf.String(), err
+	case <-done:
+		return outBuf.String(), errBuf.String(), waitErr
 	case <-ctx.Done():
-		_ = terminatePgid(cmd.Process.Pid, pgidKillGrace, waitCh)
-		return outBuf.String(), errBuf.String(), ctx.Err()
+		if terminatePgid(cmd.Process.Pid, pgidKillGrace, done) {
+			return outBuf.String(), errBuf.String(), ctx.Err()
+		}
+		// 极端 D-state 僵死导致 cmd.Wait() 未返回时，不读 outBuf/errBuf 防止竞态
+		return "", "", ctx.Err()
 	}
 }
 

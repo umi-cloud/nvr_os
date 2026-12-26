@@ -859,6 +859,28 @@ func TestFinishIPCSecurityGateChecksDropbearFlags(t *testing.T) {
 	if err := ctrl.Finish(context.Background(), FinishOptions{Action: "none", SkipAgentStop: true}); err == nil || !strings.Contains(err.Error(), "dropbear") {
 		t.Fatalf("finish must reject S50dropbear missing -g, got: %v", err)
 	}
+
+	// R2 P2-3：S50dropbear 引用 /etc/default/dropbear 中的 DROPBEAR_ARGS="-s -g -R" 时联合校验应通过
+	_ = os.WriteFile(filepath.Join(paths.RootDir, "etc", "init.d", "S50dropbear"), []byte("#!/bin/sh\n[ -r /etc/default/dropbear ] && . /etc/default/dropbear\n/usr/sbin/dropbear $DROPBEAR_ARGS\n"), 0o755)
+	_ = os.MkdirAll(filepath.Join(paths.RootDir, "etc", "default"), 0o755)
+	_ = os.WriteFile(filepath.Join(paths.RootDir, "etc", "default", "dropbear"), []byte("DROPBEAR_ARGS=\"-s -g -R\"\n"), 0o644)
+	if err := ctrl.verifySSHKeyOnly(); err != nil {
+		t.Fatalf("verifySSHKeyOnly must accept /etc/default/dropbear DROPBEAR_ARGS=\"-s -g -R\", got: %v", err)
+	}
+
+	// 单二进制 cmdline 精准识别校验：factory-ctl agent 与 factory-ctl auto 互不误判
+	if !cmdlineMatchesFactorySubcmd([]byte("/usr/local/sbin/factory-ctl\x00agent\x00--listen\x00:18080\x00"), "factory-ctl", "agent") {
+		t.Fatal("expected factory-ctl agent cmdline to match")
+	}
+	if cmdlineMatchesFactorySubcmd([]byte("/usr/local/sbin/factory-ctl\x00agent\x00"), "factory-ctl", "auto") {
+		t.Fatal("factory-ctl agent must NOT match auto")
+	}
+	if !cmdlineMatchesFactorySubcmd([]byte("/usr/local/sbin/factory-ctl\x00auto\x00"), "factory-ctl", "auto") {
+		t.Fatal("expected factory-ctl auto cmdline to match")
+	}
+	if cmdlineMatchesFactorySubcmd([]byte("/bin/sh\x00-c\x00factory-ctl agent\x00"), "factory-ctl", "agent") {
+		t.Fatal("unrelated shell wrapper must NOT match factory-ctl agent")
+	}
 }
 
 func TestFinishRejectsCleanPreserveOverlap(t *testing.T) {
