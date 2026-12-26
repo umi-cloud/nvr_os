@@ -173,14 +173,16 @@ type FinishResponse struct {
 	Action string `json:"action"`
 }
 
-// QCRunRequest 对应 POST /api/v1/qc/run。
+// QCRunRequest 对应 POST /api/v1/qc/run（对齐 factory-test-pc-v3.md §1.2）。
 type QCRunRequest struct {
-	BootNonce string `json:"boot_nonce"`
+	BootNonce     string `json:"boot_nonce"`
+	ExpectedStage string `json:"expected_stage"`
 }
 
 // QCRunResponse 对应 POST /api/v1/qc/run 响应。
 type QCRunResponse struct {
 	OK      bool   `json:"ok"`
-	Started bool   `json:"started"`
+	State   string `json:"state"`             // "running"
+	Started bool   `json:"started,omitempty"` // 兼容字段
 	Message string `json:"message,omitempty"`
 }

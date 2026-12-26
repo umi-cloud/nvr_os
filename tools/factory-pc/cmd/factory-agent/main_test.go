@@ -1,11 +1,16 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestRunPowerActionSystemctlAndFallback(t *testing.T) {
@@ -112,4 +117,78 @@ func TestReadFactoryConfKey(t *testing.T) {
 			t.Errorf("readFactoryConfKey(%q) = %q, want %q", k, got, want)
 		}
 	}
+}
+
+func TestRunAgentServerWaitsForPowerActionBeforeExit(t *testing.T) {
+	t.Run("executes poweroff before Serve returns even if SIGTERM races", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
+		finishCh := make(chan string, 1)
+
+		var powerCalled atomic.Value
+		powerStarted := make(chan struct{})
+		execPower := func(action string) error {
+			close(powerStarted)
+			time.Sleep(25 * time.Millisecond)
+			powerCalled.Store(action)
+			return nil
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- runAgentServer(ctx, stop, ln, http.NotFoundHandler(), finishCh, 10*time.Millisecond, 25*time.Millisecond, execPower)
+		}()
+
+		finishCh <- "poweroff"
+		// 模拟关机前窗口突然收到 SIGTERM（ctx 取消），也不得抢退吞掉 poweroff
+		time.Sleep(15 * time.Millisecond)
+		stop()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("runAgentServer returned error: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("runAgentServer did not exit in time")
+		}
+		if got, _ := powerCalled.Load().(string); got != "poweroff" {
+			t.Fatalf("expected poweroff to complete before runAgentServer exit, got %q", got)
+		}
+	})
+
+	t.Run("signal shutdown exits cleanly without invoking power action", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, stop := context.WithCancel(context.Background())
+		finishCh := make(chan string, 1)
+		var powerCount atomic.Int32
+
+		done := make(chan error, 1)
+		go func() {
+			done <- runAgentServer(ctx, stop, ln, http.NotFoundHandler(), finishCh, 10*time.Millisecond, 10*time.Millisecond, func(string) error {
+				powerCount.Add(1)
+				return nil
+			})
+		}()
+
+		stop()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("runAgentServer returned error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("runAgentServer did not exit on signal")
+		}
+		if powerCount.Load() != 0 {
+			t.Fatalf("expected 0 power calls on normal signal shutdown, got %d", powerCount.Load())
+		}
+	})
 }

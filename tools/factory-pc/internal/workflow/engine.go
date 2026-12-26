@@ -425,7 +425,8 @@ func (e *Engine) RunQC(ctx context.Context, snap BoardSnapshot) (proto.QCRunResp
 		return proto.QCRunResponse{}, fmt.Errorf("当前阶段为 %s，整机快检仅允许在 aging-pass 执行", stageLabel(snap.Stage))
 	}
 	return e.Agent.RunQC(ctx, snap.IP, proto.QCRunRequest{
-		BootNonce: snap.BootNonce,
+		BootNonce:     snap.BootNonce,
+		ExpectedStage: "aging-pass",
 	})
 }
 

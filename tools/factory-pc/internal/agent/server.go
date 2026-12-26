@@ -64,6 +64,7 @@ type Options struct {
 	Exec           Executor
 	ReadFile       func(path string) ([]byte, error)
 	PCAttachedFile string // 非空时在收到 /api/v1/status 后创建/刷新标记，通知 factory-ctl finish/qc 交由 PC 放行
+	QCReportFile   string // 非空时供 /api/v1/qc/run 超时/异常退出兜底覆写 qc.json（避免永久滞留 running）
 	Now            func() time.Time
 	WriteTimeout   time.Duration       // 写接口独立超时（默认 60s，脱离 HTTP 请求上下文）
 	OnFinish       func(action string) // 写完 HTTP 200 响应后异步触发退出与关机/重启
@@ -80,12 +81,14 @@ type Server struct {
 	writeTimeout   time.Duration
 	onFinish       func(action string)
 	pcAttachedFile string
+	qcReportFile   string
 	pcAttachedMu   sync.Mutex
 
-	opMu sync.Mutex // 串行化写号/发证/收尾等写操作
+	opMu sync.Mutex // 串行化写号/发证/收尾等写操作（锁序严格 opMu -> qcMu）
 
-	qcMu      sync.Mutex // 防止 POST /api/v1/qc/run 并发重入
+	qcMu      sync.Mutex // 防止 POST /api/v1/qc/run 与 POST /api/v1/finish 双向并发竞态
 	qcRunning bool
+	finishing bool
 	qcWG      sync.WaitGroup
 
 	certCacheMu       sync.Mutex // 缓存 cert-verify 成功结果，避免老化满载期每 2s fork nvr-edge/OP-TEE
@@ -146,10 +149,14 @@ func NewServer(opts Options) (*Server, error) {
 	}
 	rf := opts.ReadFile
 	pcAttached := strings.TrimSpace(opts.PCAttachedFile)
+	qcReport := strings.TrimSpace(opts.QCReportFile)
 	if rf == nil {
 		rf = os.ReadFile
 		if pcAttached == "" {
 			pcAttached = DefaultPCAttachedFile
+		}
+		if qcReport == "" {
+			qcReport = DefaultQCReportFile
 		}
 	}
 	nf := opts.Now
@@ -170,6 +177,7 @@ func NewServer(opts Options) (*Server, error) {
 		writeTimeout:   wt,
 		onFinish:       opts.OnFinish,
 		pcAttachedFile: pcAttached,
+		qcReportFile:   qcReport,
 	}, nil
 }
 
@@ -354,8 +362,9 @@ func (s *Server) handleSyncTime(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if _, _, err := s.CheckAllowed(ctx); err != nil {
-		writeError(w, http.StatusForbidden, "shipped", err.Error())
+	curStage, _, err := s.CheckAllowed(ctx)
+	if err != nil {
+		writeCheckAllowedError(w, err)
 		return
 	}
 
@@ -375,8 +384,10 @@ func (s *Server) handleSyncTime(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "sync_time_failed", firstNonEmpty(stderr, err.Error()))
 		return
 	}
-	// 尽力同步 RTC，无 RTC 的老板忽略错误
-	_, _, _ = s.exec.Run(ctx, "hwclock", "-w")
+	// aging-pass 阶段不写回硬件 RTC，防止上位机校时覆盖掉电死电池的 rtc0 现场而绕过 qc_check_rtc
+	if curStage != "aging-pass" {
+		_, _, _ = s.exec.Run(ctx, "hwclock", "-w")
+	}
 
 	writeJSON(w, http.StatusOK, proto.SyncTimeResponse{
 		OK:      true,
@@ -536,7 +547,7 @@ func (s *Server) handleCertInstall(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	curStage, _, err := s.CheckAllowed(ctx)
 	if err != nil {
-		writeError(w, http.StatusForbidden, "shipped", err.Error())
+		writeCheckAllowedError(w, err)
 		return
 	}
 	if req.ExpectedStage != curStage {
@@ -629,25 +640,55 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.isQCRunning() {
-		writeError(w, http.StatusConflict, "qc_running", "整机快检正在执行中，请等待完成后再出货收尾")
-		return
-	}
-
+	// 锁序严格 opMu -> qcMu，与 handleQCRun 双向互斥防并发竞态
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	defer s.invalidateCertCache()
 
+	s.qcMu.Lock()
+	if s.qcRunning {
+		s.qcMu.Unlock()
+		writeError(w, http.StatusConflict, "qc_running", "整机快检正在执行中，请等待完成后再出货收尾")
+		return
+	}
+	if s.finishing {
+		s.qcMu.Unlock()
+		writeError(w, http.StatusConflict, "finish_running", "出货收尾正在执行或已完成，请勿重复提交")
+		return
+	}
+	s.finishing = true
+	s.qcMu.Unlock()
+
+	finishSucceeded := false
+	defer func() {
+		if !finishSucceeded {
+			s.qcMu.Lock()
+			s.finishing = false
+			s.qcMu.Unlock()
+		}
+	}()
+
 	ctx, cancel := s.writeContext()
 	defer cancel()
-	curStage, _, err := s.CheckAllowed(ctx)
+	curStage, curSN, err := s.CheckAllowed(ctx)
 	if err != nil {
-		writeError(w, http.StatusForbidden, "shipped", err.Error())
+		writeCheckAllowedError(w, err)
 		return
 	}
 	if req.ExpectedStage != curStage || curStage != "aging-pass" {
 		writeError(w, http.StatusConflict, "stage_mismatch",
 			fmt.Sprintf("出货收尾仅允许在 aging-pass 执行，当前阶段为 %q（预期 %q）", curStage, req.ExpectedStage))
+		return
+	}
+	// 板端统一整机快检硬门禁（覆盖开机 cmd_auto 运行 qc 与跨仓直调 finish 的场景）
+	qc := s.collectQCStatus(curSN)
+	if qc.State == "running" {
+		writeError(w, http.StatusConflict, "qc_running", "整机快检正在执行中，请等待完成后再出货收尾")
+		return
+	}
+	if !qc.Passed || !qc.SNMatch || s.readTrimmed(DefaultQCFailFile) != "" {
+		writeError(w, http.StatusUnprocessableEntity, "qc_not_passed",
+			fmt.Sprintf("板端整机快检未通过或 SN 不匹配（state=%q passed=%v sn_match=%v），禁止出货收尾", qc.State, qc.Passed, qc.SNMatch))
 		return
 	}
 	prof := s.detectProfile(ctx)
@@ -661,6 +702,7 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "finish_failed", firstNonEmpty(stderr, out, err.Error()))
 		return
 	}
+	finishSucceeded = true
 
 	writeJSON(w, http.StatusOK, proto.FinishResponse{
 		OK:     true,
@@ -696,6 +738,11 @@ func (s *Server) handleQCRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "qc_running", "整机快检正在执行中，请勿重复触发")
 		return
 	}
+	if s.finishing {
+		s.qcMu.Unlock()
+		writeError(w, http.StatusConflict, "finish_running", "出货收尾正在执行或已完成，禁止触发快检")
+		return
+	}
 	s.qcRunning = true
 	s.qcMu.Unlock()
 
@@ -707,20 +754,16 @@ func (s *Server) handleQCRun(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := s.writeContext()
 	defer cancel()
-	curStage, _, err := s.CheckAllowed(ctx)
+	curStage, curSN, err := s.CheckAllowed(ctx)
 	if err != nil {
 		releaseQC()
-		if errors.Is(err, ErrShippedBlocked) {
-			writeError(w, http.StatusForbidden, "shipped", err.Error())
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "stage_read_failed", err.Error())
+		writeCheckAllowedError(w, err)
 		return
 	}
-	if curStage != "aging-pass" {
+	if req.ExpectedStage != curStage || curStage != "aging-pass" {
 		releaseQC()
 		writeError(w, http.StatusConflict, "stage_mismatch",
-			fmt.Sprintf("整机快检仅允许在 aging-pass 执行，当前阶段为 %q", curStage))
+			fmt.Sprintf("整机快检仅允许在 aging-pass 执行，当前阶段为 %q（预期 %q）", curStage, req.ExpectedStage))
 		return
 	}
 	prof := s.detectProfile(ctx)
@@ -737,14 +780,99 @@ func (s *Server) handleQCRun(w http.ResponseWriter, r *http.Request) {
 		defer runCancel()
 		if out, stderr, err := s.exec.Run(runCtx, s.ctlBin, "qc", "--no-finish"); err != nil {
 			log.Printf("factory-ctl qc --no-finish 执行失败: %v (%s)", err, firstNonEmpty(stderr, out))
+			failState := "fail"
+			if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+				failState = "timeout"
+			}
+			s.fallbackQCReportIfStillRunning(prof.Board, curSN, failState, firstNonEmpty(stderr, out, err.Error()))
 		}
 	}()
 
 	writeJSON(w, http.StatusAccepted, proto.QCRunResponse{
 		OK:      true,
+		State:   "running",
 		Started: true,
 		Message: "整机快检已启动",
 	})
+}
+
+// fallbackQCReportIfStillRunning 在后台 factory-ctl qc 异常退出或超时后兜底覆写滞留在 running 态的 qc.json。
+func (s *Server) fallbackQCReportIfStillRunning(boardName, sn, failState, reason string) {
+	if s.qcReportFile == "" {
+		return
+	}
+	type qcReportDoc struct {
+		SchemaVersion int            `json:"schema_version"`
+		Board         string         `json:"board"`
+		SN            string         `json:"sn"`
+		State         string         `json:"state"`
+		ElapsedMs     int64          `json:"elapsed_ms"`
+		UpdatedAt     string         `json:"updated_at"`
+		Items         []proto.QCItem `json:"items"`
+	}
+	var doc qcReportDoc
+	raw, err := os.ReadFile(s.qcReportFile)
+	if err == nil && len(bytes.TrimSpace(raw)) > 0 {
+		if jerr := json.Unmarshal(raw, &doc); jerr == nil {
+			st := strings.ToLower(strings.TrimSpace(doc.State))
+			if st != "" && st != "running" {
+				return
+			}
+		}
+	}
+	if doc.SchemaVersion == 0 {
+		doc.SchemaVersion = 1
+	}
+	if doc.Board == "" {
+		doc.Board = boardName
+	}
+	if doc.SN == "" {
+		doc.SN = sn
+	}
+	doc.State = failState
+	doc.UpdatedAt = s.nowFn().UTC().Format(time.RFC3339)
+	if len(doc.Items) == 0 && reason != "" {
+		doc.Items = []proto.QCItem{{Name: "qc", Status: "fail", Detail: reason}}
+	}
+	payload, err := json.Marshal(doc)
+	if err != nil {
+		return
+	}
+	payload = append(payload, '\n')
+	dir := filepath.Dir(s.qcReportFile)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".qc.json.tmp.*")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := os.Rename(tmpPath, s.qcReportFile); err != nil {
+		_ = os.Remove(tmpPath)
+	}
+}
+
+func writeCheckAllowedError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrShippedBlocked) {
+		writeError(w, http.StatusForbidden, "shipped", err.Error())
+		return
+	}
+	writeError(w, http.StatusInternalServerError, "stage_read_failed", err.Error())
 }
 
 func (s *Server) detectProfile(ctx context.Context) board.Profile {

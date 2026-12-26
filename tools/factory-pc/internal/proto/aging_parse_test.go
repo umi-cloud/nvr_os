@@ -113,4 +113,14 @@ func TestAgingParsersTableDriven(t *testing.T) {
 			t.Fatalf("unexpected npu load: %+v", ag.Loads[1])
 		}
 	})
+
+	t.Run("ParseAgingFailText hybrid at-line plus ipc metrics", func(t *testing.T) {
+		raw := "AGING FAIL (2026-12-26T18:10:00Z): thermal 87C >= 85C, max_temp=87C, ddr_rounds=4, npu_rounds=88\nat 32:15 of 120:00\n"
+		ag := ParseAgingFailText(raw)
+		if ag.Status != "fail" || ag.ElapsedS != 32*60+15 || ag.TargetS != 120*60 ||
+			ag.MaxTempC != 87 || ag.FinishedAt != "2026-12-26T18:10:00Z" ||
+			ag.FailReason != "thermal 87C >= 85C" || len(ag.Loads) != 2 {
+			t.Fatalf("unexpected hybrid ipc fail parse: %+v", ag)
+		}
+	})
 }

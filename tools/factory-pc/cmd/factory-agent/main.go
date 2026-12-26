@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -43,31 +45,16 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	var httpSrv *http.Server
+	finishCh := make(chan string, 1)
+	var finishOnce sync.Once
+
 	srv, err := agent.NewServer(agent.Options{
 		FactoryCtlBin: *ctlBin,
 		FactoryKey:    factoryKey,
 		OnFinish: func(action string) {
-			// 确保 HTTP 200 响应先刷出再优雅停止监听并按 action 关机/重启
-			time.Sleep(250 * time.Millisecond)
-			if httpSrv != nil {
-				shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				_ = httpSrv.Shutdown(shutCtx)
-				cancel()
-			}
-			if action == "poweroff" || action == "reboot" {
-				time.Sleep(1 * time.Second)
-				if err := runPowerAction(action, exec.LookPath, func(name string, args ...string) error {
-					out, err := exec.Command(name, args...).CombinedOutput()
-					if err != nil {
-						return fmt.Errorf("%w (%s)", err, strings.TrimSpace(string(out)))
-					}
-					return nil
-				}); err != nil {
-					log.Printf("执行出货后电源动作 %q 失败: %v", action, err)
-				}
-			}
-			stop()
+			finishOnce.Do(func() {
+				finishCh <- action
+			})
 		},
 	})
 	if err != nil {
@@ -87,24 +74,88 @@ func main() {
 		log.Fatalf("监听 %s 失败: %v", *listen, err)
 	}
 
-	httpSrv = &http.Server{
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-
 	log.Printf("factory-agent %s 启动监听 %s（stage=%s, nonce=%s, key=%v）",
 		buildinfo.Full(), *listen, stage, srv.BootNonce()[:8]+"...", factoryKey != "")
 
-	go func() {
-		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
-	}()
-
-	if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
+	execPower := func(action string) error {
+		return runPowerAction(action, exec.LookPath, func(name string, args ...string) error {
+			out, err := exec.Command(name, args...).CombinedOutput()
+			if err != nil {
+				return fmt.Errorf("%w (%s)", err, strings.TrimSpace(string(out)))
+			}
+			return nil
+		})
+	}
+	if err := runAgentServer(ctx, stop, ln, srv.Handler(), finishCh, 250*time.Millisecond, 1*time.Second, execPower); err != nil {
 		log.Fatalf("HTTP 服务异常退出: %v", err)
 	}
+}
+
+// runAgentServer 协调 HTTP 服务、信号退出与出货后电源动作时序：
+// 确保 HTTP 200 刷出后再关闭监听，且 Serve 返回后主协程阻塞等待 shutdownDone，
+// 防止 main 提前退出导致 poweroff/reboot 永远未执行。
+func runAgentServer(
+	ctx context.Context,
+	stop context.CancelFunc,
+	ln net.Listener,
+	handler http.Handler,
+	finishCh <-chan string,
+	flushWait time.Duration,
+	powerWait time.Duration,
+	execPower func(string) error,
+) error {
+	httpSrv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		var pendingAction string
+		select {
+		case action := <-finishCh:
+			pendingAction = action
+			if flushWait > 0 {
+				time.Sleep(flushWait)
+			}
+		case <-ctx.Done():
+			// 信号到达时若已有出货收尾动作在队列中，优先承接该动作避免被抢退吞掉
+			select {
+			case action := <-finishCh:
+				pendingAction = action
+			default:
+			}
+		}
+
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = httpSrv.Shutdown(shutCtx)
+		cancel()
+
+		if pendingAction == "poweroff" || pendingAction == "reboot" {
+			if powerWait > 0 {
+				time.Sleep(powerWait)
+			}
+			if execPower != nil {
+				if err := execPower(pendingAction); err != nil {
+					log.Printf("执行出货后电源动作 %q 失败: %v", pendingAction, err)
+				}
+			}
+		}
+		if stop != nil {
+			stop()
+		}
+	}()
+
+	err := httpSrv.Serve(ln)
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if stop != nil {
+			stop()
+		}
+		<-shutdownDone
+		return err
+	}
+	<-shutdownDone
+	return nil
 }
 
 // runPowerAction 优先走 systemctl（Debian nvr-os），无 systemctl 时回退 /sbin/poweroff 或 /sbin/reboot（Buildroot/BusyBox ipc-os）。

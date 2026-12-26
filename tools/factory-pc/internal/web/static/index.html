@@ -469,7 +469,7 @@
           <pre id="agingSummaryPre"></pre>
         </details>
         <label id="qcWrap" style="display:none;margin:12px 0;font-size:14px;">
-          <input id="qcCheck" type="checkbox"> 已完成外观与功能复检
+          <input id="qcCheck" type="checkbox" onchange="render()"> 已完成外观与功能复检
         </label>
         <div class="actions">
           <label>收尾动作
@@ -1111,9 +1111,12 @@ function render() {
       actSel.value = state.finish_action;
     }
     setTextIfChanged(document.getElementById("agingSummaryPre"), snap.aging_summary || JSON.stringify(ag, null, 2));
-    document.getElementById("qcWrap").style.display = prof.os_family === "ipc-os" ? "block" : "none";
+    const isIPC = prof.os_family === "ipc-os";
+    document.getElementById("qcWrap").style.display = isIPC ? "block" : "none";
+    const qcCheckEl = document.getElementById("qcCheck");
+    const ipcConfirmed = !isIPC || !!(qcCheckEl && qcCheckEl.checked);
     document.getElementById("btnRunQc").disabled = qcRunning || actionSubmitting || !!state.busy;
-    document.getElementById("btnFinish").disabled = !qcGateOK || actionSubmitting || !!state.busy;
+    document.getElementById("btnFinish").disabled = !qcGateOK || !ipcConfirmed || actionSubmitting || !!state.busy;
   } else if (snap.stage === "aging") {
     const ag = snap.aging || {};
     const failed = ag.status === "fail" || !!snap.aging_fail;
@@ -1334,16 +1337,21 @@ function getFinishQCGateReason(snap) {
   if (st === "running") {
     return "整机快检正在执行中，请等待全部通过后再点击「出货收尾」。";
   }
-  if (qc.passed && qc.sn_match) {
-    return "";
+  if (!qc.passed || !qc.sn_match) {
+    if (st === "fail" || st === "timeout" || (snap && snap.qc_fail)) {
+      return "板端整机快检未通过，已拦截出货收尾；请排查上方失败项后点击「重测快检」。";
+    }
+    if (!qc.sn_match && (st === "pass" || qc.updated_at)) {
+      return "板端快检通过记录与当前设备 SN 不匹配，已拦截出货收尾；请点击「重测快检」。";
+    }
+    return "板端尚未通过整机快检（qc.passed=false），已拦截出货收尾；请等待完成或点击「重测快检」。";
   }
-  if (st === "fail" || st === "timeout" || (snap && snap.qc_fail)) {
-    return "板端整机快检未通过，已拦截出货收尾；请排查上方失败项后点击「重测快检」。";
+  const isIPC = !!(snap && snap.profile && snap.profile.os_family === "ipc-os");
+  const qcCheckEl = document.getElementById("qcCheck");
+  if (isIPC && (!qcCheckEl || !qcCheckEl.checked)) {
+    return "IPC 机型出货前请先勾选下方「已完成外观与功能复检」。";
   }
-  if (!qc.sn_match && (st === "pass" || qc.updated_at)) {
-    return "板端快检通过记录与当前设备 SN 不匹配，已拦截出货收尾；请点击「重测快检」。";
-  }
-  return "板端尚未通过整机快检（qc.passed=false），已拦截出货收尾；请等待完成或点击「重测快检」。";
+  return "";
 }
 
 function setActionButtonsBusy(busy) {

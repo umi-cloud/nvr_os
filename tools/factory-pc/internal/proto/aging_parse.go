@@ -208,11 +208,12 @@ func ParseAgingFailText(failRaw string) AgingStatus {
 		if len(m) >= 7 && strings.TrimSpace(m[6]) != "" {
 			ag.FinishedAt = strings.TrimSpace(m[6])
 		}
-		return ag
 	}
-	// 兼容 ipc-os 老化失败文本：AGING FAIL (2026-12-26T18:00:00Z): <reason>, max_temp=85C, ddr_rounds=3, npu_rounds=40
+	// 兼容新旧 ipc-os 失败文本（单行或与 at MM:SS of MM:SS 组合出现）：提取时间、max_temp 与各路 rounds
 	if m := reIPCAgingFailLine.FindStringSubmatch(firstLine); len(m) == 3 {
-		ag.FinishedAt = strings.TrimSpace(m[1])
+		if ag.FinishedAt == "" {
+			ag.FinishedAt = strings.TrimSpace(m[1])
+		}
 		rest := strings.TrimSpace(m[2])
 		reason := rest
 		if idx := strings.Index(rest, ", max_temp="); idx >= 0 {
@@ -221,26 +222,28 @@ func ParseAgingFailText(failRaw string) AgingStatus {
 		if reason != "" {
 			ag.FailReason = reason
 		}
+	}
+	if ag.MaxTempC == 0 {
 		if tm := reIPCMaxTemp.FindStringSubmatch(failRaw); len(tm) == 2 {
 			ag.MaxTempC, _ = strconv.Atoi(tm[1])
 		}
-		reasonLow := strings.ToLower(ag.FailReason)
-		if dm := reIPCDDRRounds.FindStringSubmatch(failRaw); len(dm) == 2 {
-			r, _ := strconv.Atoi(dm[1])
-			st := "pass"
-			if strings.Contains(reasonLow, "ddr") || strings.Contains(reasonLow, "memtester") || r == 0 {
-				st = "fail"
-			}
-			ag.Loads = append(ag.Loads, AgingLoad{Name: "ddr", Rounds: r, Status: st})
+	}
+	reasonLow := strings.ToLower(ag.FailReason)
+	if dm := reIPCDDRRounds.FindStringSubmatch(failRaw); len(dm) == 2 {
+		r, _ := strconv.Atoi(dm[1])
+		st := "pass"
+		if strings.Contains(reasonLow, "ddr") || strings.Contains(reasonLow, "memtester") || r == 0 {
+			st = "fail"
 		}
-		if nm := reIPCNPURounds.FindStringSubmatch(failRaw); len(nm) == 2 {
-			r, _ := strconv.Atoi(nm[1])
-			st := "pass"
-			if strings.Contains(reasonLow, "npu") || r == 0 {
-				st = "fail"
-			}
-			ag.Loads = append(ag.Loads, AgingLoad{Name: "npu", Rounds: r, Status: st})
+		ag.Loads = append(ag.Loads, AgingLoad{Name: "ddr", Rounds: r, Status: st})
+	}
+	if nm := reIPCNPURounds.FindStringSubmatch(failRaw); len(nm) == 2 {
+		r, _ := strconv.Atoi(nm[1])
+		st := "pass"
+		if strings.Contains(reasonLow, "npu") || r == 0 {
+			st = "fail"
 		}
+		ag.Loads = append(ag.Loads, AgingLoad{Name: "npu", Rounds: r, Status: st})
 	}
 	return ag
 }

@@ -33,6 +33,7 @@ type spyAgent struct {
 	provisionCalls int
 	provisionErr   error
 	qcRunCalls     int
+	qcRunLastReq   proto.QCRunRequest
 	qcRunErr       error
 	statusHook     func(ctx context.Context, ip string)
 }
@@ -72,14 +73,15 @@ func (s *spyAgent) CertInstall(_ context.Context, _ string, _ proto.CertInstallR
 func (s *spyAgent) Finish(_ context.Context, _ string, _ proto.FinishRequest) (proto.FinishResponse, error) {
 	return proto.FinishResponse{OK: true}, nil
 }
-func (s *spyAgent) RunQC(_ context.Context, _ string, _ proto.QCRunRequest) (proto.QCRunResponse, error) {
+func (s *spyAgent) RunQC(_ context.Context, _ string, req proto.QCRunRequest) (proto.QCRunResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.qcRunCalls++
+	s.qcRunLastReq = req
 	if s.qcRunErr != nil {
 		return proto.QCRunResponse{}, s.qcRunErr
 	}
-	return proto.QCRunResponse{OK: true, Started: true, Message: "started"}, nil
+	return proto.QCRunResponse{OK: true, State: "running", Started: true, Message: "started"}, nil
 }
 
 type fakePKISigner struct {
@@ -945,12 +947,12 @@ func TestHandleQCRunAndFinishQCGate(t *testing.T) {
 		t.Fatalf("finish without QC pass expected 422, got %d: %s", rrFin.Code, rrFin.Body.String())
 	}
 
-	// 2. /api/qc/run 触发重测成功并把内存快照置 running
+	// 2. /api/qc/run 触发重测成功并传 expected_stage="aging-pass"、响应含 state="running"
 	qcBody := `{"expected_ip":"192.168.10.30","expected_boot_nonce":"nonce-30","expected_stage":"aging-pass","expected_sn":"UMI0000000000030"}`
 	rrQC := httptest.NewRecorder()
 	h.ServeHTTP(rrQC, httptest.NewRequest(http.MethodPost, "/api/qc/run", strings.NewReader(qcBody)))
-	if rrQC.Code != http.StatusOK || ag.qcRunCalls != 1 {
-		t.Fatalf("qc/run expected 200 and 1 call, got %d calls=%d body=%s", rrQC.Code, ag.qcRunCalls, rrQC.Body.String())
+	if rrQC.Code != http.StatusOK || ag.qcRunCalls != 1 || ag.qcRunLastReq.ExpectedStage != "aging-pass" || !strings.Contains(rrQC.Body.String(), `"state":"running"`) {
+		t.Fatalf("qc/run expected 200 state=running expected_stage=aging-pass, got %d calls=%d req=%+v body=%s", rrQC.Code, ag.qcRunCalls, ag.qcRunLastReq, rrQC.Body.String())
 	}
 	srv.mu.RLock()
 	st := srv.boards["192.168.10.30"].QC.State

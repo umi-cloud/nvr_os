@@ -411,33 +411,74 @@ func TestCollectQCStatusStates(t *testing.T) {
 }
 
 type qcRunSpyExec struct {
-	mu           sync.Mutex
-	qcStarted    chan struct{}
-	qcRelease    chan struct{}
-	qcCalls      int
-	qcArgs       []string
-	finishCtxErr error
+	mu            sync.Mutex
+	qcStarted     chan struct{}
+	qcRelease     chan struct{}
+	qcCalls       int
+	qcArgs        []string
+	finishStarted chan struct{}
+	finishRelease chan struct{}
+	finishCtxErr  error
+	stageOverride string
+	stageErr      error
+	hwclockCalls  int
 }
 
-func (q *qcRunSpyExec) Run(ctx context.Context, _ string, args ...string) (string, string, error) {
+func (q *qcRunSpyExec) Run(ctx context.Context, name string, args ...string) (string, string, error) {
+	if name == "date" {
+		return "", "", nil
+	}
+	if name == "hwclock" {
+		q.mu.Lock()
+		q.hwclockCalls++
+		q.mu.Unlock()
+		return "", "", nil
+	}
 	if len(args) == 0 {
 		return "", "", nil
 	}
 	switch args[0] {
 	case "stage":
+		q.mu.Lock()
+		se := q.stageErr
+		so := q.stageOverride
+		q.mu.Unlock()
+		if se != nil {
+			return "", "io error", se
+		}
+		if so != "" {
+			return so, "", nil
+		}
 		return "stage: aging-pass\nsn   : UMI0000000000099\nmac1 : 02:aa:bb:cc:dd:01\nmac2 : 02:aa:bb:cc:dd:02\n", "", nil
 	case "qc":
 		q.mu.Lock()
 		q.qcCalls++
 		q.qcArgs = append([]string(nil), args...)
 		q.mu.Unlock()
-		select {
-		case q.qcStarted <- struct{}{}:
-		default:
+		if q.qcStarted != nil {
+			select {
+			case q.qcStarted <- struct{}{}:
+			default:
+			}
 		}
-		<-q.qcRelease
+		if q.qcRelease != nil {
+			select {
+			case <-q.qcRelease:
+			case <-ctx.Done():
+				return "", "timed out", ctx.Err()
+			}
+		}
 		return "qc pass", "", nil
 	case "finish":
+		if q.finishStarted != nil {
+			select {
+			case q.finishStarted <- struct{}{}:
+			default:
+			}
+		}
+		if q.finishRelease != nil {
+			<-q.finishRelease
+		}
 		q.mu.Lock()
 		q.finishCtxErr = ctx.Err()
 		q.mu.Unlock()
@@ -453,11 +494,18 @@ func TestHandleQCRunConcurrencyAndDetachedContext(t *testing.T) {
 		qcStarted: make(chan struct{}, 1),
 		qcRelease: make(chan struct{}),
 	}
+	var filesMu sync.RWMutex
+	files := map[string]string{
+		DefaultBoardFile: "rv1126b-nvr-sata\n",
+	}
 	srv, err := NewServer(Options{
 		Exec: spy,
 		ReadFile: func(p string) ([]byte, error) {
-			if p == DefaultBoardFile {
-				return []byte("rv1126b-nvr-sata\n"), nil
+			filesMu.RLock()
+			v, ok := files[p]
+			filesMu.RUnlock()
+			if ok {
+				return []byte(v), nil
 			}
 			return nil, os.ErrNotExist
 		},
@@ -467,12 +515,24 @@ func TestHandleQCRunConcurrencyAndDetachedContext(t *testing.T) {
 	}
 	h := srv.Handler()
 
-	// 1. 首次触发 POST /api/v1/qc/run -> 202 Accepted 非阻塞返回
-	body := `{"boot_nonce":"` + srv.BootNonce() + `"}`
+	// 0. expected_stage 不匹配返回 409 stage_mismatch
+	badStageBody := `{"boot_nonce":"` + srv.BootNonce() + `","expected_stage":"pcba-pass"}`
+	rrBad := httptest.NewRecorder()
+	h.ServeHTTP(rrBad, httptest.NewRequest(http.MethodPost, proto.PathQCRun, strings.NewReader(badStageBody)))
+	if rrBad.Code != http.StatusConflict || !strings.Contains(rrBad.Body.String(), `"stage_mismatch"`) {
+		t.Fatalf("wrong expected_stage expected 409 stage_mismatch, got %d: %s", rrBad.Code, rrBad.Body.String())
+	}
+
+	// 1. 首次触发 POST /api/v1/qc/run -> 202 Accepted 非阻塞返回，含 state="running"
+	body := `{"boot_nonce":"` + srv.BootNonce() + `","expected_stage":"aging-pass"}`
 	rr1 := httptest.NewRecorder()
 	h.ServeHTTP(rr1, httptest.NewRequest(http.MethodPost, proto.PathQCRun, strings.NewReader(body)))
 	if rr1.Code != http.StatusAccepted {
 		t.Fatalf("first qc/run expected 202, got %d: %s", rr1.Code, rr1.Body.String())
+	}
+	var qcResp proto.QCRunResponse
+	if err := json.Unmarshal(rr1.Body.Bytes(), &qcResp); err != nil || !qcResp.OK || qcResp.State != "running" || !qcResp.Started {
+		t.Fatalf("unexpected qc/run response: err=%v resp=%+v", err, qcResp)
 	}
 	<-spy.qcStarted
 
@@ -509,7 +569,38 @@ func TestHandleQCRunConcurrencyAndDetachedContext(t *testing.T) {
 		t.Fatalf("expected factory-ctl qc --no-finish, got %v", spy.qcArgs)
 	}
 
-	// 5. 验证写接口脱离 r.Context()：即便请求 ctx 已取消，finish 执行仍收到未取消的独立上下文
+	// 5a. 板端无 .factory-ctl-qc-pass 时 POST /api/v1/finish 必须拦截（422 qc_not_passed）
+	rrNoQC := httptest.NewRecorder()
+	h.ServeHTTP(rrNoQC, httptest.NewRequest(http.MethodPost, proto.PathFinish, strings.NewReader(finBody)))
+	if rrNoQC.Code != http.StatusUnprocessableEntity || !strings.Contains(rrNoQC.Body.String(), `"qc_not_passed"`) {
+		t.Fatalf("finish without qc-pass expected 422 qc_not_passed, got %d: %s", rrNoQC.Code, rrNoQC.Body.String())
+	}
+
+	// 5b. 外部 cmd_auto 正在跑 qc（qc.json state=running）时必须返回 409 qc_running
+	filesMu.Lock()
+	files[DefaultQCReportFile] = `{"schema_version":1,"state":"running","items":[]}`
+	filesMu.Unlock()
+	rrExtRun := httptest.NewRecorder()
+	h.ServeHTTP(rrExtRun, httptest.NewRequest(http.MethodPost, proto.PathFinish, strings.NewReader(finBody)))
+	if rrExtRun.Code != http.StatusConflict || !strings.Contains(rrExtRun.Body.String(), `"qc_running"`) {
+		t.Fatalf("finish while external qc running expected 409 qc_running, got %d: %s", rrExtRun.Code, rrExtRun.Body.String())
+	}
+
+	// 5c. .factory-ctl-qc-pass SN 不匹配必须拦截（422 qc_not_passed）
+	filesMu.Lock()
+	files[DefaultQCReportFile] = `{"schema_version":1,"state":"pass","items":[]}`
+	files[DefaultQCPassFile] = `{"status":"PASS","sn":"WRONG00000000001","ts":"2026-12-26T18:00:00Z"}`
+	filesMu.Unlock()
+	rrWrongSN := httptest.NewRecorder()
+	h.ServeHTTP(rrWrongSN, httptest.NewRequest(http.MethodPost, proto.PathFinish, strings.NewReader(finBody)))
+	if rrWrongSN.Code != http.StatusUnprocessableEntity || !strings.Contains(rrWrongSN.Body.String(), `"qc_not_passed"`) {
+		t.Fatalf("finish with mismatched qc-pass SN expected 422 qc_not_passed, got %d: %s", rrWrongSN.Code, rrWrongSN.Body.String())
+	}
+
+	// 5d. SN 匹配且通过后，即便请求 r.Context() 已取消，finish 仍以独立上下文成功（200 OK）
+	filesMu.Lock()
+	files[DefaultQCPassFile] = `{"status":"PASS","sn":"UMI0000000000099","ts":"2026-12-26T18:00:00Z"}`
+	filesMu.Unlock()
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 	req := httptest.NewRequest(http.MethodPost, proto.PathFinish, strings.NewReader(finBody)).WithContext(canceledCtx)
@@ -520,6 +611,139 @@ func TestHandleQCRunConcurrencyAndDetachedContext(t *testing.T) {
 	}
 	if spy.finishCtxErr != nil {
 		t.Fatalf("finish exec received canceled ctx: %v", spy.finishCtxErr)
+	}
+}
+
+func TestHandleFinishAndQCRunBidirectionalExclusionAndTimeoutFallback(t *testing.T) {
+	t.Run("qc/run blocked while finish is in progress and after finish succeeds", func(t *testing.T) {
+		spy := &qcRunSpyExec{
+			finishStarted: make(chan struct{}, 1),
+			finishRelease: make(chan struct{}),
+		}
+		srv, err := NewServer(Options{
+			Exec: spy,
+			ReadFile: func(p string) ([]byte, error) {
+				switch p {
+				case DefaultBoardFile:
+					return []byte("rv1126b-nvr-sata\n"), nil
+				case DefaultQCPassFile:
+					return []byte(`{"status":"PASS","sn":"UMI0000000000099","ts":"2026-12-26T18:00:00Z"}`), nil
+				}
+				return nil, os.ErrNotExist
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := srv.Handler()
+		finBody := `{"boot_nonce":"` + srv.BootNonce() + `","expected_stage":"aging-pass","action":"none"}`
+		qcBody := `{"boot_nonce":"` + srv.BootNonce() + `","expected_stage":"aging-pass"}`
+
+		finDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, proto.PathFinish, strings.NewReader(finBody)))
+			finDone <- rr
+		}()
+		<-spy.finishStarted
+
+		// finish 执行中并发调 qc/run 必须 409 finish_running
+		rrQC := httptest.NewRecorder()
+		h.ServeHTTP(rrQC, httptest.NewRequest(http.MethodPost, proto.PathQCRun, strings.NewReader(qcBody)))
+		if rrQC.Code != http.StatusConflict || !strings.Contains(rrQC.Body.String(), `"finish_running"`) {
+			t.Fatalf("qc/run during finish expected 409 finish_running, got %d: %s", rrQC.Code, rrQC.Body.String())
+		}
+
+		close(spy.finishRelease)
+		rrFin := <-finDone
+		if rrFin.Code != http.StatusOK {
+			t.Fatalf("finish expected 200, got %d: %s", rrFin.Code, rrFin.Body.String())
+		}
+
+		// finish 成功后直到进程退出前，qc/run 仍保持 409 finish_running
+		rrQCAfter := httptest.NewRecorder()
+		h.ServeHTTP(rrQCAfter, httptest.NewRequest(http.MethodPost, proto.PathQCRun, strings.NewReader(qcBody)))
+		if rrQCAfter.Code != http.StatusConflict || !strings.Contains(rrQCAfter.Body.String(), `"finish_running"`) {
+			t.Fatalf("qc/run after finish expected 409 finish_running, got %d: %s", rrQCAfter.Code, rrQCAfter.Body.String())
+		}
+	})
+
+	t.Run("qc/run timeout overwrites stale running qc.json to timeout", func(t *testing.T) {
+		qcPath := t.TempDir() + "/qc.json"
+		if err := os.WriteFile(qcPath, []byte(`{"schema_version":1,"board":"rv1126b-nvr-sata","sn":"UMI0000000000099","state":"running","items":[]}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		spy := &qcRunSpyExec{
+			qcRelease: make(chan struct{}), // 永不释放，触发 WriteTimeout 超时
+		}
+		srv, err := NewServer(Options{
+			Exec:         spy,
+			WriteTimeout: 60 * time.Millisecond,
+			QCReportFile: qcPath,
+			ReadFile: func(p string) ([]byte, error) {
+				if p == DefaultBoardFile {
+					return []byte("rv1126b-nvr-sata\n"), nil
+				}
+				return os.ReadFile(p)
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		qcBody := `{"boot_nonce":"` + srv.BootNonce() + `","expected_stage":"aging-pass"}`
+		rr := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, proto.PathQCRun, strings.NewReader(qcBody)))
+		if rr.Code != http.StatusAccepted {
+			t.Fatalf("qc/run expected 202, got %d: %s", rr.Code, rr.Body.String())
+		}
+		srv.WaitQC()
+		raw, err := os.ReadFile(qcPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			State string `json:"state"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil || doc.State != "timeout" {
+			t.Fatalf("expected fallback qc.json state=timeout, got raw=%s err=%v", string(raw), err)
+		}
+	})
+}
+
+func TestHandleSyncTimeSkipsHwclockInAgingPassAndCheckAllowed500(t *testing.T) {
+	spy := &qcRunSpyExec{}
+	srv, err := NewServer(Options{
+		Exec:     spy,
+		ReadFile: func(string) ([]byte, error) { return nil, os.ErrNotExist },
+		Now:      func() time.Time { return time.Date(2017, 1, 1, 0, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// 1. aging-pass 下 sync-time 只设系统时钟，绝不调 hwclock -w
+	syncBody := `{"boot_nonce":"` + srv.BootNonce() + `","utc_rfc3339":"2026-12-26T18:00:00Z"}`
+	rrAging := httptest.NewRecorder()
+	h.ServeHTTP(rrAging, httptest.NewRequest(http.MethodPost, proto.PathSyncTime, strings.NewReader(syncBody)))
+	if rrAging.Code != http.StatusOK || spy.hwclockCalls != 0 {
+		t.Fatalf("aging-pass sync-time must skip hwclock -w: code=%d hwclockCalls=%d body=%s", rrAging.Code, spy.hwclockCalls, rrAging.Body.String())
+	}
+
+	// 2. pcba 阶段 sync-time 正常调 hwclock -w
+	spy.stageOverride = "stage: pcba\nsn   : <empty>\n"
+	rrPCBA := httptest.NewRecorder()
+	h.ServeHTTP(rrPCBA, httptest.NewRequest(http.MethodPost, proto.PathSyncTime, strings.NewReader(syncBody)))
+	if rrPCBA.Code != http.StatusOK || spy.hwclockCalls != 1 {
+		t.Fatalf("pcba sync-time must call hwclock -w: code=%d hwclockCalls=%d", rrPCBA.Code, spy.hwclockCalls)
+	}
+
+	// 3. 瞬时 stage 读取失败返回 500 stage_read_failed（而非 403 shipped）
+	spy.stageErr = errors.New("vendor storage busy")
+	rr500 := httptest.NewRecorder()
+	h.ServeHTTP(rr500, httptest.NewRequest(http.MethodPost, proto.PathSyncTime, strings.NewReader(syncBody)))
+	if rr500.Code != http.StatusInternalServerError || !strings.Contains(rr500.Body.String(), `"stage_read_failed"`) {
+		t.Fatalf("transient stage error expected 500 stage_read_failed, got %d: %s", rr500.Code, rr500.Body.String())
 	}
 }
 

@@ -2,7 +2,7 @@
 Description=NVR factory HTTP agent
 ConditionPathExists=/run/factory-ctl/active
 ConditionFileIsExecutable=/usr/local/sbin/factory-agent
-After=factory-stage.service systemd-networkd.service tee-supplicant.service
+After=factory-stage.service systemd-networkd.service tee-supplicant.service userdata.mount vcache.mount
 Wants=systemd-networkd.service tee-supplicant.service
 
 [Service]

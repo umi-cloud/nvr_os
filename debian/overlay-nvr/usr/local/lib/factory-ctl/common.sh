@@ -167,11 +167,11 @@ nic_check() {
 	return 1
 }
 
-# 块设备顺序读速率(MB/s),绕过页缓存。$1=设备 $2=读取量(MB)
+# 块设备顺序读速率(MB/s),绕过页缓存。$1=设备 $2=读取量(MB) [$3=超时秒数,默认30]
 read_mbps() {
-	local t0 t1
+	local t0 t1 to=${3:-30}
 	t0=$(date +%s%N)
-	dd if="$1" of=/dev/null bs=1M count="$2" iflag=direct 2>/dev/null || return 1
+	timeout "$to" dd if="$1" of=/dev/null bs=1M count="$2" iflag=direct 2>/dev/null || return 1
 	t1=$(date +%s%N)
 	echo $(($2 * 1000000000 / (t1 - t0 + 1)))
 }

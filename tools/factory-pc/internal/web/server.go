@@ -1107,7 +1107,7 @@ func (s *Server) handleQCRun(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 	s.setOutcome("已触发板端重新执行整机快检，请等待结果刷新", "", nil)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "started": resp.Started, "message": resp.Message})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": resp.State, "started": resp.Started, "message": resp.Message})
 }
 
 func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {

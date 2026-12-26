@@ -634,3 +634,27 @@ func TestNVRFinishLedgerFillsMAC1AndMAC2(t *testing.T) {
 		t.Fatalf("expected finish MAC1/MAC2 populated, got mac1=%q mac2=%q", rows[1][5], rows[1][6])
 	}
 }
+
+func TestEngineRunQCSendsExpectedStageAndGetsRunningState(t *testing.T) {
+	pcNow := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	ex := &mockExec{
+		board:     "rv1126b-nvr-sata",
+		stage:     "aging-pass",
+		sn:        "SZNVRB1126009002",
+		boardTime: pcNow,
+	}
+	agSrv, _, agCli, ip := startMockAgent(t, ex, "", nil)
+	eng := &Engine{Agent: agCli, Now: func() time.Time { return pcNow }}
+	snap, err := eng.Inspect(context.Background(), ip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := eng.RunQC(context.Background(), snap)
+	if err != nil {
+		t.Fatalf("RunQC failed: %v", err)
+	}
+	agSrv.WaitQC()
+	if !resp.OK || resp.State != "running" || !resp.Started {
+		t.Fatalf("unexpected RunQC response: %+v", resp)
+	}
+}
