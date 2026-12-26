@@ -68,3 +68,50 @@ func TestDirectReadShortEOFTimeoutAndPgidGrandchildCleanup(t *testing.T) {
 	_ = syscall.Kill(gcPID, syscall.SIGKILL)
 	t.Fatalf("grandchild pid %d survived process-group teardown", gcPID)
 }
+
+func TestWatchdogSysfsPresentAndMissingWithProcFDFallback(t *testing.T) {
+	root := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(root, "dev"), 0o755)
+	// 用 /dev/null 软链在无 root 单测中构造真实字符设备节点
+	if err := os.Symlink("/dev/null", filepath.Join(root, "dev", "watchdog0")); err != nil {
+		t.Fatal(err)
+	}
+	sysfsDir := filepath.Join(root, "sys", "class", "watchdog", "watchdog0")
+	_ = os.MkdirAll(sysfsDir, 0o755)
+	stateFile := filepath.Join(sysfsDir, "state")
+
+	env := &Env{
+		Spec: Spec{
+			Watchdog: &WatchdogSpec{
+				SysfsState:   "/sys/class/watchdog/watchdog0/state",
+				ExpectActive: true,
+			},
+		},
+		RootDir: root,
+	}
+
+	// 1. sysfs state 存在且为 active -> PASS；为 inactive -> FAIL
+	_ = os.WriteFile(stateFile, []byte("active\n"), 0o644)
+	if r := env.RunPCBAItem(context.Background(), "watchdog"); !r.Pass {
+		t.Fatalf("watchdog with sysfs state=active expected PASS, got: %+v", r)
+	}
+	_ = os.WriteFile(stateFile, []byte("inactive\n"), 0o644)
+	if r := env.RunPCBAItem(context.Background(), "watchdog"); r.Pass {
+		t.Fatalf("watchdog with sysfs state=inactive expected FAIL, got: %+v", r)
+	}
+
+	// 2. CONFIG_WATCHDOG_SYSFS 关闭（state 文件 ENOENT）且无任何进程持有 fd -> FAIL
+	_ = os.Remove(stateFile)
+	_ = os.MkdirAll(filepath.Join(root, "proc", "1", "fd"), 0o755)
+	if r := env.RunPCBAItem(context.Background(), "watchdog"); r.Pass {
+		t.Fatalf("watchdog without sysfs state and without fd holder must FAIL: %+v", r)
+	}
+
+	// 3. CONFIG_WATCHDOG_SYSFS 关闭，但 PID 1 真实持有 /proc/1/fd/9 -> /dev/watchdog0 -> PASS
+	if err := os.Symlink("/dev/watchdog0", filepath.Join(root, "proc", "1", "fd", "9")); err != nil {
+		t.Fatal(err)
+	}
+	if r := env.RunPCBAItem(context.Background(), "watchdog"); !r.Pass || !strings.Contains(r.Msg, "pid 1") {
+		t.Fatalf("watchdog held by pid 1 fd expected PASS, got: %+v", r)
+	}
+}

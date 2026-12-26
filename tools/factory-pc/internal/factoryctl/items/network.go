@@ -16,10 +16,101 @@ import (
 var (
 	reEthtoolSpeed  = regexp.MustCompile(`(?i)Speed:\s*(\d+)\s*(Mb/s|Gb/s)`)
 	reEthtoolDuplex = regexp.MustCompile(`(?i)Duplex:\s*([A-Za-z]+)`)
+	rePHYRegLine    = regexp.MustCompile(`(?m)^\s*(\d+)\s*:\s*(?:0x)?([0-9a-fA-F]+)\b`)
+	rePingStats     = regexp.MustCompile(`(?i)(\d+)\s+packets\s+transmitted,\s*(\d+)\s+(?:packets\s+)?received`)
 	rePacketLoss    = regexp.MustCompile(`([0-9.]+%\s+packet\s+loss)`)
 )
 
-// NICSpeedDuplex 按 sysfs -> ethtool -> dmesg 三级回退读取链路速率与双工，特判 cdc_ether 双工。
+// DecodePHYRegisters 解析 Linux /sys/class/net/<nic>/phydev/phy_registers 的 IEEE 802.3 MII/GMII 寄存器，
+// 用于 rk_gmac-dwmac 等在 sysfs speed/duplex 报 EINVAL、ethtool 无数据且 dmesg 轮转后的可靠链路速率/双工判定。
+func DecodePHYRegisters(raw string) (speed int, duplex string, ok bool) {
+	var regs [32]uint16
+	var hasReg [32]bool
+	for _, m := range rePHYRegLine.FindAllStringSubmatch(raw, -1) {
+		idx, err1 := strconv.Atoi(m[1])
+		val, err2 := strconv.ParseUint(m[2], 16, 16)
+		if err1 != nil || err2 != nil || idx < 0 || idx >= len(regs) {
+			continue
+		}
+		regs[idx] = uint16(val)
+		hasReg[idx] = true
+	}
+	if !hasReg[0] || !hasReg[1] {
+		return 0, "", false
+	}
+	// BMSR bit2 (0x0004): Link Status
+	if regs[1]&0x0004 == 0 {
+		return 0, "", false
+	}
+
+	// BMCR bit12 (0x1000): Auto-Negotiation Enable
+	if regs[0]&0x1000 != 0 {
+		// BMSR bit5 (0x0020): Auto-Negotiation Complete
+		if regs[1]&0x0020 == 0 {
+			return 0, "", false
+		}
+		// BMSR bit8 (0x0100): Extended Status (1000M capability)；百兆 FEPHY 此位为 0 且 Reg9/10 常为 0xffff，绝不可误判千兆
+		if regs[1]&0x0100 != 0 && hasReg[9] && hasReg[10] && regs[9] != 0xffff && regs[10] != 0xffff {
+			gigaCommon := (regs[10] >> 2) & regs[9]
+			if gigaCommon&0x0200 != 0 {
+				return 1000, "full", true
+			}
+			if gigaCommon&0x0100 != 0 {
+				return 1000, "half", true
+			}
+		}
+		if hasReg[4] && hasReg[5] {
+			common := regs[4] & regs[5]
+			switch {
+			case common&0x0100 != 0:
+				return 100, "full", true
+			case common&0x0080 != 0:
+				return 100, "half", true
+			case common&0x0040 != 0:
+				return 10, "full", true
+			case common&0x0020 != 0:
+				return 10, "half", true
+			}
+		}
+		return 0, "", false
+	}
+
+	// 自动协商关闭：从 BMCR (Reg 0) 解码强制速率（bit6/bit13）与双工（bit8）
+	duplex = "half"
+	if regs[0]&0x0100 != 0 {
+		duplex = "full"
+	}
+	bit6 := regs[0]&0x0040 != 0
+	bit13 := regs[0]&0x2000 != 0
+	switch {
+	case bit6 && !bit13:
+		return 1000, duplex, true
+	case !bit6 && bit13:
+		return 100, duplex, true
+	case !bit6 && !bit13:
+		return 10, duplex, true
+	default:
+		return 0, "", false
+	}
+}
+
+func pingSucceeded(combined string, err error) bool {
+	if err != nil {
+		return false
+	}
+	if !strings.Contains(combined, " 0% packet loss") {
+		return false
+	}
+	m := rePingStats.FindStringSubmatch(combined)
+	if len(m) != 3 {
+		return false
+	}
+	tx, err1 := strconv.Atoi(m[1])
+	rx, err2 := strconv.Atoi(m[2])
+	return err1 == nil && err2 == nil && tx >= 1 && rx == tx
+}
+
+// NICSpeedDuplex 按 sysfs -> ethtool -> phydev/phy_registers -> dmesg 四级回退读取链路速率与双工，特判 cdc_ether 双工。
 func (e *Env) NICSpeedDuplex(ctx context.Context, iface string) (int, string) {
 	netDir := e.sysPath(filepath.Join("/sys/class/net", iface))
 	speed := 0
@@ -47,6 +138,16 @@ func (e *Env) NICSpeedDuplex(ctx context.Context, iface string) (int, string) {
 			if duplex == "" || duplex == "unknown" {
 				if dm := reEthtoolDuplex.FindStringSubmatch(out); len(dm) == 2 {
 					duplex = strings.ToLower(strings.TrimSpace(dm[1]))
+				}
+			}
+		}
+	}
+	if speed <= 0 {
+		if phyRaw, perr := e.readFile(filepath.Join(netDir, "phydev", "phy_registers")); perr == nil {
+			if sp, dp, ok := DecodePHYRegisters(string(phyRaw)); ok && sp > 0 {
+				speed = sp
+				if (duplex == "" || duplex == "unknown") && dp != "" {
+					duplex = dp
 				}
 			}
 		}
@@ -322,7 +423,7 @@ func (e *Env) checkNIC(ctx context.Context, iface string, minSpeed int, pingTarg
 	for try := 1; try <= pingTries; try++ {
 		out, serr, perr := e.runner().Run(ctx, "ping", "-c", strconv.Itoa(pingCount), "-i", "0.2", "-W", "1", "-I", iface, target)
 		combined := out + "\n" + serr
-		if perr == nil && strings.Contains(combined, " 0% packet loss") && !strings.Contains(combined, "0 packets transmitted") {
+		if pingSucceeded(combined, perr) {
 			return Result{Pass: true, Msg: fmt.Sprintf("%s %dM/%s, ping %s 0%% loss (try %d)", iface, speed, duplex, target, try)}
 		}
 		if m := rePacketLoss.FindStringSubmatch(combined); len(m) == 2 {

@@ -247,6 +247,35 @@ func TestBuiltinUSB2PortDedupFloatSpeedUSB3ExcludeSATAAndNPUMultiCore(t *testing
 		t.Fatalf("unexpected NPU args: %v", npuArgs[0])
 	}
 
+	// 真机 Bug4：npu 输出 0 runs / 全零 hash / avg nanms 时即使退出码 0 也必须判 FAIL！
+	env.Spec.NPU.CoreCount = 1
+	for _, badOut := range []string{
+		"0 runs identical, hash 0000000000000000, avg nanms",
+		"10 runs identical, hash 0000000000000000, avg 2.1ms",
+		"10 runs identical, hash 1234abcd, avg nanms",
+		"ok",
+	} {
+		out := badOut
+		env.Runner = stubRunner{fn: func(_ context.Context, _ string, _ ...string) (string, string, error) {
+			return out, "", nil
+		}}
+		if r := env.RunPCBAItem(context.Background(), "npu"); r.Pass {
+			t.Fatalf("npu output %q must FAIL, got: %+v", badOut, r)
+		}
+	}
+	// 单核正常输出应传位置参数 loops 并 PASS
+	var singleArgs []string
+	env.Runner = stubRunner{fn: func(_ context.Context, _ string, args ...string) (string, string, error) {
+		singleArgs = append([]string(nil), args...)
+		return "10 runs identical, hash 9876543210fedcba, avg 3.2ms", "", nil
+	}}
+	if r := env.RunPCBAItem(context.Background(), "npu"); !r.Pass {
+		t.Fatalf("single-core NPU expected PASS, got: %+v", r)
+	}
+	if len(singleArgs) != 2 || singleArgs[1] != "10" {
+		t.Fatalf("single-core NPU expected positional loops=10, got %v", singleArgs)
+	}
+
 	// IPC factory-qc 全参数能力化构造
 	qcArgs := BuildIPCQCArgs(IPCQCSpec{
 		Bin:          "/usr/local/lib/factory-ctl/factory-qc",
@@ -364,14 +393,51 @@ func TestPureGoNetworkRouteParsingSecondaryExclusionPingAndPluginEnv(t *testing.
 	if sec := env.findSecondaryNIC([]string{"r8152"}); sec != "eth1" {
 		t.Fatalf("findSecondaryNIC must skip primary end0 and return eth1, got %q", sec)
 	}
-	// P2-5：ping 输出 "0 packets transmitted" 时即使带 "0% packet loss" 也必须 FAIL
+	// P2-5 + 真机 Bug1：ping 输出 "0 packets transmitted" 必须 FAIL；"20 packets transmitted, 20 received, 0% packet loss"（含子串 "0 packets transmitted"）与 BusyBox 格式必须 PASS！
 	if r := env.RunPCBAItem(context.Background(), "eth"); r.Pass {
 		t.Fatalf("eth ping with 0 packets transmitted must FAIL: %+v", r)
 	}
-	// 正常 ping 成功
-	pingOut = "5 packets transmitted, 5 received, 0% packet loss"
-	if r := env.RunPCBAItem(context.Background(), "eth"); !r.Pass || !strings.Contains(r.Msg, "10.0.0.1") {
-		t.Fatalf("eth ping with pure-Go route gateway expected PASS, got: %+v", r)
+	for _, okOut := range []string{
+		"20 packets transmitted, 20 received, 0% packet loss, time 3824ms",
+		"20 packets transmitted, 20 packets received, 0% packet loss",
+		"10 packets transmitted, 10 received, 0% packet loss",
+	} {
+		pingOut = okOut
+		if r := env.RunPCBAItem(context.Background(), "eth"); !r.Pass || !strings.Contains(r.Msg, "10.0.0.1") {
+			t.Fatalf("eth ping %q expected PASS, got: %+v", okOut, r)
+		}
+	}
+	// 部分丢包或 rx!=tx 必须 FAIL
+	pingOut = "20 packets transmitted, 19 received, 5% packet loss"
+	if r := env.RunPCBAItem(context.Background(), "eth"); r.Pass {
+		t.Fatalf("eth ping with packet loss must FAIL: %+v", r)
+	}
+
+	// 真机 Bug2：IEEE 802.3 phydev/phy_registers 解码（实采两块 1126B 真机寄存器样本 + 强制速率 + Link Down）
+	const rtl8211fRegs = "0: 0x1040\n1: 0x79ad\n4: 0xde1\n5: 0xd1e1\n9: 0x200\n10: 0x3800\n"
+	if sp, dp, ok := DecodePHYRegisters(rtl8211fRegs); !ok || sp != 1000 || dp != "full" {
+		t.Fatalf("RTL8211F phy_registers expected 1000/full, got %d/%s ok=%v", sp, dp, ok)
+	}
+	// 百兆 FEPHY：bit8 ExtStatus=0 且 Reg 9/10=0xffff，绝不可误判千兆
+	const fephyRegs = "0: 0x1000\n1: 0x782d\n4: 0xde1\n5: 0xd1e1\n9: 0xffff\n10: 0xffff\n"
+	if sp, dp, ok := DecodePHYRegisters(fephyRegs); !ok || sp != 100 || dp != "full" {
+		t.Fatalf("Rockchip FEPHY phy_registers expected 100/full (must not misread 0xffff as 1000M), got %d/%s ok=%v", sp, dp, ok)
+	}
+	// 强制速率（关闭自协商）：100M full (BMCR=0x2100)
+	if sp, dp, ok := DecodePHYRegisters("0: 0x2100\n1: 0x7804\n"); !ok || sp != 100 || dp != "full" {
+		t.Fatalf("forced 100M/full expected 100/full, got %d/%s ok=%v", sp, dp, ok)
+	}
+	// Link Down (BMSR bit2=0)
+	if sp, dp, ok := DecodePHYRegisters("0: 0x1040\n1: 0x7989\n9: 0x200\n10: 0x3800\n"); ok || sp != 0 {
+		t.Fatalf("link down expected ok=false, got %d/%s ok=%v", sp, dp, ok)
+	}
+	// 验证 NICSpeedDuplex 在 sysfs speed 失效、ethtool/dmesg 均无数据时经 phydev/phy_registers 成功解出 1000M/full
+	_ = os.Remove(filepath.Join(root, "sys", "class", "net", "end0", "speed"))
+	_ = os.Remove(filepath.Join(root, "sys", "class", "net", "end0", "duplex"))
+	_ = os.MkdirAll(filepath.Join(root, "sys", "class", "net", "end0", "phydev"), 0o755)
+	_ = os.WriteFile(filepath.Join(root, "sys", "class", "net", "end0", "phydev", "phy_registers"), []byte(rtl8211fRegs), 0o644)
+	if sp, dp := env.NICSpeedDuplex(context.Background(), "end0"); sp != 1000 || dp != "full" {
+		t.Fatalf("NICSpeedDuplex phy_registers fallback expected 1000/full, got %d/%s", sp, dp)
 	}
 
 	// P1-9：hdmi 插件透传 HDMI_REQUIRED=0 / HDMI_REQUIRED=1

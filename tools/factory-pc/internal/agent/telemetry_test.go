@@ -426,3 +426,24 @@ func TestVerifyCertCachedGenerationPreventsStaleOverwrite(t *testing.T) {
 		t.Fatalf("expected fresh verify ok after generation bump, got ok=%v note=%q", ok2, note2)
 	}
 }
+
+func TestProbeNICSpeedFallsBackToPHYRegistersWithoutExec(t *testing.T) {
+	srv, err := NewServer(Options{
+		Board:    "rv1126b-sata",
+		OSFamily: "nvr-os",
+		ReadFile: func(path string) ([]byte, error) {
+			if strings.HasSuffix(path, "/phydev/phy_registers") {
+				return []byte("0: 0x1040\n1: 0x79ad\n4: 0xde1\n5: 0xd1e1\n9: 0x200\n10: 0x3800\n"), nil
+			}
+			return nil, os.ErrNotExist
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.exec = nil
+	sp := srv.probeNICSpeedUncached(context.Background(), "end0", "/sys/class/net/end0/speed", true, nil, nil)
+	if sp != 1000 {
+		t.Fatalf("probeNICSpeedUncached via phy_registers expected 1000, got %d", sp)
+	}
+}

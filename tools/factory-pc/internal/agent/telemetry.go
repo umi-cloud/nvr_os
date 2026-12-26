@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"factory-pc/internal/factoryctl/items"
 	"factory-pc/internal/proto"
 )
 
@@ -185,19 +186,31 @@ func (s *Server) probeNICSpeedUncached(ctx context.Context, name, speedPath stri
 			return sp
 		}
 	}
-	if !carrier || s.exec == nil {
+	if !carrier {
 		return 0
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ethCtx, cancelEth := context.WithTimeout(ctx, 2*time.Second)
-	ethOut, _, ethErr := s.exec.Run(ethCtx, "ethtool", name)
-	cancelEth()
-	if ethErr == nil {
-		if sp := parseEthtoolSpeedMbps(ethOut); sp > 0 {
+	if s.exec != nil {
+		ethCtx, cancelEth := context.WithTimeout(ctx, 2*time.Second)
+		ethOut, _, ethErr := s.exec.Run(ethCtx, "ethtool", name)
+		cancelEth()
+		if ethErr == nil {
+			if sp := parseEthtoolSpeedMbps(ethOut); sp > 0 {
+				return sp
+			}
+		}
+	}
+	// IEEE 802.3 phydev/phy_registers 解码（无需 fork，解决 rk_gmac-dwmac 在 dmesg 轮转后报 0M 的真机缺陷）
+	phyRegPath := filepath.Join(filepath.Dir(speedPath), "phydev", "phy_registers")
+	if phyRaw, perr := s.readFile(phyRegPath); perr == nil {
+		if sp, _, ok := items.DecodePHYRegisters(string(phyRaw)); ok && sp > 0 {
 			return sp
 		}
+	}
+	if s.exec == nil {
+		return 0
 	}
 	if dmesgLoaded != nil && !*dmesgLoaded {
 		dmCtx, cancelDM := context.WithTimeout(ctx, 2*time.Second)

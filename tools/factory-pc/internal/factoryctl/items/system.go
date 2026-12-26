@@ -6,11 +6,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
+
+var reNPUResult = regexp.MustCompile(`(?i)(\d+)\s+runs\s+identical(?:\s*\([^)]*\))?,\s*hash\s+([0-9a-f]+)`)
 
 func (e *Env) runBoard() Result {
 	gotBoard, err := e.readTrimmed(e.BoardFile)
@@ -346,6 +349,28 @@ func (e *Env) runTEE(ctx context.Context) Result {
 	return Result{Pass: true, Msg: "OP-TEE + nvr-tee-seal ok"}
 }
 
+func validateNPUOutput(line string) error {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return fmt.Errorf("npu-check produced empty output")
+	}
+	if strings.Contains(strings.ToLower(trimmed), "nan") {
+		return fmt.Errorf("npu-check invalid output (contains nan): %s", trimmed)
+	}
+	m := reNPUResult.FindStringSubmatch(trimmed)
+	if len(m) != 3 {
+		return fmt.Errorf("npu-check unexpected output (missing runs/hash): %s", trimmed)
+	}
+	runs, err := strconv.Atoi(m[1])
+	if err != nil || runs < 1 {
+		return fmt.Errorf("npu-check invalid runs=%q (need >=1): %s", m[1], trimmed)
+	}
+	if strings.Trim(strings.ToLower(m[2]), "0") == "" {
+		return fmt.Errorf("npu-check output hash is all-zero: %s", trimmed)
+	}
+	return nil
+}
+
 func (e *Env) runNPU(ctx context.Context) Result {
 	if e.Spec.NPU == nil || strings.TrimSpace(e.Spec.NPU.Bin) == "" || strings.TrimSpace(e.Spec.NPU.Model) == "" {
 		return Result{Pass: false, Msg: "npu binary or model not configured"}
@@ -363,44 +388,115 @@ func (e *Env) runNPU(ctx context.Context) Result {
 		loops = 10
 	}
 	cores := e.Spec.NPU.CoreCount
+	var out, serr string
+	var err error
 	if cores <= 1 {
-		out, serr, err := e.runner().Run(ctx, bin, model, "--loops", strconv.Itoa(loops))
-		if err != nil {
-			return Result{Pass: false, Msg: nonEmptyOr(lastLine(out), strings.TrimSpace(serr), err.Error())}
-		}
-		return Result{Pass: true, Msg: nonEmptyOr(lastLine(out), "npu ok")}
+		// 位置参数 loops 同时兼容新版 npu-check.c 与板上既有单核 npu-check 二进制
+		out, serr, err = e.runner().Run(ctx, bin, model, strconv.Itoa(loops))
+	} else {
+		// 多核 NPU（RK3576=2 / RK3588=3）：通过 --cores N 单进程全核轮测并跨核校验输出哈希一致
+		out, serr, err = e.runner().Run(ctx, bin, model, "--loops", strconv.Itoa(loops), "--cores", strconv.Itoa(cores))
 	}
-
-	// 多核 NPU（RK3576=2 / RK3588=3）：通过 --cores N 单进程全核轮测并跨核校验输出哈希一致
-	out, serr, err := e.runner().Run(ctx, bin, model, "--loops", strconv.Itoa(loops), "--cores", strconv.Itoa(cores))
+	line := lastLine(out)
 	if err != nil {
-		return Result{Pass: false, Msg: fmt.Sprintf("%d-core npu failed: %s", cores, nonEmptyOr(lastLine(out), strings.TrimSpace(serr), err.Error()))}
+		return Result{Pass: false, Msg: nonEmptyOr(line, strings.TrimSpace(serr), err.Error())}
 	}
-	return Result{Pass: true, Msg: nonEmptyOr(lastLine(out), fmt.Sprintf("%d cores npu ok", cores))}
+	if verr := validateNPUOutput(line); verr != nil {
+		return Result{Pass: false, Msg: verr.Error()}
+	}
+	return Result{Pass: true, Msg: line}
 }
 
-// runWatchdog 直接校验 /sys/class/watchdog/watchdog0/state == "active"（不再只看 systemd 配置假通过）。
+// runWatchdog 优先校验 /sys/class/watchdog/watchdog0/state == "active"；
+// 若内核未开启 CONFIG_WATCHDOG_SYSFS（state 文件 ENOENT），自动回退扫描 /proc/1/fd 与 /proc/[0-9]*/fd 验证进程真实持有 /dev/watchdog*。
 func (e *Env) runWatchdog() Result {
 	if e.Spec.Watchdog == nil {
 		return Result{Pass: true, Msg: "watchdog not configured (optional)"}
 	}
-	devPath := e.sysPath("/dev/watchdog0")
-	info, err := os.Stat(devPath)
-	if err != nil || !isCharDev(info) {
-		return Result{Pass: false, Msg: "no /dev/watchdog0"}
+	devNode := ""
+	for _, cand := range []string{"/dev/watchdog0", "/dev/watchdog"} {
+		if info, err := os.Stat(e.sysPath(cand)); err == nil && isCharDev(info) {
+			devNode = cand
+			break
+		}
 	}
+	if devNode == "" {
+		return Result{Pass: false, Msg: "no /dev/watchdog0 or /dev/watchdog"}
+	}
+
 	statePath := strings.TrimSpace(e.Spec.Watchdog.SysfsState)
 	if statePath == "" {
 		statePath = "/sys/class/watchdog/watchdog0/state"
 	}
 	stateVal, err := e.readTrimmed(e.sysPath(statePath))
-	if err != nil {
+	if err == nil {
+		if e.Spec.Watchdog.ExpectActive && stateVal != "active" {
+			return Result{Pass: false, Msg: fmt.Sprintf("watchdog0 state=%q, expected active", stateVal)}
+		}
+		return Result{Pass: true, Msg: fmt.Sprintf("watchdog0 state=%s", stateVal)}
+	}
+	if !os.IsNotExist(err) {
 		return Result{Pass: false, Msg: fmt.Sprintf("cannot read %s: %v", statePath, err)}
 	}
-	if e.Spec.Watchdog.ExpectActive && stateVal != "active" {
-		return Result{Pass: false, Msg: fmt.Sprintf("watchdog0 state=%q, expected active", stateVal)}
+
+	// CONFIG_WATCHDOG_SYSFS 未开启：通过 /proc/<pid>/fd 软链真实校验喂狗进程已打开 /dev/watchdog*
+	holderPID, holderTarget := e.findWatchdogFDHolder()
+	if holderPID > 0 {
+		return Result{Pass: true, Msg: fmt.Sprintf("watchdog active (pid %d holds %s)", holderPID, holderTarget)}
 	}
-	return Result{Pass: true, Msg: fmt.Sprintf("watchdog0 state=%s", stateVal)}
+	if e.Spec.Watchdog.ExpectActive {
+		return Result{Pass: false, Msg: fmt.Sprintf("%s present but sysfs state missing and no process holds /dev/watchdog*", devNode)}
+	}
+	return Result{Pass: true, Msg: fmt.Sprintf("%s present (no active holder, expect_active=false)", devNode)}
+}
+
+func (e *Env) findWatchdogFDHolder() (int, string) {
+	procDir := e.sysPath("/proc")
+	checkPID := func(pid int) (string, bool) {
+		fdDir := filepath.Join(procDir, strconv.Itoa(pid), "fd")
+		entries, err := os.ReadDir(fdDir)
+		if err != nil {
+			return "", false
+		}
+		for _, ent := range entries {
+			target, rerr := os.Readlink(filepath.Join(fdDir, ent.Name()))
+			if rerr != nil {
+				continue
+			}
+			clean := filepath.Clean(target)
+			if clean == "/dev/watchdog0" || clean == "/dev/watchdog" ||
+				strings.HasSuffix(clean, "/dev/watchdog0") || strings.HasSuffix(clean, "/dev/watchdog") {
+				return target, true
+			}
+		}
+		return "", false
+	}
+
+	// 优先检查 PID 1（systemd RuntimeWatchdog / Buildroot init）
+	if target, ok := checkPID(1); ok {
+		return 1, target
+	}
+	entries, err := os.ReadDir(procDir)
+	if err != nil {
+		return 0, ""
+	}
+	pids := make([]int, 0, len(entries))
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		pid, perr := strconv.Atoi(ent.Name())
+		if perr == nil && pid > 1 {
+			pids = append(pids, pid)
+		}
+	}
+	sort.Ints(pids)
+	for _, pid := range pids {
+		if target, ok := checkPID(pid); ok {
+			return pid, target
+		}
+	}
+	return 0, ""
 }
 
 func errString(err error) string {
