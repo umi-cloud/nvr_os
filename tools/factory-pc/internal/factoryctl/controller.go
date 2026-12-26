@@ -240,8 +240,13 @@ func (c *Controller) itemEnv() *items.Env {
 			return err
 		},
 		LEDCheck: func() error {
-			if strings.TrimSpace(c.LED.SysfsDir) == "" {
-				return nil
+			dir := strings.TrimSpace(c.LED.SysfsDir)
+			if dir == "" {
+				return fmt.Errorf("led sysfs_dir not configured")
+			}
+			info, err := os.Stat(dir)
+			if err != nil || !info.IsDir() {
+				return fmt.Errorf("led sysfs dir missing: %s", dir)
 			}
 			return c.LED.Set("busy")
 		},
@@ -289,8 +294,7 @@ func (c *Controller) hasGlobalIPv4(ctx context.Context) bool {
 	if c.HasGlobalIPv4Fn != nil {
 		return c.HasGlobalIPv4Fn(ctx)
 	}
-	out, _, err := c.runner().Run(ctx, "ip", "-4", "-o", "addr", "show", "scope", "global")
-	return err == nil && strings.Contains(out, " inet ")
+	return items.HasAnyGlobalIPv4()
 }
 
 func (c *Controller) execPowerAction(action string) error {
@@ -466,10 +470,11 @@ func (c *Controller) RunTests(ctx context.Context, requested []string) (board.Te
 		if timedOut {
 			res = items.Result{Pass: false, Msg: fmt.Sprintf("timeout after %ds", int(to.Seconds()))}
 		}
+		// 非 skip_items 测项（如可选硬件未装）绝不以 skip=true 写入 results.jsonl，避免误判 FullPass=false
 		it := board.ItemResult{
 			Item: name,
 			Pass: res.Pass,
-			Skip: res.Skip,
+			Skip: false,
 			Msg:  res.Msg,
 			Sec:  sec,
 		}

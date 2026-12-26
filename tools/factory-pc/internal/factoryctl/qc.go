@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -238,6 +239,12 @@ func (c *Controller) runExternalQC(ctx context.Context, sn string) (failedItems 
 	binPath := c.Paths.InRoot(c.Cfg.Hardware.IPCQC.Bin)
 	out, serr, rerr := c.runner().Run(runCtx, binPath, args...)
 	isTO := errors.Is(runCtx.Err(), context.DeadlineExceeded)
+	if !isTO && rerr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(rerr, &exitErr) && exitErr.ExitCode() == ExitTimeout {
+			isTO = true
+		}
+	}
 
 	// 读取外部插件写出的 qc.json 汇总失败项
 	var rep qcReportDoc
@@ -248,6 +255,9 @@ func (c *Controller) runExternalQC(ctx context.Context, sn string) (failedItems 
 				failedItems = append(failedItems, it.Name)
 			}
 		}
+	}
+	if !isTO && strings.EqualFold(rep.State, "timeout") {
+		isTO = true
 	}
 
 	if isTO {

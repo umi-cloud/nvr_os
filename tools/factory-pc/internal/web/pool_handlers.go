@@ -149,13 +149,14 @@ func (s *Server) handlePoolExport(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(content))
 }
 
-// handlePoolReconcile 一键核销补账：将板端已确认 pcba-pass && cert_verified 但号池仍停留在 reserved 的记录置为 used 并补记 PASS 台账。
+// handlePoolReconcile 一键核销补账：将板端已确认 pcba-pass && cert_verified 但号池仍停留在 reserved 的记录先写台账再置为 used。
 func (s *Server) handlePoolReconcile(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "仅支持 POST"})
 		return
 	}
-	if !s.ensurePoolIdle(w) {
+	if s.Pool == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "号池功能未初始化"})
 		return
 	}
 	var body struct {
@@ -164,12 +165,18 @@ func (s *Server) handlePoolReconcile(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	targetSN := strings.ToUpper(strings.TrimSpace(body.SN))
 
+	op, ok := s.beginGlobalAction()
+	if !ok {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "当前有写号/签发/出货或核销任务正在执行，请稍后再试", "code": "busy"})
+		return
+	}
+	defer s.endAction()
+
 	s.mu.RLock()
 	boardList := make([]workflow.BoardSnapshot, 0, len(s.boards))
 	for _, b := range s.boards {
 		boardList = append(boardList, b)
 	}
-	op := s.operator
 	s.mu.RUnlock()
 
 	pending := s.detectPendingReconcile(boardList)
@@ -191,10 +198,7 @@ func (s *Server) handlePoolReconcile(w http.ResponseWriter, r *http.Request) {
 
 	reconciled := make([]string, 0, len(targets))
 	for _, item := range targets {
-		if err := s.Pool.MarkUsed(item.SN, "", item.Board, op); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "号池核销失败: " + err.Error()})
-			return
-		}
+		// 先落盘台账再核销号池：若台账写入失败则号池仍维持 reserved，保留待核对告警以便重试
 		if _, err := lw.Append(ledger.Record{
 			Station:     "pcba",
 			Board:       item.Board,
@@ -209,6 +213,10 @@ func (s *Server) handlePoolReconcile(w http.ResponseWriter, r *http.Request) {
 			Operator:    op,
 		}); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "补记台账失败: " + err.Error()})
+			return
+		}
+		if err := s.Pool.MarkUsed(item.SN, "", item.Board, op); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "号池核销失败（台账已补记）: " + err.Error()})
 			return
 		}
 		reconciled = append(reconciled, item.SN)

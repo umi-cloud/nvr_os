@@ -150,15 +150,17 @@ type Env struct {
 	PluginDir   string
 	RootDir     string // 仅测试时覆写（默认 "/"）
 
-	Runner      Runner
-	ReadFile    func(path string) ([]byte, error)
-	WriteFile   func(path string, data []byte, perm os.FileMode) error
-	IsMounted   func(path string) bool
-	ReadBlockMB func(ctx context.Context, devPath string, mb int) (int, error)
-	Sleep       func(ctx context.Context, d time.Duration) error
-	Now         func() time.Time
-	CertVerify  func(ctx context.Context, sn string) error
-	LEDCheck    func() error
+	Runner                      Runner
+	ReadFile                    func(path string) ([]byte, error)
+	WriteFile                   func(path string, data []byte, perm os.FileMode) error
+	IsMounted                   func(path string) bool
+	ReadBlockMB                 func(ctx context.Context, devPath string, mb int) (int, error)
+	InterfaceHasIPv4            func(iface string) bool
+	AllowBufferedDirectFallback bool // 仅单元测试在 tmpfs 目录运行时开启
+	Sleep                       func(ctx context.Context, d time.Duration) error
+	Now                         func() time.Time
+	CertVerify                  func(ctx context.Context, sn string) error
+	LEDCheck                    func() error
 }
 
 func (e *Env) runner() Runner {
@@ -227,7 +229,7 @@ func (e *Env) readBlockMB(ctx context.Context, devPath string, mb int) (int, err
 	if e.ReadBlockMB != nil {
 		return e.ReadBlockMB(ctx, devPath, mb)
 	}
-	speed, _, err := directReadBytes(ctx, devPath, mb)
+	speed, _, err := directReadBytes(ctx, devPath, mb, false)
 	return speed, err
 }
 

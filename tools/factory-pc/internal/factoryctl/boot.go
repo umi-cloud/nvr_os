@@ -41,21 +41,14 @@ func (c *Controller) Boot(ctx context.Context, cfgErr error) (BootResult, error)
 	// 2. 等待 /dev/vendor_storage 就绪（<=5s）
 	vendorReady := c.waitVendorReady(ctx)
 	if !vendorReady {
-		if HasValidDeviceCert(c.Paths.CertsDir()) {
-			warn := "vendor_storage timed out, but valid device certificate exists under " + c.Paths.CertsDir() + "; allowing normal boot"
-			log.Printf("factory-ctl boot WARN: %s", warn)
-			_ = AtomicWriteFile(c.Paths.ModeFile(), []byte("normal\n"), 0o644)
-			return BootResult{Mode: "normal", Warning: warn}, nil
-		}
-		_ = AtomicWriteFile(c.Paths.ModeFile(), []byte("novendor\n"), 0o644)
-		_ = AtomicWriteFile(c.Paths.ActiveFile(), []byte("1\n"), 0o644)
-		// 严禁写 agent-enabled，消除 novendor 死循环重启
-		c.setLED("fail", true)
-		return BootResult{Mode: "novendor", Active: true, AgentEnabled: false}, nil
+		return c.handleVendorUnavailable("vendor_storage timed out")
 	}
 
-	stage, _ := c.Vendor.ReadStage(ctx)
-	sn, _ := c.Vendor.ReadSN(ctx)
+	stage, stErr := c.Vendor.ReadStage(ctx)
+	sn, snErr := c.Vendor.ReadSN(ctx)
+	if stErr != nil || snErr != nil {
+		return c.handleVendorUnavailable(fmt.Sprintf("vendor_storage read error (stage=%v sn=%v)", stErr, snErr))
+	}
 	stage = strings.TrimSpace(stage)
 	sn = strings.TrimSpace(sn)
 
@@ -73,7 +66,7 @@ func (c *Controller) Boot(ctx context.Context, cfgErr error) (BootResult, error)
 	if cfgErr != nil || c.Cfg == nil {
 		_ = AtomicWriteFile(c.Paths.ModeFile(), []byte("unknown\n"), 0o644)
 		_ = AtomicWriteFile(c.Paths.ActiveFile(), []byte("1\n"), 0o644)
-		c.setLED("fail", true)
+		c.setFaultLED()
 		return BootResult{
 			Stage:        stage,
 			SN:           sn,
@@ -117,6 +110,35 @@ func (c *Controller) Boot(ctx context.Context, cfgErr error) (BootResult, error)
 		c.setLED("busy", true)
 	}
 	return BootResult{Stage: stage, SN: sn, Mode: mode, Active: true, AgentEnabled: true}, nil
+}
+
+func (c *Controller) handleVendorUnavailable(reason string) (BootResult, error) {
+	if HasValidDeviceCert(c.Paths.CertsDir()) {
+		warn := reason + ", but valid device certificate exists under " + c.Paths.CertsDir() + "; allowing normal boot"
+		log.Printf("factory-ctl boot WARN: %s", warn)
+		_ = AtomicWriteFile(c.Paths.ModeFile(), []byte("normal\n"), 0o644)
+		return BootResult{Mode: "normal", Warning: warn}, nil
+	}
+	_ = AtomicWriteFile(c.Paths.ModeFile(), []byte("novendor\n"), 0o644)
+	_ = AtomicWriteFile(c.Paths.ActiveFile(), []byte("1\n"), 0o644)
+	// 严禁写 agent-enabled，消除 novendor 死循环重启
+	c.setFaultLED()
+	return BootResult{Mode: "novendor", Active: true, AgentEnabled: false, Warning: reason}, nil
+}
+
+// setFaultLED 在进入 novendor/unknown 故障态时点亮故障灯；若配置缺失导致 SysfsDir 为空，自动探测常见默认 LED。
+func (c *Controller) setFaultLED() {
+	if strings.TrimSpace(c.LED.SysfsDir) != "" {
+		c.setLED("fail", true)
+		return
+	}
+	for _, cand := range []string{"/sys/class/leds/red", "/sys/class/leds/work-led", "/sys/class/leds/blue"} {
+		dir := c.Paths.InRoot(cand)
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			_ = (LEDController{SysfsDir: dir}).Set("fail")
+			return
+		}
+	}
 }
 
 func (c *Controller) sampleRTCBootEpoch() {

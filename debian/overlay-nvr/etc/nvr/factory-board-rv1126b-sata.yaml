@@ -86,8 +86,8 @@ aging:
     - name: ddr
       cmd: ["/usr/local/bin/memtester", "768M", "1"]
       workers: 3                      # 合计 2.3GB 真实压测
-      round_timeout_sec: 3600
-      stall_timeout_sec: 3900
+      round_timeout_sec: 5400
+      stall_timeout_sec: 5700
     - name: npu
       cmd: ["/usr/local/lib/factory-ctl/npu-check", "/usr/local/lib/factory-ctl/npu-check-rv1126b.rknn", "--loops", "20"]
       workers: 1

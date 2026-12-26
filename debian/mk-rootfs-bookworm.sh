@@ -95,7 +95,8 @@ if [ -x overlay-nvr/usr/local/lib/nvr/nvr-edge ]; then
 		sudo ln -sfn factory-agent $TARGET_ROOTFS_DIR/usr/local/sbin/provision
 		echo -e "\033[36m factory-agent(linux/arm64) 已装入 /usr/local/sbin/factory-agent 并建 factory-ctl/provision 软链 \033[0m"
 	else
-		echo -e "\033[33m 未找到 $FACTORY_AGENT_BIN,请先运行 tools/factory-pc/build.sh 编入统一产测二进制 \033[0m"
+		echo -e "\033[31m 错误: 未找到 $FACTORY_AGENT_BIN,中止构建;请先运行 tools/factory-pc/build.sh 编入统一产测二进制 \033[0m" >&2
+		exit 1
 	fi
 	# cp -p 连属主一起保留,装进镜像就成了构建机的 UID 1000(builder/song)。
 	# 设备上 1000 可能是别的用户甚至不存在,系统文件必须归 root。
@@ -182,13 +183,13 @@ fi
 sudo sed -i 's/ --autologin root//' $TARGET_ROOTFS_DIR/usr/lib/systemd/system/serial-getty@.service
 
 # ssh root 密钥登录:公钥来自 debian/authorized_keys(公钥入库是安全的,私钥永远不入)
-# 装了公钥才会在 chroot 段禁用密码认证 —— 没有公钥就禁密码会造出一台谁也登不上的机器
-if [ -s authorized_keys ]; then
+# 装了有效公钥才会在 chroot 段锁定 root 并禁用密码认证 —— 没有有效公钥就禁密码会造出一台谁也登不上的机器
+if [ -f authorized_keys ] && grep -Eq '^(ssh-|ecdsa-sha2-|sk-)' authorized_keys; then
 	sudo install -d -m 700 $TARGET_ROOTFS_DIR/root/.ssh
 	sudo install -m 600 authorized_keys $TARGET_ROOTFS_DIR/root/.ssh/authorized_keys
-	echo -e "\033[36m ssh 公钥已装入($(grep -c . authorized_keys) 把) \033[0m"
+	echo -e "\033[36m ssh 公钥已装入($(grep -Ec '^(ssh-|ecdsa-sha2-|sk-)' authorized_keys) 把) \033[0m"
 else
-	echo -e "\033[33m 无 debian/authorized_keys,ssh 保持密码登录 \033[0m"
+	echo -e "\033[33m 无有效 debian/authorized_keys,ssh 保持开发回退密码登录 \033[0m"
 fi
 
 # WiFi/BT/NPU 等固件
@@ -444,7 +445,7 @@ ldconfig
 # - 有 /root/.ssh/authorized_keys（所有量产与标准镜像）：构建期直接 passwd -l root 锁定口令（/etc/shadow 为 !），
 #   并写入 10-key-only.conf 强制仅公钥登录；factory-ctl finish 只读核验该状态，兼容未来只读 rootfs。
 # - 仅当无 authorized_keys 时才给出开发回退（root/root + SSH 密码登录），此类镜像不可通过出货安全门禁。
-if [ -s /root/.ssh/authorized_keys ]; then
+if [ -f /root/.ssh/authorized_keys ] && grep -Eq '^(ssh-|ecdsa-sha2-|sk-)' /root/.ssh/authorized_keys; then
 	passwd -l root
 	cat > /etc/ssh/sshd_config.d/10-key-only.conf <<'SSHD'
 # 仅密钥登录；root 密码已在构建期通过 passwd -l root 锁定。
@@ -630,9 +631,12 @@ if [ -n "$BOARD_ID" ]; then
 		sudo install -m 644 -o root -g root \
 			"$TARGET_ROOTFS_DIR/etc/nvr/factory-board-${BOARD_ID}.yaml" \
 			"$TARGET_ROOTFS_DIR/etc/nvr/factory-board.yaml"
+		# 清理其余板型源模板,镜像内仅保留生效的 /etc/nvr/factory-board.yaml
+		sudo rm -f $TARGET_ROOTFS_DIR/etc/nvr/factory-board-*.yaml
 		echo -e "\033[36m 已装配产测板型配置: /etc/nvr/factory-board.yaml (<- factory-board-${BOARD_ID}.yaml) \033[0m"
 	else
-		echo -e "\033[33m 警告: 未找到 factory-board-${BOARD_ID}.yaml,板端产测 boot 将按 unknown 红灯阻断 \033[0m"
+		echo -e "\033[31m 错误: 未找到 factory-board-${BOARD_ID}.yaml,中止构建避免静默打包不可产测镜像 \033[0m" >&2
+		exit 1
 	fi
 	sudo sed -i '/^UMI_BOARD=/d; /^BOARD=/d' $TARGET_ROOTFS_DIR/etc/os-release
 	printf 'BOARD="%s"\n' "$BOARD_ID" | sudo tee -a $TARGET_ROOTFS_DIR/etc/os-release > /dev/null

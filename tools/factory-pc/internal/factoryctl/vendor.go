@@ -1,11 +1,9 @@
 package factoryctl
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -37,27 +35,22 @@ type CmdRunner interface {
 	Run(ctx context.Context, name string, args ...string) (stdout, stderr string, err error)
 }
 
-// OSRunner 使用 os/exec + 进程组执行受限命令。
+// OSRunner 使用独立进程组执行受限命令并在超时时 SIGTERM -> 5s -> SIGKILL 整组回收。
 type OSRunner struct{}
 
 func (OSRunner) Run(ctx context.Context, name string, args ...string) (string, string, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	ConfigureProcessGroup(cmd)
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	err := cmd.Run()
-	return outBuf.String(), errBuf.String(), err
+	return RunCommandWithPgid(ctx, name, args...)
 }
 
 // RealVendorStore 封装真实 /usr/local/sbin/vendor_storage + 原生 syscall.Sync/Fsync + 强回读校验。
 type RealVendorStore struct {
-	Cfg     VendorStorageConfig
-	Runner  CmdRunner
-	SyncFn  func()
-	FsyncFn func(path string) error
-	StatFn  func(path string) (os.FileInfo, error)
-	TempDir string
+	Cfg           VendorStorageConfig
+	Runner        CmdRunner
+	SyncFn        func()
+	FsyncFn       func(path string) error
+	StatFn        func(path string) (os.FileInfo, error)
+	DiscoverMMCFn func() []string
+	TempDir       string
 }
 
 func NewRealVendorStore(cfg VendorStorageConfig, runner CmdRunner) *RealVendorStore {
@@ -104,24 +97,51 @@ func (v *RealVendorStore) flush() error {
 	if fsyncFn == nil {
 		fsyncFn = FsyncPath
 	}
-	devs := v.Cfg.FlushBlockDevices
-	if len(devs) == 0 {
-		devs = discoverMMCBlockDevices()
+	statFn := v.StatFn
+	if statFn == nil {
+		statFn = os.Stat
 	}
-	var firstErr error
-	for _, dev := range devs {
-		dev = strings.TrimSpace(dev)
-		if dev == "" {
-			continue
+	discoverFn := v.DiscoverMMCFn
+	if discoverFn == nil {
+		discoverFn = discoverMMCBlockDevices
+	}
+
+	fsyncList := func(devs []string) (flushed int, firstErr error) {
+		for _, dev := range devs {
+			dev = strings.TrimSpace(dev)
+			if dev == "" {
+				continue
+			}
+			if _, err := statFn(dev); err != nil {
+				continue
+			}
+			if err := fsyncFn(dev); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			flushed++
 		}
-		if _, err := os.Stat(dev); err != nil {
-			continue
-		}
-		if err := fsyncFn(dev); err != nil && firstErr == nil {
-			firstErr = err
+		return flushed, firstErr
+	}
+
+	flushed, firstErr := fsyncList(v.Cfg.FlushBlockDevices)
+	if flushed == 0 {
+		// 配置路径全缺失或为空时，回退自动探测 eMMC 块设备 /dev/mmcblk[0-9]
+		fbFlushed, fbErr := fsyncList(discoverFn())
+		flushed += fbFlushed
+		if firstErr == nil {
+			firstErr = fbErr
 		}
 	}
-	return firstErr
+	if firstErr != nil {
+		return firstErr
+	}
+	if flushed == 0 {
+		return fmt.Errorf("no block device flushed for vendor storage (configured=%v)", v.Cfg.FlushBlockDevices)
+	}
+	return nil
 }
 
 func discoverMMCBlockDevices() []string {
@@ -148,6 +168,11 @@ var (
 	reMulticastMAC  = regexp.MustCompile(`^[0-9a-f][13579bdf]:`)
 )
 
+func vendorOpenOrFatalStderr(stderr string) bool {
+	ls := strings.ToLower(stderr)
+	return strings.Contains(ls, "open fail") || strings.Contains(ls, "failed to save")
+}
+
 func (v *RealVendorStore) readRawItem(ctx context.Context, itemID string) (string, error) {
 	tmp, err := os.CreateTemp(v.TempDir, "vendor-read-*")
 	if err != nil {
@@ -159,7 +184,13 @@ func (v *RealVendorStore) readRawItem(ctx context.Context, itemID string) (strin
 
 	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	_, _, _ = v.Runner.Run(runCtx, v.Cfg.Bin, "-r", itemID, "-t", "file", "-i", tmpPath)
+	_, stderr, err := v.Runner.Run(runCtx, v.Cfg.Bin, "-r", itemID, "-t", "file", "-i", tmpPath)
+	if err != nil {
+		return "", fmt.Errorf("vendor_storage read %s failed: %w (%s)", itemID, err, strings.TrimSpace(stderr))
+	}
+	if vendorOpenOrFatalStderr(stderr) {
+		return "", fmt.Errorf("vendor_storage read %s device error: %s", itemID, strings.TrimSpace(stderr))
+	}
 	raw, err := os.ReadFile(tmpPath)
 	if err != nil {
 		return "", err
@@ -181,8 +212,8 @@ func (v *RealVendorStore) WriteStage(ctx context.Context, stage string) error {
 	runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	_, stderr, err := v.Runner.Run(runCtx, v.Cfg.Bin, "-w", v.Cfg.StageItemID, "-t", "string", "-i", stage)
-	if err != nil {
-		return fmt.Errorf("vendor_storage write stage=%q failed: %w (%s)", stage, err, strings.TrimSpace(stderr))
+	if err != nil || vendorOpenOrFatalStderr(stderr) || strings.Contains(strings.ToLower(stderr), "vendor write error") {
+		return fmt.Errorf("vendor_storage write stage=%q failed: %v (%s)", stage, err, strings.TrimSpace(stderr))
 	}
 	if ferr := v.flush(); ferr != nil {
 		return fmt.Errorf("flush vendor storage after stage=%q: %w", stage, ferr)
@@ -215,7 +246,13 @@ func (v *RealVendorStore) ReadMACs(ctx context.Context) (string, string, error) 
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	out, _, _ := v.Runner.Run(runCtx, v.Cfg.Bin, "-r", "VENDOR_LAN_MAC_ID", "-t", "hex")
+	out, stderr, err := v.Runner.Run(runCtx, v.Cfg.Bin, "-r", "VENDOR_LAN_MAC_ID", "-t", "hex")
+	if err != nil {
+		return "", "", fmt.Errorf("vendor_storage read VENDOR_LAN_MAC_ID failed: %w (%s)", err, strings.TrimSpace(stderr))
+	}
+	if vendorOpenOrFatalStderr(stderr) {
+		return "", "", fmt.Errorf("vendor_storage read VENDOR_LAN_MAC_ID device error: %s", strings.TrimSpace(stderr))
+	}
 	hexStr := parseVendorMACHex(out)
 	var m1, m2 string
 	if len(hexStr) >= 12 {
@@ -271,11 +308,11 @@ func (v *RealVendorStore) WriteIdentity(ctx context.Context, sn, mac1, mac2 stri
 
 	runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if _, stderr, err := v.Runner.Run(runCtx, v.Cfg.Bin, "-w", "VENDOR_SN_ID", "-t", "string", "-i", sn); err != nil {
-		return fmt.Errorf("write VENDOR_SN_ID failed: %w (%s)", err, strings.TrimSpace(stderr))
+	if _, stderr, err := v.Runner.Run(runCtx, v.Cfg.Bin, "-w", "VENDOR_SN_ID", "-t", "string", "-i", sn); err != nil || vendorOpenOrFatalStderr(stderr) || strings.Contains(strings.ToLower(stderr), "vendor write error") {
+		return fmt.Errorf("write VENDOR_SN_ID failed: %v (%s)", err, strings.TrimSpace(stderr))
 	}
-	if _, stderr, err := v.Runner.Run(runCtx, v.Cfg.Bin, "-w", "VENDOR_LAN_MAC_ID", "-t", "hex", "-i", hexPayload); err != nil {
-		return fmt.Errorf("write VENDOR_LAN_MAC_ID failed: %w (%s)", err, strings.TrimSpace(stderr))
+	if _, stderr, err := v.Runner.Run(runCtx, v.Cfg.Bin, "-w", "VENDOR_LAN_MAC_ID", "-t", "hex", "-i", hexPayload); err != nil || vendorOpenOrFatalStderr(stderr) || strings.Contains(strings.ToLower(stderr), "vendor write error") {
+		return fmt.Errorf("write VENDOR_LAN_MAC_ID failed: %v (%s)", err, strings.TrimSpace(stderr))
 	}
 	if ferr := v.flush(); ferr != nil {
 		return fmt.Errorf("flush vendor storage after identity write: %w", ferr)
@@ -295,7 +332,7 @@ func (v *RealVendorStore) WriteIdentity(ctx context.Context, sn, mac1, mac2 stri
 	if gotM1 != mac1 {
 		return fmt.Errorf("vendor verify failed, MAC1: want %q, got %q", mac1, gotM1)
 	}
-	if mac2 != "" && gotM2 != mac2 {
+	if gotM2 != mac2 {
 		return fmt.Errorf("vendor verify failed, MAC2: want %q, got %q", mac2, gotM2)
 	}
 	return nil

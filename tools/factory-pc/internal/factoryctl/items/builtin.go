@@ -1,11 +1,9 @@
 package items
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -16,18 +14,26 @@ type StdinRunner interface {
 	RunWithStdin(ctx context.Context, stdin, name string, args ...string) (stdout, stderr string, err error)
 }
 
+// EnvRunner 为支持附加环境变量的可选 Runner 扩展接口（供单测验证插件环境变量透传）。
+type EnvRunner interface {
+	RunWithEnv(ctx context.Context, extraEnv []string, name string, args ...string) (stdout, stderr string, err error)
+}
+
 func (e *Env) runWithStdin(ctx context.Context, stdin, name string, args ...string) (string, string, error) {
 	if sr, ok := e.runner().(StdinRunner); ok {
 		return sr.RunWithStdin(ctx, stdin, name, args...)
 	}
-	cmd := exec.CommandContext(ctx, name, args...)
-	configureCmdPgid(cmd)
-	cmd.Stdin = strings.NewReader(stdin)
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	err := cmd.Run()
-	return outBuf.String(), errBuf.String(), err
+	return runCmdWithPgidAndStdin(ctx, stdin, name, args...)
+}
+
+func (e *Env) runWithEnv(ctx context.Context, extraEnv []string, name string, args ...string) (string, string, error) {
+	if er, ok := e.runner().(EnvRunner); ok {
+		return er.RunWithEnv(ctx, extraEnv, name, args...)
+	}
+	if e.Runner != nil {
+		return e.Runner.Run(ctx, name, args...)
+	}
+	return runCmdWithPgidAndEnv(ctx, extraEnv, name, args...)
 }
 
 // RunPCBAItem 执行单个 PCBA 测项（支持 14 项内建、ipc:<mode> 与薄外部插件）。
@@ -121,7 +127,15 @@ func (e *Env) runPlugin(ctx context.Context, name string) Result {
 	if err != nil || info.IsDir() {
 		return Result{Pass: false, Msg: fmt.Sprintf("unknown test item or missing plugin: %s", name)}
 	}
-	out, serr, err := e.runner().Run(ctx, pluginPath)
+	var extraEnv []string
+	if name == "hdmi" {
+		if e.Spec.HDMIRequired {
+			extraEnv = append(extraEnv, "HDMI_REQUIRED=1")
+		} else {
+			extraEnv = append(extraEnv, "HDMI_REQUIRED=0")
+		}
+	}
+	out, serr, err := e.runWithEnv(ctx, extraEnv, pluginPath)
 	msg := nonEmptyOr(lastLine(out), strings.TrimSpace(serr))
 	if err != nil {
 		if msg == "" {

@@ -650,7 +650,7 @@ func TestScanModeBlocksUsedSNBeforeTouchingBoard(t *testing.T) {
 	dir := t.TempDir()
 	lw := &ledger.Writer{Dir: dir, Location: time.UTC, Now: func() time.Time { return time.Date(2026, 12, 10, 3, 0, 0, 0, time.UTC) }}
 	if _, err := lw.Append(ledger.Record{
-		Station: "pcba", DeviceSN: "UMI0000000000201", CertSN: "CERT-OLD-201",
+		Station: "pcba", DeviceSN: "UMI0000000000201", MAC1: "02:aa:bb:cc:20:01", CertSN: "CERT-OLD-201",
 		StageAfter: "pcba-pass", Result: "PASS",
 	}); err != nil {
 		t.Fatalf("append ledger: %v", err)
@@ -723,6 +723,160 @@ func TestScanModeBlocksUsedSNBeforeTouchingBoard(t *testing.T) {
 	h.ServeHTTP(rrRetry, httptest.NewRequest(http.MethodPost, "/api/parse-barcode", strings.NewReader(`{"raw":"UMI0000000000202"}`)))
 	if strings.Contains(rrRetry.Body.String(), `"duplicate":true`) {
 		t.Fatalf("same-board retry must not be flagged: %s", rrRetry.Body.String())
+	}
+
+	// P1-11：同板返修/断网续办第 2 步单独扫 MAC（02:aa:bb:cc:20:02 属于 UMI0000000000202），不得被历史 MAC 查重误拦截
+	rrMACStep2 := httptest.NewRecorder()
+	h.ServeHTTP(rrMACStep2, httptest.NewRequest(http.MethodPost, "/api/parse-barcode", strings.NewReader(`{"raw":"02:aa:bb:cc:20:02"}`)))
+	if strings.Contains(rrMACStep2.Body.String(), `"duplicate":true`) {
+		t.Fatalf("same-board 2-step MAC scan must not be flagged duplicate: %s", rrMACStep2.Body.String())
+	}
+	// 但若扫的是另一块板 201 的历史 MAC（02:aa:bb:cc:20:01），仍必须拦截为 duplicate
+	rrMACOther := httptest.NewRecorder()
+	h.ServeHTTP(rrMACOther, httptest.NewRequest(http.MethodPost, "/api/parse-barcode", strings.NewReader(`{"raw":"02:aa:bb:cc:20:01"}`)))
+	if !strings.Contains(rrMACOther.Body.String(), `"duplicate":true`) {
+		t.Fatalf("other-board historical MAC must still be flagged duplicate: %s", rrMACOther.Body.String())
+	}
+}
+
+func TestHandlePoolReconcileConcurrencyAndLedgerFirstOrderAndSlowScanTargetGuard(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.LogDir = dir
+	eng := &workflow.Engine{Ledger: &ledger.Writer{Dir: dir}}
+	srv := NewServer(cfg, eng)
+	st, err := pool.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ImportCSV("pool.csv", "sn,mac1,mac2\nSZNVRN0000000301,02:aa:bb:cc:31:01,02:aa:bb:cc:31:02\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReserveWithCheck(pool.ReserveRequest{
+		SN: "SZNVRN0000000301", MAC1: "02:aa:bb:cc:31:01", MAC2: "02:aa:bb:cc:31:02",
+		MACCount: 2, ChipSerial: "chip-301", IP: "10.0.0.31", BootNonce: "n31",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv.Pool = st
+	srv.mu.Lock()
+	srv.boards["10.0.0.31"] = workflow.BoardSnapshot{
+		IP:           "10.0.0.31",
+		Connected:    true,
+		Stage:        "pcba-pass",
+		SN:           "SZNVRN0000000301",
+		CertVerified: true,
+		Profile:      board.Profile{Board: "rv1126b-sata", OSFamily: "nvr-os", MACCount: 2},
+	}
+	srv.mu.Unlock()
+	h := srv.Handler()
+
+	// P2-4：busy 期间调用 reconcile 返回 409
+	srv.mu.Lock()
+	srv.busy = true
+	srv.mu.Unlock()
+	rrBusy := httptest.NewRecorder()
+	h.ServeHTTP(rrBusy, httptest.NewRequest(http.MethodPost, "/api/pool/reconcile", strings.NewReader(`{"sn":"SZNVRN0000000301"}`)))
+	if rrBusy.Code != http.StatusConflict {
+		t.Fatalf("busy reconcile expected 409, got %d: %s", rrBusy.Code, rrBusy.Body.String())
+	}
+	srv.mu.Lock()
+	srv.busy = false
+	srv.mu.Unlock()
+
+	// P2-4：先写台账再 MarkUsed —— 当台账目录不可写时号池必须维持 reserved
+	if err := os.MkdirAll(eng.Ledger.TodayFilePath(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rrFail := httptest.NewRecorder()
+	h.ServeHTTP(rrFail, httptest.NewRequest(http.MethodPost, "/api/pool/reconcile", strings.NewReader(`{"sn":"SZNVRN0000000301"}`)))
+	if rrFail.Code == http.StatusOK {
+		t.Fatalf("reconcile expected error when ledger locked/dir, got 200")
+	}
+	if _, stillReserved := st.FindReservedBySN("SZNVRN0000000301"); !stillReserved {
+		t.Fatal("pool entry must remain reserved when ledger write fails")
+	}
+	_ = os.RemoveAll(eng.Ledger.TodayFilePath())
+
+	// 正常核销成功：先写台账再 MarkUsed
+	rrOK := httptest.NewRecorder()
+	h.ServeHTTP(rrOK, httptest.NewRequest(http.MethodPost, "/api/pool/reconcile", strings.NewReader(`{"sn":"SZNVRN0000000301"}`)))
+	if rrOK.Code != http.StatusOK {
+		t.Fatalf("reconcile expected 200, got %d: %s", rrOK.Code, rrOK.Body.String())
+	}
+	if _, stillReserved := st.FindReservedBySN("SZNVRN0000000301"); stillReserved {
+		t.Fatal("pool entry should be marked used after successful reconcile")
+	}
+
+	// P2-4：设置手动 targetIP 后，异步慢扫描合并必须被忽略
+	srv.mu.Lock()
+	srv.targetIP = "10.0.0.31"
+	srv.mu.Unlock()
+	srv.mergeDiscoveredNewBoards(map[string]workflow.BoardSnapshot{
+		"10.0.0.99": {IP: "10.0.0.99", Connected: true},
+	}, "10.0.0.31")
+	srv.mu.RLock()
+	_, polluted := srv.boards["10.0.0.99"]
+	srv.mu.RUnlock()
+	if polluted {
+		t.Fatal("mergeDiscoveredNewBoards must ignore async slow scan when targetIP is set")
+	}
+
+	// P1-12：多板快轮询必须跳过正在写操作的 busyIP（不向 busyIP 发 GET /api/v1/status），同时不阻塞其他板刷新
+	var busyHits, idleHits atomic.Int32
+	busyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := busyLn.Addr().(*net.TCPAddr).Port
+	idleLn, err := net.Listen("tcp", fmt.Sprintf("127.0.0.2:%d", port))
+	if err != nil {
+		_ = busyLn.Close()
+		t.Skipf("127.0.0.2 loopback not available: %v", err)
+	}
+	busyAgent := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		busyHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	busyAgent.Listener = busyLn
+	busyAgent.Start()
+	defer busyAgent.Close()
+
+	idleAgent := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		idleHits.Add(1)
+		_ = json.NewEncoder(w).Encode(proto.StatusResponse{
+			OK:           true,
+			Board:        "rv1126b-sata",
+			OSFamily:     "nvr-os",
+			BootNonce:    "idle-nonce",
+			Stage:        "pcba-pass",
+			SN:           "SZNVRN0000000399",
+			Capabilities: proto.Capabilities{MACCount: 2, QCTimeoutSec: 90},
+		})
+	}))
+	idleAgent.Listener = idleLn
+	idleAgent.Start()
+	defer idleAgent.Close()
+
+	cfgPoll := config.Default()
+	cfgPoll.LogDir = dir
+	cfgPoll.AgentPort = port
+	cfgPoll.TargetIP = ""
+	cfgPoll.ScanCIDRs = nil
+	srvPoll := NewServer(cfgPoll, &workflow.Engine{Ledger: &ledger.Writer{Dir: dir}})
+	srvPoll.mu.Lock()
+	srvPoll.lastSlowScan = time.Now()
+	srvPoll.boards["127.0.0.1"] = workflow.BoardSnapshot{IP: "127.0.0.1", Connected: true, BootNonce: "busy-nonce"}
+	srvPoll.boards["127.0.0.2"] = workflow.BoardSnapshot{IP: "127.0.0.2", Connected: true, BootNonce: "idle-nonce"}
+	srvPoll.busy = true
+	srvPoll.busyIP = "127.0.0.1"
+	srvPoll.mu.Unlock()
+	srvPoll.pollOnce(context.Background())
+	if busyHits.Load() != 0 {
+		t.Fatalf("fast poll must skip busyIP 127.0.0.1, got %d requests", busyHits.Load())
+	}
+	if idleHits.Load() == 0 {
+		t.Fatalf("fast poll must still refresh non-busy aging board 127.0.0.2 while another board is busy")
 	}
 }
 

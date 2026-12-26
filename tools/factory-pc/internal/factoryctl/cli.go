@@ -102,7 +102,7 @@ func runCLIWithPaths(ctx context.Context, paths Paths, args []string) int {
 	case "profile":
 		if cfgErr != nil {
 			fmt.Fprintln(os.Stderr, cfgErr.Error())
-			return ExitFail
+			return ExitUsage
 		}
 		out := map[string]any{
 			"board":        ctrl.Cfg.Board,
@@ -145,7 +145,7 @@ func runCLIWithPaths(ctx context.Context, paths Paths, args []string) int {
 	// 以下子命令必须具备有效板级配置
 	if cfgErr != nil {
 		fmt.Fprintf(os.Stderr, "board config error: %v\n", cfgErr)
-		return ExitFail
+		return ExitUsage
 	}
 
 	switch cmd {

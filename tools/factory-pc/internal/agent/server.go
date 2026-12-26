@@ -46,17 +46,11 @@ type Executor interface {
 	Run(ctx context.Context, name string, args ...string) (stdout, stderr string, err error)
 }
 
-// OSExecutor 使用 os/exec 直接执行受限二进制。
+// OSExecutor 使用独立进程组执行受限二进制并在超时时 SIGTERM -> 5s -> SIGKILL 回收整组。
 type OSExecutor struct{}
 
 func (OSExecutor) Run(ctx context.Context, name string, args ...string) (string, string, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	configureProcessGroup(cmd)
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	err := cmd.Run()
-	return outBuf.String(), errBuf.String(), err
+	return factoryctl.RunCommandWithPgid(ctx, name, args...)
 }
 
 // Options 配置板端 factory-agent。
@@ -118,6 +112,7 @@ type Server struct {
 	qcWG      sync.WaitGroup
 
 	certCacheMu       sync.Mutex
+	certCacheGen      uint64
 	certCacheValid    bool
 	certCacheSN       string
 	certCacheVerified bool
@@ -130,6 +125,7 @@ type Server struct {
 
 func (s *Server) invalidateCertCache() {
 	s.certCacheMu.Lock()
+	s.certCacheGen++
 	s.certCacheValid = false
 	s.certCacheSN = ""
 	s.certCacheVerified = false
@@ -138,7 +134,7 @@ func (s *Server) invalidateCertCache() {
 	s.certCacheMu.Unlock()
 }
 
-// verifyCertCached 缓存证书校验结果：成功缓存 60s，失败缓存 10s，避免满载/故障态每 2s 高频 fork。
+// verifyCertCached 缓存证书校验结果：成功缓存 60s，失败缓存 10s，并带代际号防并发读回写过期结果。
 func (s *Server) verifyCertCached(ctx context.Context, sn string) (bool, string) {
 	now := s.nowFn()
 	s.certCacheMu.Lock()
@@ -153,6 +149,7 @@ func (s *Server) verifyCertCached(ctx context.Context, sn string) (bool, string)
 			return ok, note
 		}
 	}
+	gen := s.certCacheGen
 	s.certCacheMu.Unlock()
 
 	var verified bool
@@ -178,11 +175,13 @@ func (s *Server) verifyCertCached(ctx context.Context, sn string) (bool, string)
 	}
 
 	s.certCacheMu.Lock()
-	s.certCacheValid = true
-	s.certCacheSN = sn
-	s.certCacheVerified = verified
-	s.certCacheNote = note
-	s.certCacheAt = s.nowFn()
+	if s.certCacheGen == gen {
+		s.certCacheValid = true
+		s.certCacheSN = sn
+		s.certCacheVerified = verified
+		s.certCacheNote = note
+		s.certCacheAt = s.nowFn()
+	}
 	s.certCacheMu.Unlock()
 	return verified, note
 }
@@ -563,6 +562,7 @@ func (s *Server) handleProvisionCSR(w http.ResponseWriter, r *http.Request) {
 
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	s.invalidateCertCache()
 	defer s.invalidateCertCache()
 
 	ctx, cancel := s.writeContext()
@@ -717,6 +717,7 @@ func (s *Server) handleCertInstall(w http.ResponseWriter, r *http.Request) {
 
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	s.invalidateCertCache()
 	defer s.invalidateCertCache()
 
 	ctx, cancel := s.writeContext()
@@ -848,6 +849,7 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
+	s.invalidateCertCache()
 	defer s.invalidateCertCache()
 
 	s.qcMu.Lock()

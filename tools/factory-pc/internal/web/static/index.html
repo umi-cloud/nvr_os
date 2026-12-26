@@ -1105,6 +1105,9 @@ function render() {
     } else if (qcState === "fail" || qcState === "timeout" || snap.qc_fail) {
       qcBadge.textContent = QC_STATE_LABELS[qcState] || "失败";
       qcBadge.className = "pill err";
+    } else if (!bootOK && (qcState === "pass" || qc.updated_at)) {
+      qcBadge.textContent = "凭证过时";
+      qcBadge.className = "pill err";
     } else if (!qc.sn_match && (qcState === "pass" || qc.updated_at)) {
       qcBadge.textContent = "SN 不匹配";
       qcBadge.className = "pill err";

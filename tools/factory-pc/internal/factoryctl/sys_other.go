@@ -3,6 +3,8 @@
 package factoryctl
 
 import (
+	"bytes"
+	"context"
 	"os"
 	"os/exec"
 	"syscall"
@@ -20,3 +22,12 @@ func TerminateProcessGroup(_ int, _ time.Duration, _ <-chan struct{}) {
 func killProcess(_ int, _ syscall.Signal) error { return nil }
 func processAlive(_ int) bool                   { return false }
 func isCharDevice(info os.FileInfo) bool        { return info.Mode()&os.ModeCharDevice != 0 }
+
+func RunCommandWithPgid(ctx context.Context, name string, args ...string) (string, string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	return outBuf.String(), errBuf.String(), err
+}

@@ -201,3 +201,54 @@ func TestPoolPersistenceExportAndLifecycle(t *testing.T) {
 		t.Fatalf("final summary=%+v, want pending=0 skipped=1 used=1", sumFinal)
 	}
 }
+
+func TestSameReservedOwnerBootNonceStrictAndAllowReuseAndExemptMAC(t *testing.T) {
+	dir := t.TempDir()
+	// 写入一条历史台账记录用于 MAC 查重与同板 2 步扫码豁免校验
+	lw := &ledger.Writer{Dir: dir}
+	if _, err := lw.Append(ledger.Record{
+		Station: "pcba", Board: "rv1126b-sata", DeviceSN: "SZNVRN0000000001",
+		MAC1: "02:aa:bb:cc:01:01", MAC2: "02:aa:bb:cc:01:02", StageAfter: "pcba", Result: "FAIL",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ImportCSV("pool.csv", "sn,mac1,mac2\n"+
+		"SZNVRN0000000002,02:aa:bb:cc:02:01,02:aa:bb:cc:02:02\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	// P1-10：有 ReservedBootNonce 时不得用相同 IP 绕过防抢号
+	if err := st.ReserveWithCheck(ReserveRequest{
+		SN: "SZNVRN0000000002", MAC1: "02:aa:bb:cc:02:01", MAC2: "02:aa:bb:cc:02:02",
+		MACCount: 2, ChipSerial: "", IP: "10.0.0.88", BootNonce: "nonce-A",
+	}); err != nil {
+		t.Fatalf("reserve with boot_nonce failed: %v", err)
+	}
+	if err := st.ReserveWithCheck(ReserveRequest{
+		SN: "SZNVRN0000000002", MAC1: "02:aa:bb:cc:02:01", MAC2: "02:aa:bb:cc:02:02",
+		MACCount: 2, ChipSerial: "", IP: "10.0.0.88", BootNonce: "nonce-B",
+	}); err == nil {
+		t.Fatal("same IP with different boot_nonce must NOT bypass reservation guard")
+	}
+	// P1-10：AllowReuseUsed 在 StatusReserved 下也放行同板续办
+	if err := st.ReserveWithCheck(ReserveRequest{
+		SN: "SZNVRN0000000002", MAC1: "02:aa:bb:cc:02:01", MAC2: "02:aa:bb:cc:02:02",
+		MACCount: 2, ChipSerial: "", IP: "10.0.0.88", BootNonce: "nonce-B",
+		AllowReuseUsed: true,
+	}); err != nil {
+		t.Fatalf("same-board rework AllowReuseUsed must succeed on StatusReserved: %v", err)
+	}
+
+	// P1-11：分步扫码（第 2 步单独扫 MAC）传入 exemptSN 允许复用本板历史 MAC，不同板仍拒绝
+	if err := st.CheckScanIdentityWithExempt("", "02:aa:bb:cc:01:01", "", "SZNVRN0000000001", "chip-1", "10.0.0.1", "nonce-1"); err != nil {
+		t.Fatalf("2-step scan MAC with matching exemptSN must be allowed, got: %v", err)
+	}
+	if err := st.CheckScanIdentityWithExempt("", "02:aa:bb:cc:01:01", "", "SZNVRN0000000099", "chip-other", "10.0.0.5", "nonce-5"); err == nil {
+		t.Fatal("2-step scan MAC with non-matching exemptSN must still be rejected")
+	}
+}

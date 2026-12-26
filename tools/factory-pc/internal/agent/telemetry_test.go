@@ -369,3 +369,60 @@ func TestHandleSyncTimeSkipsHwclockInAgingPass(t *testing.T) {
 		t.Fatalf("pcba sync-time must call hwclock -w: code=%d calls=%d", rr2.Code, spy.hwclockCalls)
 	}
 }
+
+type blockingCertExec struct {
+	mu      sync.Mutex
+	calls   int
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingCertExec) Run(_ context.Context, _ string, args ...string) (string, string, error) {
+	if len(args) > 0 && args[0] == "cert-verify" {
+		b.mu.Lock()
+		b.calls++
+		callNo := b.calls
+		b.mu.Unlock()
+		if callNo == 1 {
+			close(b.started)
+			<-b.release
+			return "", "stale verify fail", os.ErrNotExist
+		}
+		return "fresh verify ok", "", nil
+	}
+	return "", "", nil
+}
+
+func TestVerifyCertCachedGenerationPreventsStaleOverwrite(t *testing.T) {
+	ex := &blockingCertExec{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	srv, err := NewServer(Options{
+		Board:    "rv1126b-sata",
+		OSFamily: "nvr-os",
+		Exec:     ex,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan bool, 1)
+	go func() {
+		ok, _ := srv.verifyCertCached(context.Background(), "SZNVRN0000000001")
+		done <- ok
+	}()
+	<-ex.started
+	// 并发 cert-install 使代际递增，旧读返回后绝不可污染缓存
+	srv.invalidateCertCache()
+	close(ex.release)
+	if <-done {
+		t.Fatal("first in-flight call expected false")
+	}
+
+	// 下一轮校验必须重新执行并命中新的有效结果（不能命中过期的 false 缓存）
+	ok2, note2 := srv.verifyCertCached(context.Background(), "SZNVRN0000000001")
+	if !ok2 || !strings.Contains(note2, "fresh verify ok") {
+		t.Fatalf("expected fresh verify ok after generation bump, got ok=%v note=%q", ok2, note2)
+	}
+}

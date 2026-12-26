@@ -2,7 +2,9 @@ package items
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -94,6 +96,7 @@ func (e *Env) findSecondaryNIC(drivers []string) string {
 	if err != nil {
 		return ""
 	}
+	primary := strings.TrimSpace(e.Spec.EthPrimary.Iface)
 	want := make(map[string]struct{}, len(drivers))
 	for _, d := range drivers {
 		if s := strings.TrimSpace(d); s != "" {
@@ -102,12 +105,148 @@ func (e *Env) findSecondaryNIC(drivers []string) string {
 	}
 	for _, entry := range entries {
 		name := filepath.Base(entry)
+		if primary != "" && name == primary {
+			continue
+		}
 		drv := e.nicDriver(name)
 		if _, ok := want[drv]; ok {
 			return name
 		}
 	}
 	return ""
+}
+
+// IsUsableGlobalIPv4 过滤 loopback、169.254.0.0/16 link-local、未指定地址与组播地址，仅放行可用单播 IPv4。
+func IsUsableGlobalIPv4(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	if ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || ip4.IsLinkLocalMulticast() || ip4.IsUnspecified() || ip4.IsMulticast() {
+		return false
+	}
+	return true
+}
+
+// InterfaceHasUsableIPv4 纯 Go 标准库查询指定网口是否存在可用 IPv4（不依赖外部 ip 命令）。
+func InterfaceHasUsableIPv4(iface string) bool {
+	ifc, err := net.InterfaceByName(iface)
+	if err != nil {
+		return false
+	}
+	addrs, err := ifc.Addrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if IsUsableGlobalIPv4(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasAnyGlobalIPv4 纯 Go 标准库查询本机是否已获取任意可用全局 IPv4（供 auto_finish 等网，不依赖外部 ip 命令）。
+func HasAnyGlobalIPv4() bool {
+	ifcs, err := net.Interfaces()
+	if err != nil {
+		return false
+	}
+	for _, ifc := range ifcs {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if IsUsableGlobalIPv4(ip) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// DefaultGatewayForIface 直接解析 /proc/net/route，返回指定网口 Metric 最小的默认路由网关 IPv4（无外部 ip 命令依赖）。
+func DefaultGatewayForIface(routeData, iface string) string {
+	const (
+		rtfUp      = 0x0001
+		rtfGateway = 0x0002
+	)
+	bestMetric := 0
+	bestGW := ""
+	for idx, line := range strings.Split(routeData, "\n") {
+		if idx == 0 {
+			continue // 跳过表头 Iface Destination Gateway Flags ...
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 8 {
+			continue
+		}
+		if fields[0] != iface {
+			continue
+		}
+		if !strings.EqualFold(fields[1], "00000000") || !strings.EqualFold(fields[7], "00000000") {
+			continue
+		}
+		if strings.EqualFold(fields[2], "00000000") {
+			continue
+		}
+		flags, err := strconv.ParseUint(fields[3], 16, 32)
+		if err != nil || (flags&(rtfUp|rtfGateway)) != (rtfUp|rtfGateway) {
+			continue
+		}
+		gwVal, err := strconv.ParseUint(fields[2], 16, 32)
+		if err != nil || gwVal == 0 {
+			continue
+		}
+		metric, err := strconv.Atoi(fields[6])
+		if err != nil {
+			metric = 0
+		}
+		var b [4]byte
+		binary.NativeEndian.PutUint32(b[:], uint32(gwVal))
+		gwIP := net.IPv4(b[0], b[1], b[2], b[3]).String()
+		if bestGW == "" || metric < bestMetric {
+			bestMetric = metric
+			bestGW = gwIP
+		}
+	}
+	return bestGW
+}
+
+func (e *Env) ifaceHasIPv4(iface string) bool {
+	if e.InterfaceHasIPv4 != nil {
+		return e.InterfaceHasIPv4(iface)
+	}
+	return InterfaceHasUsableIPv4(iface)
+}
+
+func (e *Env) defaultGateway(iface string) string {
+	raw, err := e.readFile(e.sysPath("/proc/net/route"))
+	if err != nil {
+		return ""
+	}
+	return DefaultGatewayForIface(string(raw), iface)
 }
 
 func (e *Env) checkNIC(ctx context.Context, iface string, minSpeed int, pingTarget string, pingCount, pingTries, dhcpWait int, fastOnly bool) Result {
@@ -151,8 +290,7 @@ func (e *Env) checkNIC(ctx context.Context, iface string, minSpeed int, pingTarg
 	}
 	hasIP := false
 	for i := 0; i < dhcpWait; i++ {
-		out, _, err := e.runner().Run(ctx, "ip", "-4", "-o", "addr", "show", "dev", iface)
-		if err == nil && strings.Contains(out, " inet ") {
+		if e.ifaceHasIPv4(iface) {
 			hasIP = true
 			break
 		}
@@ -168,16 +306,7 @@ func (e *Env) checkNIC(ctx context.Context, iface string, minSpeed int, pingTarg
 
 	target := strings.TrimSpace(pingTarget)
 	if target == "" {
-		out, _, err := e.runner().Run(ctx, "ip", "-4", "route", "show", "default", "dev", iface)
-		if err == nil {
-			fields := strings.Fields(out)
-			for i := 0; i < len(fields)-1; i++ {
-				if fields[i] == "via" {
-					target = fields[i+1]
-					break
-				}
-			}
-		}
+		target = e.defaultGateway(iface)
 	}
 	if target == "" {
 		return Result{Pass: false, Msg: iface + " no default gateway and ping_target unset"}
@@ -191,13 +320,15 @@ func (e *Env) checkNIC(ctx context.Context, iface string, minSpeed int, pingTarg
 	}
 	lastLoss := "failed"
 	for try := 1; try <= pingTries; try++ {
-		out, serr, _ := e.runner().Run(ctx, "ping", "-c", strconv.Itoa(pingCount), "-i", "0.2", "-W", "1", "-I", iface, target)
+		out, serr, perr := e.runner().Run(ctx, "ping", "-c", strconv.Itoa(pingCount), "-i", "0.2", "-W", "1", "-I", iface, target)
 		combined := out + "\n" + serr
-		if strings.Contains(combined, " 0% packet loss") {
+		if perr == nil && strings.Contains(combined, " 0% packet loss") && !strings.Contains(combined, "0 packets transmitted") {
 			return Result{Pass: true, Msg: fmt.Sprintf("%s %dM/%s, ping %s 0%% loss (try %d)", iface, speed, duplex, target, try)}
 		}
 		if m := rePacketLoss.FindStringSubmatch(combined); len(m) == 2 {
 			lastLoss = m[1]
+		} else if perr != nil {
+			lastLoss = perr.Error()
 		}
 		if try < pingTries {
 			_ = e.sleep(ctx, time.Second)
@@ -221,7 +352,7 @@ func (e *Env) runEth(ctx context.Context, fastOnly bool) Result {
 
 func (e *Env) runUSBEth(ctx context.Context, fastOnly bool) Result {
 	if e.Spec.EthSecondary == nil || len(e.Spec.EthSecondary.Drivers) == 0 {
-		return Result{Pass: true, Skip: true, Msg: "no secondary NIC configured"}
+		return Result{Pass: true, Msg: "no secondary NIC configured (optional)"}
 	}
 	nic := e.findSecondaryNIC(e.Spec.EthSecondary.Drivers)
 	if nic == "" {

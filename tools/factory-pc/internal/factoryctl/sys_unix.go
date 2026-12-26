@@ -3,6 +3,8 @@
 package factoryctl
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -46,6 +48,34 @@ func FsyncPath(path string) error {
 
 func isReadOnlyFSError(err error) bool {
 	return errors.Is(err, syscall.EROFS)
+}
+
+// RunCommandWithPgid 在独立进程组内执行命令；ctx 超时或取消时通过 TerminateProcessGroup (SIGTERM -> 5s -> SIGKILL) 杀净整个进程组。
+func RunCommandWithPgid(ctx context.Context, name string, args ...string) (string, string, error) {
+	if ctx.Err() != nil {
+		return "", "", ctx.Err()
+	}
+	cmd := exec.Command(name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Start(); err != nil {
+		return "", "", err
+	}
+	done := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = cmd.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return outBuf.String(), errBuf.String(), waitErr
+	case <-ctx.Done():
+		TerminateProcessGroup(cmd.Process.Pid, 5*time.Second, done)
+		return outBuf.String(), errBuf.String(), ctx.Err()
+	}
 }
 
 // ConfigureProcessGroup 为子进程启用独立进程组，确保超时或取消时可整组回收。

@@ -11,34 +11,82 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
 )
 
-func configureCmdPgid(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.WaitDelay = 5 * time.Second
-	cmd.Cancel = func() error {
-		if cmd.Process == nil || cmd.Process.Pid <= 0 {
-			return os.ErrProcessDone
-		}
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-		if errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		}
+const pgidKillGrace = 5 * time.Second
+
+// terminatePgid 按 SIGTERM -> grace -> SIGKILL 回收整个进程组（彻底避免孙进程泄漏）。
+func terminatePgid(pid int, grace time.Duration, waitCh <-chan error) error {
+	if pid <= 0 {
+		return nil
+	}
+	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	if grace <= 0 {
+		grace = pgidKillGrace
+	}
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case err := <-waitCh:
 		return err
+	case <-timer.C:
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		select {
+		case err := <-waitCh:
+			return err
+		case <-time.After(2 * time.Second):
+			return errors.New("process group did not exit after SIGKILL")
+		}
+	}
+}
+
+func runCmdWithPgidOpts(ctx context.Context, extraEnv []string, stdin string, hasStdin bool, name string, args ...string) (string, string, error) {
+	if ctx.Err() != nil {
+		return "", "", ctx.Err()
+	}
+	cmd := exec.Command(name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
+	if hasStdin {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	if err := cmd.Start(); err != nil {
+		return "", "", err
+	}
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+
+	select {
+	case err := <-waitCh:
+		return outBuf.String(), errBuf.String(), err
+	case <-ctx.Done():
+		_ = terminatePgid(cmd.Process.Pid, pgidKillGrace, waitCh)
+		return outBuf.String(), errBuf.String(), ctx.Err()
 	}
 }
 
 func runCmdWithPgid(ctx context.Context, name string, args ...string) (string, string, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	configureCmdPgid(cmd)
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	err := cmd.Run()
-	return outBuf.String(), errBuf.String(), err
+	return runCmdWithPgidOpts(ctx, nil, "", false, name, args...)
+}
+
+func runCmdWithPgidAndEnv(ctx context.Context, extraEnv []string, name string, args ...string) (string, string, error) {
+	return runCmdWithPgidOpts(ctx, extraEnv, "", false, name, args...)
+}
+
+func runCmdWithPgidAndStdin(ctx context.Context, stdin, name string, args ...string) (string, string, error) {
+	return runCmdWithPgidOpts(ctx, nil, stdin, true, name, args...)
 }
 
 func isCharDev(info os.FileInfo) bool {
@@ -60,58 +108,105 @@ func alignedBuf(size int) []byte {
 	return raw[offset : offset+size]
 }
 
-// directReadBytes 用 O_DIRECT（不支持时回退普通读）按单调时钟顺序读取指定 MB 数，返回 MB/s 与 SHA256。
-func directReadBytes(ctx context.Context, path string, megabytes int) (mbps int, sum [32]byte, err error) {
+type readLoopResult struct {
+	readTotal int64
+	sum       [32]byte
+	elapsed   time.Duration
+	err       error
+}
+
+// directReadBytes 用 O_DIRECT 按单调时钟顺序读取指定 MB 数，返回 MB/s 与 SHA256。
+// - strictDirect=true（eMMC SHA256 回读校验）严禁静默回退页缓存，O_DIRECT 返回 EINVAL 直接报错；
+// - strictDirect=false（块设备顺序测速）仅在明确 EINVAL 时回退普通只读并调用 fadvise(DONTNEED)；
+// - 读循环在独立 goroutine 执行，ctx 超时立即关闭 fd 并返回，防止坏盘触发 SCSI EH 长期阻塞并占锁；
+// - 读不满目标字节（提前 EOF）一律返回明确错误，防止空盘/截断文件假通过。
+func directReadBytes(ctx context.Context, path string, megabytes int, strictDirect bool) (mbps int, sum [32]byte, err error) {
 	if megabytes <= 0 {
 		megabytes = 32
 	}
+	if ctx.Err() != nil {
+		return 0, sum, ctx.Err()
+	}
+
+	usedFallback := false
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECT, 0)
 	if err != nil {
-		// tmpfs 或特殊文件系统不支持 O_DIRECT 时回退常规只读
+		if !errors.Is(err, syscall.EINVAL) {
+			return 0, sum, err
+		}
+		if strictDirect {
+			return 0, sum, fmt.Errorf("O_DIRECT unsupported on %s (%w); refusing buffered page-cache fallback", path, err)
+		}
 		f, err = os.Open(path)
 		if err != nil {
 			return 0, sum, err
 		}
+		usedFallback = true
+		fadviseDontNeed(f.Fd())
 	}
-	defer func() { _ = f.Close() }()
 
-	buf := alignedBuf(1 << 20)
-	h := sha256.New()
 	target := int64(megabytes) << 20
-	var readTotal int64
-	start := time.Now() // Go time.Now() 内置单调时钟，不受墙上时钟校时影响
+	resCh := make(chan readLoopResult, 1)
+	go func() {
+		buf := alignedBuf(1 << 20)
+		h := sha256.New()
+		var readTotal int64
+		start := time.Now() // Go time.Now() 内置单调时钟，不受墙上时钟校时影响
 
-	for readTotal < target {
-		if ctx.Err() != nil {
-			return 0, sum, ctx.Err()
-		}
-		want := int64(len(buf))
-		if rem := target - readTotal; rem < want {
-			want = rem
-		}
-		n, rerr := f.Read(buf[:want])
-		if n > 0 {
-			_, _ = h.Write(buf[:n])
-			readTotal += int64(n)
-		}
-		if rerr != nil {
-			if errors.Is(rerr, io.EOF) {
-				break
+		for readTotal < target {
+			if ctx.Err() != nil {
+				resCh <- readLoopResult{readTotal: readTotal, err: ctx.Err()}
+				return
 			}
-			return 0, sum, rerr
+			want := int64(len(buf))
+			if rem := target - readTotal; rem < want {
+				want = rem
+			}
+			n, rerr := f.Read(buf[:want])
+			if n > 0 {
+				_, _ = h.Write(buf[:n])
+				readTotal += int64(n)
+			}
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) {
+					break
+				}
+				resCh <- readLoopResult{readTotal: readTotal, err: rerr}
+				return
+			}
 		}
+		if usedFallback {
+			fadviseDontNeed(f.Fd())
+		}
+		var digest [32]byte
+		copy(digest[:], h.Sum(nil))
+		resCh <- readLoopResult{
+			readTotal: readTotal,
+			sum:       digest,
+			elapsed:   time.Since(start),
+		}
+	}()
+
+	select {
+	case <-ctx.Done():
+		// 立即关闭 fd 唤醒或打断阻塞读，不阻塞调用方等待 SCSI EH
+		_ = f.Close()
+		return 0, sum, ctx.Err()
+	case res := <-resCh:
+		_ = f.Close()
+		if res.err != nil {
+			return 0, sum, res.err
+		}
+		if res.readTotal < target {
+			return 0, sum, fmt.Errorf("short read from %s: got %d bytes, want %d bytes", path, res.readTotal, target)
+		}
+		elapsed := res.elapsed
+		if elapsed <= 0 {
+			elapsed = time.Millisecond
+		}
+		mb := float64(res.readTotal) / (1024 * 1024)
+		return int(mb / elapsed.Seconds()), res.sum, nil
 	}
-	if readTotal == 0 {
-		return 0, sum, fmt.Errorf("read 0 bytes from %s", path)
-	}
-	elapsed := time.Since(start)
-	if elapsed <= 0 {
-		elapsed = time.Millisecond
-	}
-	mb := float64(readTotal) / (1024 * 1024)
-	speed := int(mb / elapsed.Seconds())
-	copy(sum[:], h.Sum(nil))
-	return speed, sum, nil
 }
 
 // writeRandomSyncFile 用 O_SYNC 向指定路径写入指定 MB 随机数据并返回 SHA256。

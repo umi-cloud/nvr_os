@@ -201,7 +201,7 @@ func (s *Server) pollWithOptions(ctx context.Context, forceFullScan bool) {
 	seenTarget := make(map[string]struct{}, len(knownIPs)+16)
 	addTarget := func(ip string) {
 		ip = strings.TrimSpace(ip)
-		if ip == "" {
+		if ip == "" || (busy && busyIP != "" && ip == busyIP) {
 			return
 		}
 		if _, ok := seenTarget[ip]; !ok {
@@ -245,12 +245,15 @@ func (s *Server) pollWithOptions(ctx context.Context, forceFullScan bool) {
 		}
 	}
 
-	// 并发调用 InspectWithStatus（仅执行必要校时，复用已拿到的 StatusResponse）
+	// 并发调用 InspectWithStatus（仅执行必要校时，复用已拿到的 StatusResponse；跳过正在执行写操作的 busyIP）
 	inspected := make(map[string]workflow.BoardSnapshot, len(statuses))
 	if len(statuses) > 0 {
 		var bmu sync.Mutex
 		var wg sync.WaitGroup
 		for ip, st := range statuses {
+			if busy && busyIP != "" && ip == busyIP {
+				continue
+			}
 			ip := ip
 			st := st
 			wg.Add(1)
@@ -358,6 +361,10 @@ func (s *Server) setEmptyDiscoveryState(errMsg string) {
 func (s *Server) mergeDiscoveredNewBoards(newSnaps map[string]workflow.BoardSnapshot, curSel string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.targetIP != "" {
+		// 用户已切至手动指定 target_ip，丢弃在途异步慢扫描结果避免污染 s.boards
+		return
+	}
 	if s.missCounts == nil {
 		s.missCounts = make(map[string]int)
 	}
@@ -941,9 +948,11 @@ func (s *Server) handleParseBarcode(w http.ResponseWriter, r *http.Request) {
 	current := s.snapshot
 	s.mu.RUnlock()
 	if sn != "" || m1 != "" {
-		// 当前板已写入同一 SN 属于续办重试，不算重号
-		if sn == "" || !strings.EqualFold(strings.TrimSpace(current.SN), sn) {
-			if err := s.Pool.CheckScanIdentity(sn, m1, m2, current.Device.ChipSerial, current.IP, current.BootNonce); err != nil {
+		curBoardSN := strings.TrimSpace(current.SN)
+		// 当前板已写入同一 SN 属于续办重试，不算重号；
+		// 若仅扫 MAC（第 2 步分步扫码），传入当前板已写入的 curBoardSN 作为 MAC 归属豁免，防断网续办/返修被历史 MAC 误拦截
+		if sn == "" || !strings.EqualFold(curBoardSN, sn) {
+			if err := s.Pool.CheckScanIdentityWithExempt(sn, m1, m2, curBoardSN, current.Device.ChipSerial, current.IP, current.BootNonce); err != nil {
 				duplicateReason = err.Error()
 			}
 		}
@@ -1285,13 +1294,14 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 	if s.Pool != nil {
 		poolMarkErr = s.Pool.MarkUsed(res.SN, res.CertSN, snap.Profile.Board, op)
 	}
-	snapAfter, _ := s.Engine.Inspect(ctx, body.ExpectedIP)
-	s.mu.Lock()
-	s.boards[body.ExpectedIP] = snapAfter
-	if s.selectedIP == "" || s.selectedIP == body.ExpectedIP {
-		s.snapshot = snapAfter
+	if snapAfter, ierr := s.Engine.Inspect(ctx, body.ExpectedIP); ierr == nil && snapAfter.Connected {
+		s.mu.Lock()
+		s.boards[body.ExpectedIP] = snapAfter
+		if s.selectedIP == "" || s.selectedIP == body.ExpectedIP {
+			s.snapshot = snapAfter
+		}
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 	if res.NeedsReconcile || poolMarkErr != nil {
 		warnParts := []string{}
 		if res.NeedsReconcile {
@@ -1369,13 +1379,14 @@ func (s *Server) handleResign(w http.ResponseWriter, r *http.Request) {
 	if s.Pool != nil {
 		poolMarkErr = s.Pool.MarkUsed(res.SN, res.CertSN, snap.Profile.Board, op)
 	}
-	snapAfter, _ := s.Engine.Inspect(ctx, body.ExpectedIP)
-	s.mu.Lock()
-	s.boards[body.ExpectedIP] = snapAfter
-	if s.selectedIP == "" || s.selectedIP == body.ExpectedIP {
-		s.snapshot = snapAfter
+	if snapAfter, ierr := s.Engine.Inspect(ctx, body.ExpectedIP); ierr == nil && snapAfter.Connected {
+		s.mu.Lock()
+		s.boards[body.ExpectedIP] = snapAfter
+		if s.selectedIP == "" || s.selectedIP == body.ExpectedIP {
+			s.snapshot = snapAfter
+		}
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 	if res.NeedsReconcile || poolMarkErr != nil {
 		warnParts := []string{}
 		if res.NeedsReconcile {
@@ -1552,6 +1563,19 @@ func (s *Server) beginActionFor(ip string) (token, operator string, ok bool) {
 	s.boardActionGen[ip] = s.actionGen
 	s.lastError = ""
 	return s.token, s.operator, true
+}
+
+func (s *Server) beginGlobalAction() (operator string, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.busy {
+		return "", false
+	}
+	s.busy = true
+	s.busyIP = ""
+	s.actionGen++
+	s.lastError = ""
+	return s.operator, true
 }
 
 func (s *Server) endAction() {

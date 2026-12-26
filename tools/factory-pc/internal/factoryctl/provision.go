@@ -59,7 +59,11 @@ func (c *Controller) Provision(ctx context.Context, opts ProvisionOptions) (Prov
 	switch info.Stage {
 	case "pcba-pass", "aging-pass", "shipped":
 		return ProvisionResult{}, fmt.Errorf("already provisioned (stage=%s); refusing to overwrite", info.Stage)
-	case "", "pcba":
+	case "":
+		if info.SN != "" {
+			return ProvisionResult{}, fmt.Errorf("legacy pre-provisioned board (stage is empty but SN=%s exists); refusing to overwrite", info.SN)
+		}
+	case "pcba":
 	default:
 		return ProvisionResult{}, fmt.Errorf("invalid stage %q for provision", info.Stage)
 	}

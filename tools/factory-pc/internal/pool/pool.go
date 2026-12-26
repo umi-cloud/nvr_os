@@ -597,12 +597,12 @@ func sameReservedOwner(e Entry, chip, ip, bootNonce string) bool {
 	if e.ReservedChipSerial != "" {
 		return chip != "" && e.ReservedChipSerial == chip
 	}
-	// 无芯片号时按 ReservedBootNonce / ReservedIP fail-closed 鉴权，绝不放行陌生板抢号
-	if e.ReservedBootNonce != "" && bootNonce != "" && e.ReservedBootNonce == bootNonce {
-		return true
+	// 无芯片号时：一旦记录了 ReservedBootNonce 则严格按 BootNonce 鉴权，绝不用相同 IP 绕过防抢号
+	if e.ReservedBootNonce != "" {
+		return bootNonce != "" && e.ReservedBootNonce == bootNonce
 	}
-	if e.ReservedIP != "" && ip != "" && e.ReservedIP == ip {
-		return true
+	if e.ReservedIP != "" {
+		return ip != "" && e.ReservedIP == ip
 	}
 	return false
 }
@@ -705,7 +705,7 @@ func (s *Store) ReserveWithCheck(req ReserveRequest) error {
 	case StatusPending:
 		// 正常锁定
 	case StatusReserved:
-		if !sameReservedOwner(*e, chip, ip, nonce) {
+		if !sameReservedOwner(*e, chip, ip, nonce) && !req.AllowReuseUsed {
 			return fmt.Errorf("%w: SN=%s 已被另一块主板保留（chip=%q ip=%q），禁止抢号", ErrConflict, sn, e.ReservedChipSerial, e.ReservedIP)
 		}
 	case StatusUsed:
@@ -755,10 +755,17 @@ func (s *Store) Reserve(sn, mac1, mac2, chipSerial, ip, bootNonce string) error 
 // 1. 号池中已用、已跳过或被其他板保留的 SN 拒绝（chip_serial=="" 时按 boot_nonce/IP fail-closed）；
 // 2. 历史台账中已通过或已落板（stage_after=="pcba"）的 SN、MAC1、MAC2 一律拒绝。
 func (s *Store) CheckScanIdentity(sn, mac1, mac2, chipSerial, ip, bootNonce string) error {
+	return s.CheckScanIdentityWithExempt(sn, mac1, mac2, "", chipSerial, ip, bootNonce)
+}
+
+// CheckScanIdentityWithExempt 支持传入同板返修/续办豁免 SN（exemptSN）：
+// 当操作员分两步「先扫 SN、再扫 MAC」处理已落板主板时，单独扫 MAC 允许复用该主板自身在台账中登记的 MAC。
+func (s *Store) CheckScanIdentityWithExempt(sn, mac1, mac2, exemptSN, chipSerial, ip, bootNonce string) error {
 	if s == nil {
 		return nil
 	}
 	sn = normalizeSN(sn)
+	exemptSN = normalizeSN(exemptSN)
 	m1 := strings.ToLower(strings.TrimSpace(mac1))
 	m2 := strings.ToLower(strings.TrimSpace(mac2))
 
@@ -794,11 +801,15 @@ func (s *Store) CheckScanIdentity(sn, mac1, mac2, chipSerial, ip, bootNonce stri
 			return fmt.Errorf("SN %s 在历史台账中已落板占用，严禁重复写号", sn)
 		}
 	}
+	macOwnerExempt := sn
+	if macOwnerExempt == "" {
+		macOwnerExempt = exemptSN
+	}
 	for _, mac := range []string{m1, m2} {
 		if mac == "" {
 			continue
 		}
-		if ownerSN, used := occ.usedMACs[mac]; used && ownerSN != sn {
+		if ownerSN, used := occ.usedMACs[mac]; used && (macOwnerExempt == "" || ownerSN != macOwnerExempt) {
 			return fmt.Errorf("MAC %s 在历史台账中已被 SN %s 占用，严禁重复写号", mac, ownerSN)
 		}
 	}

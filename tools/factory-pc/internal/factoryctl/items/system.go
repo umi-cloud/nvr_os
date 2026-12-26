@@ -26,12 +26,34 @@ func (e *Env) runBoard() Result {
 		return Result{Pass: true, Msg: gotBoard}
 	}
 	dtRoot := e.sysPath("/proc/device-tree")
+	if resolved, rerr := filepath.EvalSymlinks(dtRoot); rerr == nil && resolved != "" {
+		dtRoot = resolved
+	} else {
+		fallback := e.sysPath("/sys/firmware/devicetree/base")
+		if resolvedFB, ferr := filepath.EvalSymlinks(fallback); ferr == nil && resolvedFB != "" {
+			dtRoot = resolvedFB
+		} else {
+			dtRoot = fallback
+		}
+	}
+	wantPatterns := make(map[string]string, len(patterns))
+	for _, p := range patterns {
+		if lp := strings.ToLower(strings.TrimSpace(p)); lp != "" {
+			wantPatterns[lp] = p
+		}
+	}
 	matchedPattern := ""
 	_ = filepath.WalkDir(dtRoot, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil || matchedPattern != "" {
 			return nil
 		}
 		if d.IsDir() {
+			if stRaw, serr := e.readFile(filepath.Join(path, "status")); serr == nil {
+				st := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(string(stRaw), "\x00", "")))
+				if st == "disabled" {
+					return filepath.SkipDir
+				}
+			}
 			return nil
 		}
 		if d.Name() != "compatible" {
@@ -41,10 +63,10 @@ func (e *Env) runBoard() Result {
 		if rerr != nil {
 			return nil
 		}
-		text := strings.ToLower(strings.ReplaceAll(string(raw), "\x00", " "))
-		for _, p := range patterns {
-			if lp := strings.ToLower(strings.TrimSpace(p)); lp != "" && strings.Contains(text, lp) {
-				matchedPattern = p
+		for _, tok := range strings.Split(string(raw), "\x00") {
+			lt := strings.ToLower(strings.TrimSpace(tok))
+			if orig, ok := wantPatterns[lt]; ok {
+				matchedPattern = orig
 				return filepath.SkipAll
 			}
 		}
@@ -95,7 +117,7 @@ func (e *Env) runDDR(ctx context.Context) Result {
 
 func (e *Env) runRTC(ctx context.Context, qcMode bool) Result {
 	if !e.Spec.HasRTCBattery && e.Spec.RTC == nil {
-		return Result{Pass: true, Skip: true, Msg: "no battery-backed RTC configured"}
+		return Result{Pass: true, Msg: "no battery-backed RTC configured (optional)"}
 	}
 	dev := "rtc0"
 	var drivers []string
@@ -190,7 +212,7 @@ func (e *Env) runRTC(ctx context.Context, qcMode bool) Result {
 	return Result{Pass: true, Msg: fmt.Sprintf("%s %s ticking (+%ds/%ds)", name, time.Unix(bEp, 0).UTC().Format(time.RFC3339), delta, tickWait)}
 }
 
-// MaxTempC 读取全部 thermal_zone 最高温度（摄氏度）。
+// MaxTempC 读取全部有效 thermal_zone 最高温度（摄氏度），自动剔除 THERMAL_TEMP_INVALID(-274000) 及 <=0/>200000 异常值。
 func (e *Env) MaxTempC() (int, error) {
 	paths, _ := filepath.Glob(e.sysPath("/sys/class/thermal/thermal_zone*/temp"))
 	sort.Strings(paths)
@@ -205,13 +227,16 @@ func (e *Env) MaxTempC() (int, error) {
 		if err != nil {
 			continue
 		}
+		if v <= 0 || v > 200000 {
+			continue
+		}
 		if !found || v > maxMC {
 			maxMC = v
 			found = true
 		}
 	}
 	if !found {
-		return 0, fmt.Errorf("thermal sensor unreadable")
+		return 0, fmt.Errorf("thermal sensor unreadable or all zones invalid")
 	}
 	return maxMC / 1000, nil
 }
@@ -305,13 +330,6 @@ func (e *Env) runTEE(ctx context.Context) Result {
 	}
 
 	const payload = "factory-tee-check-0123456789abcdef"
-	tmp, err := os.CreateTemp("", "factory-tee-*")
-	if err != nil {
-		return Result{Pass: false, Msg: "mktemp failed: " + err.Error()}
-	}
-	tmpPath := tmp.Name()
-	_ = tmp.Close()
-	defer func() { _ = os.Remove(tmpPath) }()
 
 	// 通过子进程管道完成 nvr-tee-seal seal -> unseal 闭环
 	sealed, serr, err := e.runWithStdin(ctx, payload, sealBin, "seal")
@@ -353,23 +371,18 @@ func (e *Env) runNPU(ctx context.Context) Result {
 		return Result{Pass: true, Msg: nonEmptyOr(lastLine(out), "npu ok")}
 	}
 
-	// 多核 NPU（RK3576=2 / RK3588=3）：逐核轮测并核对每核输出
-	results := make([]string, 0, cores)
-	for c := 0; c < cores; c++ {
-		mask := 1 << c
-		out, serr, err := e.runner().Run(ctx, bin, model, "--loops", strconv.Itoa(loops), "--core-mask", strconv.Itoa(mask))
-		if err != nil {
-			return Result{Pass: false, Msg: fmt.Sprintf("core%d failed: %s", c, nonEmptyOr(lastLine(out), strings.TrimSpace(serr), err.Error()))}
-		}
-		results = append(results, fmt.Sprintf("core%d(%s)", c, nonEmptyOr(lastLine(out), "ok")))
+	// 多核 NPU（RK3576=2 / RK3588=3）：通过 --cores N 单进程全核轮测并跨核校验输出哈希一致
+	out, serr, err := e.runner().Run(ctx, bin, model, "--loops", strconv.Itoa(loops), "--cores", strconv.Itoa(cores))
+	if err != nil {
+		return Result{Pass: false, Msg: fmt.Sprintf("%d-core npu failed: %s", cores, nonEmptyOr(lastLine(out), strings.TrimSpace(serr), err.Error()))}
 	}
-	return Result{Pass: true, Msg: strings.Join(results, "; ")}
+	return Result{Pass: true, Msg: nonEmptyOr(lastLine(out), fmt.Sprintf("%d cores npu ok", cores))}
 }
 
 // runWatchdog 直接校验 /sys/class/watchdog/watchdog0/state == "active"（不再只看 systemd 配置假通过）。
 func (e *Env) runWatchdog() Result {
 	if e.Spec.Watchdog == nil {
-		return Result{Pass: true, Skip: true, Msg: "watchdog not configured"}
+		return Result{Pass: true, Msg: "watchdog not configured (optional)"}
 	}
 	devPath := e.sysPath("/dev/watchdog0")
 	info, err := os.Stat(devPath)

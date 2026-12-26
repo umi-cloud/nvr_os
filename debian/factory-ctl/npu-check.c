@@ -32,8 +32,23 @@ static double now_ms(void)
 	return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 }
 
+static int parse_positive_int(const char *arg, int *out)
+{
+	char *end = NULL;
+	long val;
+	if (!arg || !*arg)
+		return -1;
+	val = strtol(arg, &end, 10);
+	if (!end || *end != '\0' || val <= 0 || val > 1000000)
+		return -1;
+	*out = (int)val;
+	return 0;
+}
+
 static int parse_core_mask_arg(const char *arg, rknn_core_mask *out_mask, int *round_robin_cores)
 {
+	*out_mask = RKNN_NPU_CORE_AUTO;
+	*round_robin_cores = 0;
 	if (!arg || !*arg)
 		return -1;
 	if (strcmp(arg, "auto") == 0) {
@@ -175,28 +190,34 @@ int main(int argc, char **argv)
 
 	for (i = 2; i < argc; i++) {
 		if (strcmp(argv[i], "--loops") == 0 && i + 1 < argc) {
-			loops = atoi(argv[++i]);
+			if (parse_positive_int(argv[++i], &loops) != 0) {
+				printf("invalid --loops (must be positive int): %s\n", argv[i]);
+				return 2;
+			}
 		} else if (strcmp(argv[i], "--core-mask") == 0 && i + 1 < argc) {
 			use_core_mask = 1;
+			round_robin_cores = 0;
 			if (parse_core_mask_arg(argv[++i], &core_mask, &round_robin_cores) != 0) {
 				printf("invalid --core-mask: %s\n", argv[i]);
 				return 2;
 			}
 		} else if (strcmp(argv[i], "--cores") == 0 && i + 1 < argc) {
-			round_robin_cores = atoi(argv[++i]);
-			if (round_robin_cores < 1 || round_robin_cores > 3) {
-				printf("invalid --cores (1..3): %d\n", round_robin_cores);
+			use_core_mask = 0;
+			core_mask = RKNN_NPU_CORE_AUTO;
+			if (parse_positive_int(argv[++i], &round_robin_cores) != 0 || round_robin_cores < 1 || round_robin_cores > 3) {
+				printf("invalid --cores (1..3): %s\n", argv[i]);
 				return 2;
 			}
 		} else if (argv[i][0] != '-' && i == 2) {
-			loops = atoi(argv[i]);
+			if (parse_positive_int(argv[i], &loops) != 0) {
+				printf("invalid loops (must be positive int): %s\n", argv[i]);
+				return 2;
+			}
 		} else {
 			printf("unknown argument: %s\n", argv[i]);
 			return 2;
 		}
 	}
-	if (loops <= 0)
-		loops = 10;
 
 	f = fopen(model_path, "rb");
 	if (!f) {
@@ -265,10 +286,12 @@ int main(int argc, char **argv)
 			char tag[24];
 			uint64_t chash = 0;
 			double cms = 0;
+			int rc;
 
 			snprintf(tag, sizeof(tag), "core%d ", c);
-			if (rknn_set_core_mask(ctx, masks[c]) != RKNN_SUCC) {
-				printf("core%d: rknn_set_core_mask failed\n", c);
+			rc = rknn_set_core_mask(ctx, masks[c]);
+			if (rc != RKNN_SUCC) {
+				printf("core%d: rknn_set_core_mask failed (rc=%d)\n", c, rc);
 				goto out;
 			}
 			if (run_loops_on_ctx(ctx, &io, &in, outs, loops, &chash, &cms, tag) != 0)
@@ -290,8 +313,9 @@ int main(int argc, char **argv)
 	}
 
 	if (use_core_mask && core_mask != RKNN_NPU_CORE_AUTO) {
-		if (rknn_set_core_mask(ctx, core_mask) != RKNN_SUCC) {
-			printf("rknn_set_core_mask(%d) failed\n", (int)core_mask);
+		int rc = rknn_set_core_mask(ctx, core_mask);
+		if (rc != RKNN_SUCC) {
+			printf("rknn_set_core_mask(%d) failed (rc=%d)\n", (int)core_mask, rc);
 			goto out;
 		}
 	}

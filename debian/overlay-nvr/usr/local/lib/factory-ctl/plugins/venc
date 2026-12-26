@@ -12,6 +12,8 @@ fi
 
 f=$(mktemp /tmp/factory-ctl-venc.XXXXXX.h264) || { echo "mktemp failed"; exit 1; }
 trap 'rm -f "$f"' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 export mpp_log_level=2
 
 if [ "$mode" = "aging" ]; then

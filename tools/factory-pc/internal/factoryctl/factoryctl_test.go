@@ -942,3 +942,269 @@ qc:
 		t.Fatalf("expected qc-pass.json with boot_id=ipc-boot-8, got err=%v raw=%s", err, string(passRaw))
 	}
 }
+
+func TestR1RegressionsVendorFlushBootFallbackDropbearMiscAndOptionalTF(t *testing.T) {
+	// 1. P1-1 & P1-2 & P2-6：RealVendorStore 读错误/open fail 不吞错，flush 计数回退 discoverMMC，MAC2 无条件回读校验
+	tmpDir := t.TempDir()
+	fakeDev := filepath.Join(tmpDir, "vendor_storage")
+	_ = os.WriteFile(fakeDev, nil, 0o600)
+	fakeMMC := filepath.Join(tmpDir, "mmcblk0")
+	_ = os.WriteFile(fakeMMC, nil, 0o600)
+
+	fsynced := []string{}
+	vs := NewRealVendorStore(VendorStorageConfig{
+		Bin:               "/usr/local/sbin/vendor_storage",
+		Device:            fakeDev,
+		StageItemID:       "VENDOR_CUSTOM_ID_20",
+		FlushBlockDevices: []string{filepath.Join(tmpDir, "missing-blk")},
+	}, &mockRunner{
+		fn: func(_ context.Context, _ string, args ...string) (string, string, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "-r VENDOR_CUSTOM_ID_20") {
+				return "", "[ERROR] vendor_storage open fail\n", nil
+			}
+			if strings.Contains(joined, "-r VENDOR_LAN_MAC_ID") {
+				return " 0000-000f: 02 aa bb cc 01 01 02 aa bb cc 01 02\n", "", nil
+			}
+			if strings.Contains(joined, "-r VENDOR_SN_ID") {
+				for i := 0; i < len(args)-1; i++ {
+					if args[i] == "-i" {
+						_ = os.WriteFile(args[i+1], []byte("SZNVRN0000000009"), 0o600)
+					}
+				}
+				return "", "", nil
+			}
+			return "", "", nil
+		},
+	})
+	vs.StatFn = func(p string) (os.FileInfo, error) {
+		return os.Stat(p)
+	}
+	vs.FsyncFn = func(p string) error {
+		fsynced = append(fsynced, p)
+		return nil
+	}
+	vs.SyncFn = func() {}
+	vs.DiscoverMMCFn = func() []string { return []string{fakeMMC} }
+	vs.TempDir = tmpDir
+
+	// open fail stderr 必须返回错误（即使 exit 0）
+	if _, err := vs.readRawItem(context.Background(), "VENDOR_CUSTOM_ID_20"); err == nil || !strings.Contains(err.Error(), "open fail") {
+		t.Fatalf("readRawItem must surface open fail stderr, got: %v", err)
+	}
+	// flush 在配置块设备不存在时回退 discoverMMC
+	if err := vs.flush(); err != nil || len(fsynced) != 1 || fsynced[0] != fakeMMC {
+		t.Fatalf("flush fallback to discoverMMC failed: err=%v fsynced=%v", err, fsynced)
+	}
+	// 无任何块设备可刷盘时必须报错
+	vs.DiscoverMMCFn = func() []string { return nil }
+	if err := vs.flush(); err == nil {
+		t.Fatal("flush must return error when 0 block devices flushed")
+	}
+	// P2-6：单网口写 mac2="" 时若回读出残留 MAC2 必须报错
+	vs.DiscoverMMCFn = func() []string { return []string{fakeMMC} }
+	vs.StatFn = func(p string) (os.FileInfo, error) {
+		if p == fakeDev {
+			return fakeCharInfo{}, nil
+		}
+		return os.Stat(p)
+	}
+	if err := vs.WriteIdentity(context.Background(), "SZNVRN0000000009", "02:aa:bb:cc:01:01", ""); err == nil || !strings.Contains(err.Error(), "MAC2") {
+		t.Fatalf("WriteIdentity must reject stray MAC2 when mac2 is empty, got: %v", err)
+	}
+
+	// 2. P1-1：Boot 读 stage 失败时（有合法证书降级正常启动，无证书进 novendor 不开 agent）
+	paths, _ := writeTestFixture(t, "rv1126b-sata", "nvr-os", sampleNVRYAML)
+	ctrl, err := NewController(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Vendor = &errVendor{ready: true, readErr: os.ErrPermission}
+	resNoCert, err := ctrl.Boot(context.Background(), nil)
+	if err != nil || resNoCert.Mode != "novendor" || resNoCert.AgentEnabled {
+		t.Fatalf("Boot on read error without cert must enter novendor without agent, got res=%+v err=%v", resNoCert, err)
+	}
+	// 放入合法证书后，读错应安全降级放行正常业务而非误入 pcba
+	writeValidLeafCert(t, filepath.Join(paths.CertsDir(), "device.crt"))
+	resWithCert, err := ctrl.Boot(context.Background(), nil)
+	if err != nil || resWithCert.Mode != "normal" || resWithCert.Active || resWithCert.AgentEnabled {
+		t.Fatalf("Boot on read error with valid cert must allow normal boot, got res=%+v err=%v", resWithCert, err)
+	}
+
+	// 3. P2-7：配置缺失进 unknown 时应自动探测默认红灯亮起
+	noCfgPaths := DefaultPaths()
+	noCfgRoot := t.TempDir()
+	noCfgPaths.RootDir = noCfgRoot
+	noCfgPaths.RunDir = filepath.Join(noCfgRoot, "run")
+	noCfgPaths.UserdataDir = filepath.Join(noCfgRoot, "userdata")
+	noCfgPaths.VCacheDir = filepath.Join(noCfgRoot, "vcache")
+	noCfgPaths.BoardFile = filepath.Join(noCfgRoot, "etc", "nvr", "board")
+	noCfgPaths.BoardConfig = filepath.Join(noCfgRoot, "etc", "nvr", "factory-board.yaml")
+	redLED := filepath.Join(noCfgRoot, "sys", "class", "leds", "red")
+	_ = os.MkdirAll(redLED, 0o755)
+	_ = os.WriteFile(filepath.Join(redLED, "trigger"), []byte("none\n"), 0o644)
+	ctrlNoCfg, cfgErr := NewController(noCfgPaths)
+	ctrlNoCfg.Vendor = &memVendor{ready: true, stage: "", sn: ""}
+	resUnk, err := ctrlNoCfg.Boot(context.Background(), cfgErr)
+	if err != nil || resUnk.Mode != "unknown" || resUnk.AgentEnabled {
+		t.Fatalf("Boot with missing config expected unknown without agent, got %+v err=%v", resUnk, err)
+	}
+	trig, _ := os.ReadFile(filepath.Join(redLED, "trigger"))
+	if strings.TrimSpace(string(trig)) != "timer" {
+		t.Fatalf("expected default red LED set to fail/timer, got trigger=%q", string(trig))
+	}
+	// P2-8：CLI 配置错误返回 ExitUsage (2)
+	if code := runCLIWithPaths(context.Background(), noCfgPaths, []string{"profile"}); code != ExitUsage {
+		t.Fatalf("profile with missing config expected ExitUsage(2), got %d", code)
+	}
+	if code := runCLIWithPaths(context.Background(), noCfgPaths, []string{"test"}); code != ExitUsage {
+		t.Fatalf("test with missing config expected ExitUsage(2), got %d", code)
+	}
+
+	// 4. P1-3：parseDropbearFlags 覆盖标准变量赋值、start-stop-daemon 与干扰行排除
+	for _, tc := range []struct {
+		name   string
+		script string
+		wantS  bool
+		wantG  bool
+	}{
+		{"var_separate", "DROPBEAR_ARGS=\"-s -g -R\"\n/usr/sbin/dropbear $DROPBEAR_ARGS\n", true, true},
+		{"var_combined", "OPTIONS='-sgR'\n", true, true},
+		{"ssd_dashdash", "start-stop-daemon -S -q -x /usr/sbin/dropbear -- -s -g -R\n", true, true},
+		{"kill_interference", "killall -s TERM dropbear\nstart-stop-daemon -K -g root -x /usr/sbin/dropbear\n/usr/sbin/dropbear -R -K 30\n", false, false},
+		{"opt_value_K_s", "/usr/sbin/dropbear -K 30 -p 22 -r /etc/dropbear/host_key -g\n", false, true},
+	} {
+		gs, gg := parseDropbearFlags(tc.script)
+		if gs != tc.wantS || gg != tc.wantG {
+			t.Fatalf("parseDropbearFlags(%s): got (-s=%v,-g=%v), want (-s=%v,-g=%v)", tc.name, gs, gg, tc.wantS, tc.wantG)
+		}
+	}
+
+	// 5. P0-3：markBootSlotGood 兼容 /dev/block/by-name/misc (ipc-os 路径)
+	ipcMiscPaths, _ := writeTestFixture(t, "rv1126b-sata", "nvr-os", sampleNVRYAML)
+	_ = os.Remove(filepath.Join(ipcMiscPaths.RootDir, "dev", "disk", "by-partlabel", "misc"))
+	_ = os.MkdirAll(filepath.Join(ipcMiscPaths.RootDir, "dev", "block", "by-name"), 0o755)
+	_ = os.WriteFile(filepath.Join(ipcMiscPaths.RootDir, "dev", "block", "by-name", "misc"), nil, 0o600)
+	_ = os.MkdirAll(filepath.Join(ipcMiscPaths.RootDir, "usr", "local", "sbin"), 0o755)
+	_ = os.WriteFile(filepath.Join(ipcMiscPaths.RootDir, "usr", "local", "sbin", "bootctl"), []byte("#!/bin/sh\n"), 0o755)
+	ctrlMisc, _ := NewController(ipcMiscPaths)
+	var bootctlCalls []string
+	ctrlMisc.Runner = &mockRunner{
+		fn: func(_ context.Context, name string, args ...string) (string, string, error) {
+			bootctlCalls = append(bootctlCalls, filepath.Base(name)+" "+strings.Join(args, " "))
+			if len(args) > 0 && args[0] == "get-current" {
+				return "B\n", "", nil
+			}
+			return "ok", "", nil
+		},
+	}
+	if err := ctrlMisc.markBootSlotGood(context.Background()); err != nil {
+		t.Fatalf("markBootSlotGood with /dev/block/by-name/misc failed: %v", err)
+	}
+	if !strings.Contains(strings.Join(bootctlCalls, ";"), "bootctl set-state B good") {
+		t.Fatalf("expected bootctl set-state B good, got calls=%v", bootctlCalls)
+	}
+
+	// 6. P0-4：可选 TF 未插卡不置 skip=true，FullPass 保持 true 且可正常写号
+	const optTFYAML = `
+schema_version: 1
+board: rv1126b-ipc
+os_family: ipc-os
+capabilities:
+  mac_count: 1
+  require_cert: false
+hardware:
+  tf:
+    required: false
+pcba_items: [tf]
+`
+	tfPaths, _ := writeTestFixture(t, "rv1126b-ipc", "ipc-os", optTFYAML)
+	tfCtrl, err := NewController(tfPaths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tfCtrl.Vendor = &memVendor{ready: true, stage: "", sn: ""}
+	sum, err := tfCtrl.RunTests(context.Background(), nil)
+	if err != nil || !sum.FullPass || sum.SkippedAny {
+		t.Fatalf("optional TF absent must keep FullPass=true & SkippedAny=false, got sum=%+v err=%v", sum, err)
+	}
+	if _, err := tfCtrl.Provision(context.Background(), ProvisionOptions{
+		SN:   "SZNVRB0000000011",
+		MAC1: "02:aa:bb:cc:11:01",
+	}); err != nil {
+		t.Fatalf("Provision after optional-TF PASS must succeed, got: %v", err)
+	}
+
+	// 7. P2-6：Provision 拒绝 stage=="" && sn!="" 老开发板；内置保护路径无视空 preserve_paths
+	tfCtrl.Vendor = &memVendor{ready: true, stage: "", sn: "SZNVRB0000000099", mac1: "02:aa:bb:cc:99:01"}
+	if _, err := tfCtrl.Provision(context.Background(), ProvisionOptions{
+		SN:   "SZNVRB0000000099",
+		MAC1: "02:aa:bb:cc:99:01",
+	}); err == nil || !strings.Contains(err.Error(), "legacy") {
+		t.Fatalf("Provision must reject stage==\"\" && sn!=\"\", got: %v", err)
+	}
+	tfCtrl.Cfg.Finish.PreservePaths = nil
+	tfCtrl.Cfg.Finish.CleanPaths = []string{"/etc/nvr/board"}
+	if err := tfCtrl.validateCleanPreserveDisjoint(); err == nil {
+		t.Fatal("builtin protected /etc/nvr/board must block clean_paths even with empty preserve_paths")
+	}
+
+	// 8. P2-7：QC led 检查 sysfs 目录不存在时必须报错
+	tfCtrl.LED.SysfsDir = filepath.Join(tmpDir, "missing-led")
+	if res := tfCtrl.itemEnv().RunQCItem(context.Background(), "led", "SN"); res.Pass {
+		t.Fatalf("QC led with missing sysfs dir must FAIL, got: %+v", res)
+	}
+
+	// 9. P2-8：external_qc 输出 state=timeout 时返回 ExitTimeout(124)
+	toYAML := `
+schema_version: 1
+board: rv1126b-ipc
+os_family: ipc-os
+capabilities:
+  mac_count: 1
+  qc_timeout_sec: 10
+hardware:
+  ipc_qc:
+    bin: /usr/local/lib/factory-ctl/factory-qc
+    timeout_sec: 10
+qc:
+  mode: external_qc
+`
+	toPaths, _ := writeTestFixture(t, "rv1126b-ipc", "ipc-os", toYAML)
+	toCtrl, _ := NewController(toPaths)
+	toCtrl.Vendor = &memVendor{ready: true, stage: "aging-pass", sn: "SZNVRB0000000012"}
+	toCtrl.IsMountedFn = func(string) bool { return true }
+	toCtrl.Runner = &mockRunner{
+		fn: func(_ context.Context, _ string, _ ...string) (string, string, error) {
+			_ = os.WriteFile(toPaths.QCReportFile(), []byte(`{"schema_version":1,"state":"timeout","items":[]}`), 0o644)
+			return "", "timeout", os.ErrDeadlineExceeded
+		},
+	}
+	if err := toCtrl.RunQC(context.Background(), false); ExitCode(err) != ExitTimeout {
+		t.Fatalf("external_qc timeout expected ExitTimeout(124), got code=%d err=%v", ExitCode(err), err)
+	}
+}
+
+type errVendor struct {
+	ready   bool
+	readErr error
+}
+
+func (e *errVendor) Ready() bool { return e.ready }
+func (e *errVendor) ReadInfo(context.Context) (VendorInfo, error) {
+	return VendorInfo{Ready: e.ready}, e.readErr
+}
+func (e *errVendor) ReadStage(context.Context) (string, error)                   { return "", e.readErr }
+func (e *errVendor) WriteStage(context.Context, string) error                    { return e.readErr }
+func (e *errVendor) ReadSN(context.Context) (string, error)                      { return "", e.readErr }
+func (e *errVendor) ReadMACs(context.Context) (string, string, error)            { return "", "", e.readErr }
+func (e *errVendor) WriteIdentity(context.Context, string, string, string) error { return e.readErr }
+
+type fakeCharInfo struct{}
+
+func (fakeCharInfo) Name() string       { return "vendor_storage" }
+func (fakeCharInfo) Size() int64        { return 0 }
+func (fakeCharInfo) Mode() os.FileMode  { return os.ModeCharDevice | 0o600 }
+func (fakeCharInfo) ModTime() time.Time { return time.Time{} }
+func (fakeCharInfo) IsDir() bool        { return false }
+func (fakeCharInfo) Sys() any           { return nil }

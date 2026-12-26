@@ -288,30 +288,240 @@ func isSSHPublicKeyType(typ string) bool {
 	return false
 }
 
+// parseDropbearFlags 稳健解析 S50dropbear 启动参数（支持直接 dropbear 行、DROPBEAR_ARGS/OPTIONS 变量赋值、
+// start-stop-daemon ... -- <flags>，同时排除 kill/killall/pkill 干扰行与选项值参数，兼容 -s -g 与 -sgR）。
 func parseDropbearFlags(script string) (hasS, hasG bool) {
-	for _, line := range strings.Split(script, "\n") {
-		t := strings.TrimSpace(line)
-		if t == "" || strings.HasPrefix(t, "#") {
-			continue
-		}
-		if !strings.Contains(t, "dropbear") {
-			continue
-		}
-		for _, tok := range strings.Fields(t) {
-			tok = strings.Trim(tok, `"'`)
-			if !strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "--") {
+	// 需消费紧随其后的单个参数值的 dropbear 短参，防止把值（如 -K 30 / -P /var/...）误判为标志
+	dropbearValOpt := map[rune]bool{
+		'p': true, 'P': true, 'r': true, 'b': true, 'W': true,
+		'K': true, 'I': true, 'T': true, 'c': true, 'G': true, 'd': true, 'u': true,
+	}
+	scanFlagTokens := func(tokens []string) {
+		for i := 0; i < len(tokens); i++ {
+			tok := tokens[i]
+			if tok == "--" {
+				break
+			}
+			if !strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "--") || len(tok) == 1 {
 				continue
 			}
 			flags := tok[1:]
-			if strings.ContainsRune(flags, 's') {
-				hasS = true
+			skipNext := false
+			for idx, r := range flags {
+				if dropbearValOpt[r] {
+					// 若带值短参位于本 token 末尾，则下一个 token 是它的参数值；否则本 token 剩余字符是值
+					if idx == len(flags)-1 {
+						skipNext = true
+					}
+					break
+				}
+				if r == 's' {
+					hasS = true
+				}
+				if r == 'g' {
+					hasG = true
+				}
 			}
-			if strings.ContainsRune(flags, 'g') {
-				hasG = true
+			if skipNext {
+				i++
+			}
+		}
+	}
+
+	for _, rawLine := range strings.Split(script, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		// 剥离行内注释（引号外 #）
+		line = stripShellComment(line)
+		if line == "" {
+			continue
+		}
+		// 检查变量赋值行：DROPBEAR_ARGS="-s -g -R" / OPTIONS="-sgR" / ARGS=...
+		if val, ok := extractDropbearArgsAssignment(line); ok {
+			scanFlagTokens(splitShellTokens(val))
+			continue
+		}
+		// 命令段解析（按 ; / && / || 拆分）
+		for _, seg := range splitShellSegments(line) {
+			toks := splitShellTokens(seg)
+			if len(toks) == 0 {
+				continue
+			}
+			// 跳过前置环境变量赋值与 exec
+			pos := 0
+			for pos < len(toks) && (toks[pos] == "exec" || isEnvAssign(toks[pos])) {
+				pos++
+			}
+			if pos >= len(toks) {
+				continue
+			}
+			cmdBase := filepath.Base(toks[pos])
+			switch cmdBase {
+			case "kill", "killall", "pkill", "pidof", "pgrep", "rm", "echo", "printf":
+				continue
+			case "start-stop-daemon":
+				// 仅在启停的是 dropbear 且非停止模式（无 -K / --stop）时解析 `--` 之后的 dropbear 参数
+				isDropbear := false
+				isStop := false
+				dashDash := -1
+				for i := pos + 1; i < len(toks); i++ {
+					t := toks[i]
+					if t == "--" {
+						dashDash = i
+						break
+					}
+					if t == "-K" || t == "--stop" {
+						isStop = true
+					}
+					if strings.Contains(t, "dropbear") {
+						isDropbear = true
+					}
+				}
+				if isDropbear && !isStop && dashDash >= 0 && dashDash+1 < len(toks) {
+					scanFlagTokens(toks[dashDash+1:])
+				}
+			default:
+				if cmdBase == "dropbear" {
+					scanFlagTokens(toks[pos+1:])
+				}
 			}
 		}
 	}
 	return hasS, hasG
+}
+
+func stripShellComment(s string) string {
+	inSingle, inDouble := false, false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\'':
+			if !inDouble {
+				inSingle = !inSingle
+			}
+		case '"':
+			if !inSingle {
+				inDouble = !inDouble
+			}
+		case '#':
+			if !inSingle && !inDouble && (i == 0 || s[i-1] == ' ' || s[i-1] == '\t') {
+				return strings.TrimSpace(s[:i])
+			}
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
+func extractDropbearArgsAssignment(line string) (string, bool) {
+	line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+	eq := strings.IndexByte(line, '=')
+	if eq <= 0 {
+		return "", false
+	}
+	name := strings.TrimSpace(line[:eq])
+	if name == "" || strings.ContainsAny(name, " \t") {
+		return "", false
+	}
+	upper := strings.ToUpper(name)
+	isArgVar := upper == "OPTIONS" || upper == "ARGS" ||
+		strings.HasPrefix(upper, "DROPBEAR_") && (strings.HasSuffix(upper, "_ARGS") || strings.HasSuffix(upper, "_OPTS") || strings.HasSuffix(upper, "_FLAGS"))
+	if !isArgVar {
+		return "", false
+	}
+	val := strings.TrimSpace(line[eq+1:])
+	if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+		val = val[1 : len(val)-1]
+	}
+	return val, true
+}
+
+func isEnvAssign(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		c := tok[i]
+		valid := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9' && i > 0) || c == '_'
+		if !valid {
+			return false
+		}
+	}
+	return true
+}
+
+func splitShellSegments(s string) []string {
+	var segs []string
+	var cur strings.Builder
+	inSingle, inDouble := false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch c {
+		case '\'':
+			if !inDouble {
+				inSingle = !inSingle
+			}
+			cur.WriteByte(c)
+		case '"':
+			if !inSingle {
+				inDouble = !inDouble
+			}
+			cur.WriteByte(c)
+		case ';':
+			if !inSingle && !inDouble {
+				segs = append(segs, cur.String())
+				cur.Reset()
+				continue
+			}
+			cur.WriteByte(c)
+		case '&', '|':
+			if !inSingle && !inDouble && i+1 < len(s) && s[i+1] == c {
+				segs = append(segs, cur.String())
+				cur.Reset()
+				i++
+				continue
+			}
+			cur.WriteByte(c)
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	if cur.Len() > 0 {
+		segs = append(segs, cur.String())
+	}
+	return segs
+}
+
+func splitShellTokens(s string) []string {
+	var toks []string
+	var cur strings.Builder
+	inSingle, inDouble := false, false
+	inTok := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\'' && !inDouble:
+			inSingle = !inSingle
+			inTok = true
+		case c == '"' && !inSingle:
+			inDouble = !inDouble
+			inTok = true
+		case (c == ' ' || c == '\t') && !inSingle && !inDouble:
+			if inTok {
+				toks = append(toks, cur.String())
+				cur.Reset()
+				inTok = false
+			}
+		default:
+			cur.WriteByte(c)
+			inTok = true
+		}
+	}
+	if inTok {
+		toks = append(toks, cur.String())
+	}
+	return toks
 }
 
 func (c *Controller) markBootSlotGood(ctx context.Context) error {
@@ -319,19 +529,23 @@ func (c *Controller) markBootSlotGood(ctx context.Context) error {
 	if bootctlBin == "" {
 		bootctlBin = c.Paths.InRoot("/usr/local/sbin/bootctl")
 	}
-	miscDev := c.Paths.InRoot("/dev/disk/by-partlabel/misc")
-	if st, err := os.Stat(bootctlBin); err == nil && !st.IsDir() {
-		if _, merr := os.Stat(miscDev); merr == nil {
-			slotOut, _, err := c.runner().Run(ctx, bootctlBin, "get-current")
-			slot := strings.TrimSpace(slotOut)
-			if err != nil || slot == "" {
-				slot = "A"
-			}
-			if _, serr, err := c.runner().Run(ctx, bootctlBin, "set-state", slot, "good"); err != nil {
-				return fmt.Errorf("bootctl set-state %s good failed: %w (%s)", slot, err, strings.TrimSpace(serr))
-			}
-			return nil
+	miscExists := false
+	for _, cand := range []string{"/dev/disk/by-partlabel/misc", "/dev/block/by-name/misc"} {
+		if _, merr := os.Stat(c.Paths.InRoot(cand)); merr == nil {
+			miscExists = true
+			break
 		}
+	}
+	if st, err := os.Stat(bootctlBin); err == nil && !st.IsDir() && miscExists {
+		slotOut, _, err := c.runner().Run(ctx, bootctlBin, "get-current")
+		slot := strings.TrimSpace(slotOut)
+		if err != nil || slot == "" {
+			slot = "A"
+		}
+		if _, serr, err := c.runner().Run(ctx, bootctlBin, "set-state", slot, "good"); err != nil {
+			return fmt.Errorf("bootctl set-state %s good failed: %w (%s)", slot, err, strings.TrimSpace(serr))
+		}
+		return nil
 	}
 	raucConf := c.Paths.InRoot("/etc/rauc/system.conf")
 	if _, err := os.Stat(raucConf); err == nil {
@@ -439,10 +653,14 @@ func parentPIDOf(pid int) int {
 }
 
 // validateCleanPreserveDisjoint 强断言 finish.clean_paths 与 finish.preserve_paths 零交集，
-// 同时禁止清理 /usr/local/sbin/factory-*、/etc/nvr/factory-board.yaml 与 /etc/shadow。
+// 同时无条件内置保护证书/私钥/公钥/板型文件、产测二进制与 /etc/shadow。
 func (c *Controller) validateCleanPreserveDisjoint() error {
 	protected := append([]string(nil), c.Cfg.Finish.PreservePaths...)
 	protected = append(protected,
+		"/userdata/nvr/certs",
+		"/userdata/nvr/secrets/pki",
+		"/root/.ssh/authorized_keys",
+		"/etc/nvr/board",
 		"/usr/local/sbin/factory-agent",
 		"/usr/local/sbin/factory-ctl",
 		"/usr/local/sbin/provision",
