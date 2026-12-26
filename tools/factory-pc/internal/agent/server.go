@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
 	"os"
@@ -23,13 +24,16 @@ import (
 )
 
 const (
-	DefaultFactoryCtlBin = "/usr/local/sbin/factory-ctl"
-	DefaultBoardFile     = "/etc/nvr/board"
-	DefaultDTSerialFile  = "/proc/device-tree/serial-number"
+	DefaultFactoryCtlBin  = "/usr/local/sbin/factory-ctl"
+	DefaultBoardFile      = "/etc/nvr/board"
+	DefaultDTSerialFile   = "/proc/device-tree/serial-number"
 	DefaultAgingFailFile  = "/userdata/.factory-ctl-aging-fail"
 	DefaultAgingScrFile   = "/run/factory-ctl/aging/screen"
 	DefaultAgingJSONFile  = "/userdata/.factory-ctl-aging.json"
 	DefaultPCAttachedFile = "/run/factory-ctl/pc-attached"
+
+	defaultWriteTimeout = 60 * time.Second
+	ipcQCRunTimeout     = 330 * time.Second
 )
 
 // ErrShippedBlocked 表示设备已出货（或老开发板“空 stage + 非空 SN”），硬锁禁止启动或提供服务。
@@ -45,6 +49,7 @@ type OSExecutor struct{}
 
 func (OSExecutor) Run(ctx context.Context, name string, args ...string) (string, string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	configureProcessGroup(cmd)
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
@@ -54,28 +59,34 @@ func (OSExecutor) Run(ctx context.Context, name string, args ...string) (string,
 
 // Options 配置板端 factory-agent。
 type Options struct {
-	FactoryCtlBin string
-	FactoryKey    string
-	Exec          Executor
+	FactoryCtlBin  string
+	FactoryKey     string
+	Exec           Executor
 	ReadFile       func(path string) ([]byte, error)
-	PCAttachedFile string // 非空时在收到 /api/v1/status 后落盘标记，通知 factory-ctl finish 取消自动倒计时
+	PCAttachedFile string // 非空时在收到 /api/v1/status 后创建/刷新标记，通知 factory-ctl finish/qc 交由 PC 放行
 	Now            func() time.Time
-	OnFinish      func(action string) // 写完 HTTP 200 响应后异步触发退出与关机/重启
+	WriteTimeout   time.Duration       // 写接口独立超时（默认 60s，脱离 HTTP 请求上下文）
+	OnFinish       func(action string) // 写完 HTTP 200 响应后异步触发退出与关机/重启
 }
 
-// Server 为板端受限产测代理（5 个固定 HTTP 接口，无任意命令执行）。
+// Server 为板端受限产测代理（6 个固定 HTTP 接口，无任意命令执行）。
 type Server struct {
-	ctlBin     string
-	factoryKey string
-	bootNonce  string
-	exec       Executor
-	readFile   func(path string) ([]byte, error)
-	nowFn      func() time.Time
+	ctlBin         string
+	factoryKey     string
+	bootNonce      string
+	exec           Executor
+	readFile       func(path string) ([]byte, error)
+	nowFn          func() time.Time
+	writeTimeout   time.Duration
 	onFinish       func(action string)
 	pcAttachedFile string
-	pcAttachedOnce sync.Once
+	pcAttachedMu   sync.Mutex
 
-	opMu sync.Mutex // 串行化所有写操作，防并发写号/发证/收尾
+	opMu sync.Mutex // 串行化写号/发证/收尾等写操作
+
+	qcMu      sync.Mutex // 防止 POST /api/v1/qc/run 并发重入
+	qcRunning bool
+	qcWG      sync.WaitGroup
 
 	certCacheMu       sync.Mutex // 缓存 cert-verify 成功结果，避免老化满载期每 2s fork nvr-edge/OP-TEE
 	certCacheSN       string
@@ -145,6 +156,10 @@ func NewServer(opts Options) (*Server, error) {
 	if nf == nil {
 		nf = time.Now
 	}
+	wt := opts.WriteTimeout
+	if wt <= 0 {
+		wt = defaultWriteTimeout
+	}
 	return &Server{
 		ctlBin:         bin,
 		factoryKey:     strings.TrimSpace(opts.FactoryKey),
@@ -152,9 +167,32 @@ func NewServer(opts Options) (*Server, error) {
 		exec:           ex,
 		readFile:       rf,
 		nowFn:          nf,
+		writeTimeout:   wt,
 		onFinish:       opts.OnFinish,
 		pcAttachedFile: pcAttached,
 	}, nil
+}
+
+func (s *Server) writeContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), s.writeTimeout)
+}
+
+func (s *Server) qcRunTimeout(prof board.Profile) time.Duration {
+	if prof.OSFamily == "ipc-os" && s.writeTimeout == defaultWriteTimeout {
+		return ipcQCRunTimeout
+	}
+	return s.writeTimeout
+}
+
+func (s *Server) isQCRunning() bool {
+	s.qcMu.Lock()
+	defer s.qcMu.Unlock()
+	return s.qcRunning
+}
+
+// WaitQC 等待已触发的后台整机快检任务退出（供测试回收 goroutine 使用）。
+func (s *Server) WaitQC() {
+	s.qcWG.Wait()
 }
 
 // BootNonce 返回本次启动生成的 128-bit 随机防串台标识。
@@ -189,7 +227,7 @@ func (s *Server) readStageInfo(ctx context.Context) (board.StageInfo, error) {
 	return info, nil
 }
 
-// Handler 返回仅包含 5 个白名单 HTTP 路由的处理器。
+// Handler 返回仅包含 6 个白名单 HTTP 路由的处理器。
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(proto.PathStatus, s.withKey(s.handleStatus))
@@ -197,6 +235,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc(proto.PathProvisionCSR, s.withKey(s.handleProvisionCSR))
 	mux.HandleFunc(proto.PathCertInstall, s.withKey(s.handleCertInstall))
 	mux.HandleFunc(proto.PathFinish, s.withKey(s.handleFinish))
+	mux.HandleFunc(proto.PathQCRun, s.withKey(s.handleQCRun))
 	return mux
 }
 
@@ -219,15 +258,16 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	stage, sn, err := s.CheckAllowed(ctx)
+	info, err := s.readStageInfo(ctx)
 	if err != nil {
-		if errors.Is(err, ErrShippedBlocked) {
-			writeError(w, http.StatusForbidden, "shipped", err.Error())
-			return
-		}
 		writeError(w, http.StatusInternalServerError, "stage_read_failed", err.Error())
 		return
 	}
+	if info.Stage == "shipped" || (info.Stage == "" && info.SN != "") {
+		writeError(w, http.StatusForbidden, "shipped", ErrShippedBlocked.Error())
+		return
+	}
+	stage, sn := info.Stage, info.SN
 	s.markPCAttached()
 
 	prof := s.detectProfile(ctx)
@@ -247,13 +287,16 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		MACCount:   prof.MACCount,
 		Stage:      stage,
 		SN:         sn,
+		MAC1:       info.MAC1,
+		MAC2:       info.MAC2,
 		BootNonce:  s.bootNonce,
 		UTCTime:    s.nowFn().UTC().Format(time.RFC3339),
-		Device:     s.collectDeviceInfo(),
+		Device:     s.collectDeviceInfo(ctx),
 		FullPass:   summary.FullPass,
 		Overall:    summary.Status,
 		Items:      summary.Items,
 		Aging:      s.collectAgingStatus(stage),
+		QC:         s.collectQCStatus(sn),
 		QCRequired: prof.OSFamily == "ipc-os",
 		QCFail:     s.readTrimmed(DefaultQCFailFile),
 		RecentLog:  s.readRecentLog(),
@@ -309,7 +352,8 @@ func (s *Server) handleSyncTime(w http.ResponseWriter, r *http.Request) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 
-	ctx := r.Context()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
 	if _, _, err := s.CheckAllowed(ctx); err != nil {
 		writeError(w, http.StatusForbidden, "shipped", err.Error())
 		return
@@ -360,7 +404,8 @@ func (s *Server) handleProvisionCSR(w http.ResponseWriter, r *http.Request) {
 	defer s.opMu.Unlock()
 	defer s.invalidateCertCache()
 
-	ctx := r.Context()
+	ctx, cancel := s.writeContext()
+	defer cancel()
 	info, err := s.readStageInfo(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "stage_read_failed", err.Error())
@@ -487,7 +532,8 @@ func (s *Server) handleCertInstall(w http.ResponseWriter, r *http.Request) {
 	defer s.opMu.Unlock()
 	defer s.invalidateCertCache()
 
-	ctx := r.Context()
+	ctx, cancel := s.writeContext()
+	defer cancel()
 	curStage, _, err := s.CheckAllowed(ctx)
 	if err != nil {
 		writeError(w, http.StatusForbidden, "shipped", err.Error())
@@ -516,7 +562,7 @@ func (s *Server) handleCertInstall(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "tmp_failed", "创建临时目录失败: "+err.Error())
 		return
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 	_ = os.Chmod(tmpDir, 0o700)
 
 	certPath := filepath.Join(tmpDir, "device.crt")
@@ -583,11 +629,17 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if s.isQCRunning() {
+		writeError(w, http.StatusConflict, "qc_running", "整机快检正在执行中，请等待完成后再出货收尾")
+		return
+	}
+
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	defer s.invalidateCertCache()
 
-	ctx := r.Context()
+	ctx, cancel := s.writeContext()
+	defer cancel()
 	curStage, _, err := s.CheckAllowed(ctx)
 	if err != nil {
 		writeError(w, http.StatusForbidden, "shipped", err.Error())
@@ -621,6 +673,78 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 	if s.onFinish != nil {
 		go s.onFinish(action)
 	}
+}
+
+func (s *Server) handleQCRun(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "仅支持 POST")
+		return
+	}
+	var req proto.QCRunRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "请求 JSON 无效")
+		return
+	}
+	if req.BootNonce != s.bootNonce {
+		writeError(w, http.StatusConflict, "boot_nonce_mismatch", "boot_nonce 不匹配（可能已换板或重启），请刷新后重试")
+		return
+	}
+
+	s.qcMu.Lock()
+	if s.qcRunning {
+		s.qcMu.Unlock()
+		writeError(w, http.StatusConflict, "qc_running", "整机快检正在执行中，请勿重复触发")
+		return
+	}
+	s.qcRunning = true
+	s.qcMu.Unlock()
+
+	releaseQC := func() {
+		s.qcMu.Lock()
+		s.qcRunning = false
+		s.qcMu.Unlock()
+	}
+
+	ctx, cancel := s.writeContext()
+	defer cancel()
+	curStage, _, err := s.CheckAllowed(ctx)
+	if err != nil {
+		releaseQC()
+		if errors.Is(err, ErrShippedBlocked) {
+			writeError(w, http.StatusForbidden, "shipped", err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "stage_read_failed", err.Error())
+		return
+	}
+	if curStage != "aging-pass" {
+		releaseQC()
+		writeError(w, http.StatusConflict, "stage_mismatch",
+			fmt.Sprintf("整机快检仅允许在 aging-pass 执行，当前阶段为 %q", curStage))
+		return
+	}
+	prof := s.detectProfile(ctx)
+	s.markPCAttached()
+
+	s.qcWG.Add(1)
+	go func() {
+		defer s.qcWG.Done()
+		defer func() {
+			releaseQC()
+			s.invalidateCertCache()
+		}()
+		runCtx, runCancel := context.WithTimeout(context.Background(), s.qcRunTimeout(prof))
+		defer runCancel()
+		if out, stderr, err := s.exec.Run(runCtx, s.ctlBin, "qc", "--no-finish"); err != nil {
+			log.Printf("factory-ctl qc --no-finish 执行失败: %v (%s)", err, firstNonEmpty(stderr, out))
+		}
+	}()
+
+	writeJSON(w, http.StatusAccepted, proto.QCRunResponse{
+		OK:      true,
+		Started: true,
+		Message: "整机快检已启动",
+	})
 }
 
 func (s *Server) detectProfile(ctx context.Context) board.Profile {

@@ -15,6 +15,7 @@ const (
 	PathProvisionCSR = "/api/v1/provision-csr"
 	PathCertInstall  = "/api/v1/cert-install"
 	PathFinish       = "/api/v1/finish"
+	PathQCRun        = "/api/v1/qc/run"
 )
 
 // ErrorResponse 统一错误返回体。
@@ -67,6 +68,23 @@ type AgingStatus struct {
 	FinishedAt string      `json:"finished_at,omitempty"`
 }
 
+// QCItem 为单条整机终检（QC）单项结果。
+type QCItem struct {
+	Name   string `json:"name"`
+	Status string `json:"status"` // pass / fail / pending / skip
+	Detail string `json:"detail,omitempty"`
+}
+
+// QCStatus 为统一整机终检（QC）状态（/run/factory-ctl/qc.json + /userdata/.factory-ctl-qc-pass）。
+type QCStatus struct {
+	State     string   `json:"state"` // "" / running / pass / fail / timeout
+	Passed    bool     `json:"passed"`
+	SNMatch   bool     `json:"sn_match"`
+	Items     []QCItem `json:"items,omitempty"`
+	ElapsedMs int64    `json:"elapsed_ms,omitempty"`
+	UpdatedAt string   `json:"updated_at,omitempty"`
+}
+
 // StatusResponse 对应 GET /api/v1/status。
 type StatusResponse struct {
 	OK           bool               `json:"ok"`
@@ -75,6 +93,8 @@ type StatusResponse struct {
 	MACCount     int                `json:"mac_count"`
 	Stage        string             `json:"stage"`
 	SN           string             `json:"sn"`
+	MAC1         string             `json:"mac1,omitempty"`
+	MAC2         string             `json:"mac2,omitempty"`
 	BootNonce    string             `json:"boot_nonce"`
 	UTCTime      string             `json:"utc_time"`
 	Device       DeviceInfo         `json:"device"`
@@ -82,6 +102,7 @@ type StatusResponse struct {
 	Overall      string             `json:"overall"`
 	Items        []board.ItemResult `json:"items"`
 	Aging        AgingStatus        `json:"aging"`
+	QC           QCStatus           `json:"qc"`
 	QCRequired   bool               `json:"qc_required"`
 	QCFail       string             `json:"qc_fail,omitempty"`
 	AgingFail    string             `json:"aging_fail,omitempty"`
@@ -150,4 +171,16 @@ type FinishResponse struct {
 	OK     bool   `json:"ok"`
 	Stage  string `json:"stage"`
 	Action string `json:"action"`
+}
+
+// QCRunRequest 对应 POST /api/v1/qc/run。
+type QCRunRequest struct {
+	BootNonce string `json:"boot_nonce"`
+}
+
+// QCRunResponse 对应 POST /api/v1/qc/run 响应。
+type QCRunResponse struct {
+	OK      bool   `json:"ok"`
+	Started bool   `json:"started"`
+	Message string `json:"message,omitempty"`
 }

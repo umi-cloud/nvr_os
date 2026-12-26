@@ -114,7 +114,7 @@ func main() {
 		Port:       cfg.AgentPort,
 		FactoryKey: cfg.FactoryKey,
 		Client: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout: 70 * time.Second,
 			// 产线高频拔插换板，禁用板端长连接复用避免陈旧连接触发 EOF
 			Transport: &http.Transport{
 				DisableKeepAlives: true,

@@ -57,7 +57,15 @@ func main() {
 			}
 			if action == "poweroff" || action == "reboot" {
 				time.Sleep(1 * time.Second)
-				_ = exec.Command("systemctl", action).Run()
+				if err := runPowerAction(action, exec.LookPath, func(name string, args ...string) error {
+					out, err := exec.Command(name, args...).CombinedOutput()
+					if err != nil {
+						return fmt.Errorf("%w (%s)", err, strings.TrimSpace(string(out)))
+					}
+					return nil
+				}); err != nil {
+					log.Printf("执行出货后电源动作 %q 失败: %v", action, err)
+				}
 			}
 			stop()
 		},
@@ -99,23 +107,102 @@ func main() {
 	}
 }
 
-// readFactoryConfKey 从 /etc/nvr/factory.conf 解析 KEY=VALUE（支持引号与 : "${KEY:=...}" 形式）。
+// runPowerAction 优先走 systemctl（Debian nvr-os），无 systemctl 时回退 /sbin/poweroff 或 /sbin/reboot（Buildroot/BusyBox ipc-os）。
+func runPowerAction(action string, lookPath func(string) (string, error), runCmd func(name string, args ...string) error) error {
+	if action != "poweroff" && action != "reboot" {
+		return fmt.Errorf("unsupported power action: %q", action)
+	}
+	if sc, err := lookPath("systemctl"); err == nil && strings.TrimSpace(sc) != "" {
+		return runCmd(sc, action)
+	}
+	fallback := "/sbin/" + action
+	if _, err := os.Stat(fallback); err != nil {
+		if lp, lerr := lookPath(action); lerr == nil && strings.TrimSpace(lp) != "" {
+			fallback = lp
+		}
+	}
+	return runCmd(fallback)
+}
+
+// readFactoryConfKey 从 /etc/nvr/factory.conf 解析指定键，兼容 KEY=VALUE、export KEY=VALUE 与 : "${KEY:=VALUE}"。
 func readFactoryConfKey(path, key string) string {
 	f, err := os.Open(path)
 	if err != nil {
 		return ""
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
+	val := ""
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		v, isDefault, ok := parseFactoryConfLine(sc.Text(), key)
+		if !ok {
 			continue
 		}
-		if strings.HasPrefix(line, key+"=") {
-			val := strings.TrimSpace(strings.TrimPrefix(line, key+"="))
-			return strings.Trim(val, `"'`)
+		if isDefault {
+			if val == "" {
+				val = v
+			}
+		} else {
+			val = v
 		}
 	}
-	return ""
+	return val
+}
+
+func parseFactoryConfLine(rawLine, key string) (val string, isDefault bool, ok bool) {
+	line := strings.TrimSpace(rawLine)
+	if line == "" || strings.HasPrefix(line, "#") {
+		return "", false, false
+	}
+	// 形式 1：: "${KEY:=VALUE}" / : "${KEY:-VALUE}" / : ${KEY:=VALUE}
+	if strings.HasPrefix(line, ":") && (len(line) == 1 || line[1] == ' ' || line[1] == '\t') {
+		expr := parseShellRHS(strings.TrimSpace(line[1:]))
+		for _, op := range []string{":=", ":-"} {
+			prefix := "${" + key + op
+			if strings.HasPrefix(expr, prefix) && strings.HasSuffix(expr, "}") {
+				inner := expr[len(prefix) : len(expr)-1]
+				return stripOuterQuotes(strings.TrimSpace(inner)), true, true
+			}
+		}
+		return "", false, false
+	}
+	// 形式 2：export KEY=VALUE 或 KEY=VALUE
+	if strings.HasPrefix(line, "export") && len(line) > 6 && (line[6] == ' ' || line[6] == '\t') {
+		line = strings.TrimSpace(line[6:])
+	}
+	if !strings.HasPrefix(line, key+"=") {
+		return "", false, false
+	}
+	rhs := strings.TrimSpace(strings.TrimPrefix(line, key+"="))
+	return parseShellRHS(rhs), false, true
+}
+
+func stripOuterQuotes(s string) string {
+	if len(s) >= 2 {
+		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
+			return s[1 : len(s)-1]
+		}
+	}
+	return s
+}
+
+func parseShellRHS(rhs string) string {
+	if rhs == "" {
+		return ""
+	}
+	if rhs[0] == '"' || rhs[0] == '\'' {
+		q := rhs[0]
+		if end := strings.IndexByte(rhs[1:], q); end >= 0 {
+			return rhs[1 : 1+end]
+		}
+		return strings.Trim(rhs, `"'`)
+	}
+	// 非引号值允许行尾空白后跟 # 注释
+	if idx := strings.Index(rhs, " #"); idx >= 0 {
+		rhs = rhs[:idx]
+	}
+	if idx := strings.Index(rhs, "\t#"); idx >= 0 {
+		rhs = rhs[:idx]
+	}
+	return strings.TrimSpace(rhs)
 }

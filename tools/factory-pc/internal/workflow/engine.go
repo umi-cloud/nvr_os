@@ -27,12 +27,16 @@ type BoardSnapshot struct {
 	Profile      board.Profile     `json:"profile"`
 	Stage        string            `json:"stage"`
 	SN           string            `json:"sn"`
+	MAC1         string            `json:"mac1,omitempty"`
+	MAC2         string            `json:"mac2,omitempty"`
 	BootNonce    string            `json:"boot_nonce"`
 	Device       proto.DeviceInfo  `json:"device"`
 	ClockSynced  bool              `json:"clock_synced"`
 	ClockNote    string            `json:"clock_note,omitempty"`
 	Result       board.TestSummary `json:"result"`
 	Aging        proto.AgingStatus `json:"aging"`
+	QC           proto.QCStatus    `json:"qc"`
+	QCRequired   bool              `json:"qc_required"`
 	QCFail       string            `json:"qc_fail,omitempty"`
 	RecentLog    string            `json:"recent_log,omitempty"`
 	CertVerified bool              `json:"cert_verified"`
@@ -128,9 +132,13 @@ func (e *Engine) InspectWithStatus(ctx context.Context, ip string, st proto.Stat
 	}
 	snap.Stage = st.Stage
 	snap.SN = st.SN
+	snap.MAC1 = st.MAC1
+	snap.MAC2 = st.MAC2
 	snap.BootNonce = st.BootNonce
 	snap.Device = st.Device
 	snap.Aging = st.Aging
+	snap.QC = st.QC
+	snap.QCRequired = st.QCRequired
 	snap.QCFail = st.QCFail
 	snap.RecentLog = st.RecentLog
 	snap.CertVerified = st.CertVerified
@@ -234,7 +242,7 @@ func (e *Engine) ProvisionAndSign(ctx context.Context, snap BoardSnapshot, req P
 		StageAfter: snap.Stage,
 	}
 	failRecord := func(err error) (ProvisionResult, error) {
-		e.appendLedger(ledger.Record{
+		_, _ = e.appendLedger(ledger.Record{
 			Station:      "pcba",
 			Board:        snap.Profile.Board,
 			OSFamily:     snap.Profile.OSFamily,
@@ -340,7 +348,8 @@ func (e *Engine) ProvisionAndSign(ctx context.Context, snap BoardSnapshot, req P
 
 // ResignPCBA 针对已处于 pcba-pass 但缺少有效证书的板子执行幂等补签（--reuse 不重复扣配额）。
 func (e *Engine) ResignPCBA(ctx context.Context, snap BoardSnapshot, token, operator string) (ProvisionResult, error) {
-	res := ProvisionResult{SN: snap.SN, StageAfter: snap.Stage}
+	mac1, mac2 := snapshotMACs(snap)
+	res := ProvisionResult{SN: snap.SN, MAC1: mac1, MAC2: mac2, StageAfter: snap.Stage}
 	if snap.Stage != "pcba-pass" {
 		return res, fmt.Errorf("当前阶段为 %s，补签仅适用于 pcba-pass", stageLabel(snap.Stage))
 	}
@@ -362,9 +371,9 @@ func (e *Engine) ResignPCBA(ctx context.Context, snap BoardSnapshot, token, oper
 		SN:            snap.SN,
 	})
 	if err != nil {
-		e.appendLedger(ledger.Record{
+		_, _ = e.appendLedger(ledger.Record{
 			Station: "pcba-resign", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
-			DeviceSN: snap.SN, StageBefore: "pcba-pass", StageAfter: "pcba-pass",
+			DeviceSN: snap.SN, MAC1: mac1, MAC2: mac2, StageBefore: "pcba-pass", StageAfter: "pcba-pass",
 			Result: "FAIL", ErrorMessage: err.Error(), Operator: operator,
 		}, token)
 		return res, err
@@ -372,9 +381,9 @@ func (e *Engine) ResignPCBA(ctx context.Context, snap BoardSnapshot, token, oper
 
 	issued, err := e.PKI.FactorySign(ctx, provResp.CSR, token, nil)
 	if err != nil {
-		e.appendLedger(ledger.Record{
+		_, _ = e.appendLedger(ledger.Record{
 			Station: "pcba-resign", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
-			DeviceSN: snap.SN, StageBefore: "pcba-pass", StageAfter: "pcba-pass",
+			DeviceSN: snap.SN, MAC1: mac1, MAC2: mac2, StageBefore: "pcba-pass", StageAfter: "pcba-pass",
 			Result: "FAIL", ErrorMessage: err.Error(), Operator: operator,
 		}, token)
 		return res, err
@@ -389,9 +398,9 @@ func (e *Engine) ResignPCBA(ctx context.Context, snap BoardSnapshot, token, oper
 		CertificatePEM: issued.CertificatePEM,
 		CAChainPEM:     issued.CAChainPEM,
 	}); err != nil {
-		e.appendLedger(ledger.Record{
+		_, _ = e.appendLedger(ledger.Record{
 			Station: "pcba-resign", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
-			DeviceSN: snap.SN, StageBefore: "pcba-pass", StageAfter: "pcba-pass",
+			DeviceSN: snap.SN, MAC1: mac1, MAC2: mac2, StageBefore: "pcba-pass", StageAfter: "pcba-pass",
 			Result: "FAIL", ErrorMessage: err.Error(), Operator: operator,
 		}, token)
 		return res, err
@@ -400,7 +409,7 @@ func (e *Engine) ResignPCBA(ctx context.Context, snap BoardSnapshot, token, oper
 	var lerr error
 	res.LedgerFile, lerr = e.appendLedger(ledger.Record{
 		Station: "pcba-resign", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
-		DeviceSN: snap.SN, CertSN: res.CertSN, CertExpiresAt: res.CertExpiresAt,
+		DeviceSN: snap.SN, MAC1: mac1, MAC2: mac2, CertSN: res.CertSN, CertExpiresAt: res.CertExpiresAt,
 		StageBefore: "pcba-pass", StageAfter: "pcba-pass", Result: "PASS", Operator: operator,
 	}, token)
 	if lerr != nil {
@@ -410,11 +419,30 @@ func (e *Engine) ResignPCBA(ctx context.Context, snap BoardSnapshot, token, oper
 	return res, nil
 }
 
+// RunQC 触发板端后台重测整机快检（POST /api/v1/qc/run）。
+func (e *Engine) RunQC(ctx context.Context, snap BoardSnapshot) (proto.QCRunResponse, error) {
+	if snap.Stage != "aging-pass" {
+		return proto.QCRunResponse{}, fmt.Errorf("当前阶段为 %s，整机快检仅允许在 aging-pass 执行", stageLabel(snap.Stage))
+	}
+	return e.Agent.RunQC(ctx, snap.IP, proto.QCRunRequest{
+		BootNonce: snap.BootNonce,
+	})
+}
+
 // Finish 执行老化后出货收尾（POST /api/v1/finish：aging-pass -> shipped）。
 func (e *Engine) Finish(ctx context.Context, snap BoardSnapshot, req FinishRequest) (FinishResult, error) {
 	var out FinishResult
 	if snap.Stage != "aging-pass" {
 		return out, fmt.Errorf("当前阶段为 %s，出货收尾仅允许在 aging-pass 执行", stageLabel(snap.Stage))
+	}
+	if snap.QC.State == "running" {
+		return out, errors.New("板端整机快检正在执行中，请等待通过后再出货收尾")
+	}
+	if !snap.QC.Passed || !snap.QC.SNMatch {
+		if !snap.QC.SNMatch && (snap.QC.State == "pass" || snap.QC.UpdatedAt != "") {
+			return out, errors.New("板端快检通过记录与当前设备 SN 不匹配，禁止出货收尾，请点击「重测快检」")
+		}
+		return out, errors.New("板端整机快检未通过（qc.passed=false），禁止出货收尾，请等待快检通过或点击「重测快检」")
 	}
 	if snap.Profile.OSFamily == "ipc-os" && !req.QCConfirmed {
 		return out, errors.New("ipc-os 出货前必须先确认已完成 factory-qc 感官复检")
@@ -428,6 +456,7 @@ func (e *Engine) Finish(ctx context.Context, snap BoardSnapshot, req FinishReque
 	if action == "" {
 		action = "none"
 	}
+	mac1, mac2 := snapshotMACs(snap)
 	if _, err := e.Agent.Finish(ctx, snap.IP, proto.FinishRequest{
 		BootNonce:     snap.BootNonce,
 		ExpectedStage: "aging-pass",
@@ -436,14 +465,14 @@ func (e *Engine) Finish(ctx context.Context, snap BoardSnapshot, req FinishReque
 	}); err != nil {
 		_, _ = e.appendLedger(ledger.Record{
 			Station: "finish", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
-			DeviceSN: snap.SN, StageBefore: "aging-pass", StageAfter: "aging-pass",
+			DeviceSN: snap.SN, MAC1: mac1, MAC2: mac2, StageBefore: "aging-pass", StageAfter: "aging-pass",
 			Result: "FAIL", ErrorMessage: err.Error(), Operator: req.Operator,
 		})
 		return out, fmt.Errorf("出货收尾失败: %w", err)
 	}
 	f, lerr := e.appendLedger(ledger.Record{
 		Station: "finish", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
-		DeviceSN: snap.SN, StageBefore: "aging-pass", StageAfter: "shipped",
+		DeviceSN: snap.SN, MAC1: mac1, MAC2: mac2, StageBefore: "aging-pass", StageAfter: "shipped",
 		AgingMinutes: snap.Aging.ElapsedS / 60, AgingMaxTempC: snap.Aging.MaxTempC,
 		Result: "PASS", Operator: req.Operator,
 	})
@@ -453,6 +482,54 @@ func (e *Engine) Finish(ctx context.Context, snap BoardSnapshot, req FinishReque
 		out.NeedsReconcile = true
 	}
 	return out, nil
+}
+
+// snapshotMACs 从主板快照提取 MAC1/MAC2（优先厂商区写号字段，缺失时回退网卡实时 MAC）。
+func snapshotMACs(snap BoardSnapshot) (string, string) {
+	m1 := strings.ToLower(strings.TrimSpace(snap.MAC1))
+	m2 := strings.ToLower(strings.TrimSpace(snap.MAC2))
+	var detected []string
+	appendUnique := func(mac string) {
+		mac = strings.ToLower(strings.TrimSpace(mac))
+		if mac == "" || mac == "00:00:00:00:00:00" {
+			return
+		}
+		for _, cur := range detected {
+			if cur == mac {
+				return
+			}
+		}
+		detected = append(detected, mac)
+	}
+	// 优先 end0/eth0 作为主口 MAC1
+	for _, n := range snap.Device.NICLinks {
+		if n.Name == "end0" || n.Name == "eth0" {
+			appendUnique(n.MAC)
+		}
+	}
+	for _, n := range snap.Device.NICLinks {
+		appendUnique(n.MAC)
+	}
+	for _, entry := range snap.Device.MACs {
+		if idx := strings.Index(entry, "="); idx >= 0 {
+			appendUnique(entry[idx+1:])
+		} else {
+			appendUnique(entry)
+		}
+	}
+	for _, mac := range detected {
+		if m1 == "" {
+			m1 = mac
+			continue
+		}
+		if m2 == "" && mac != m1 {
+			m2 = mac
+		}
+	}
+	if snap.Profile.MACCount == 1 {
+		m2 = ""
+	}
+	return m1, m2
 }
 
 // FormatPCBASummary 生成精简的 PCBA 汇总串供 CSV 台账记录。
@@ -465,7 +542,7 @@ func FormatPCBASummary(res board.TestSummary) string {
 	for _, it := range res.Items {
 		if it.Pass && !it.Skip {
 			passed++
-		} else if !it.Pass {
+		} else if !it.Pass && !it.Skip {
 			failed = append(failed, it.Item)
 		}
 	}
@@ -506,6 +583,14 @@ func FormatReportText(snap BoardSnapshot) string {
 	}
 	if snap.Aging.FailReason != "" {
 		fmt.Fprintf(&b, "老化失败原因: %s\n", snap.Aging.FailReason)
+	}
+	if snap.QC.State != "" || len(snap.QC.Items) > 0 || snap.QC.Passed {
+		fmt.Fprintf(&b, "\n--- 整机快检（QC） ---\n")
+		fmt.Fprintf(&b, "状态: %s | passed=%v | sn_match=%v | updated_at=%s\n",
+			snap.QC.State, snap.QC.Passed, snap.QC.SNMatch, snap.QC.UpdatedAt)
+		for _, it := range snap.QC.Items {
+			fmt.Fprintf(&b, "  %-7s %-10s %s\n", it.Status, it.Name, it.Detail)
+		}
 	}
 	if snap.QCFail != "" {
 		fmt.Fprintf(&b, "\n--- QC 失败记录 ---\n%s\n", snap.QCFail)

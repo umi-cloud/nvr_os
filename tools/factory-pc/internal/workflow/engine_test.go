@@ -309,35 +309,85 @@ func TestEndToEndPlanBProvisionIdempotentAnd409Guards(t *testing.T) {
 
 func TestIPCFinishQCGateAndAsyncShutdown(t *testing.T) {
 	finishCh := make(chan string, 1)
+	pcNow := time.Date(2026, 12, 13, 6, 30, 0, 0, time.UTC)
 	ex := &mockExec{
 		board:     "rv1126b-ipc",
 		stage:     "aging-pass",
 		sn:        "IPC0000000000001",
+		mac1:      "02:aa:bb:cc:dd:91",
 		certOK:    true,
-		boardTime: time.Date(2026, 12, 13, 6, 30, 0, 0, time.UTC),
+		boardTime: pcNow,
 		resOut:    `{"board":"rv1126b-ipc","stage":"aging-pass","sn":"IPC0000000000001","overall":"PASS","full_pass":true}`,
 	}
-	_, _, agCli, ip := startMockAgent(t, ex, "", func(action string) {
-		finishCh <- action
+	var qcPassJSON string
+	agSrv, err := agent.NewServer(agent.Options{
+		FactoryCtlBin: "/usr/local/sbin/factory-ctl",
+		Exec:          ex,
+		ReadFile: func(path string) ([]byte, error) {
+			switch path {
+			case agent.DefaultBoardFile:
+				return []byte(ex.board + "\n"), nil
+			case agent.DefaultQCPassFile:
+				if qcPassJSON != "" {
+					return []byte(qcPassJSON), nil
+				}
+			}
+			return nil, os.ErrNotExist
+		},
+		Now:      func() time.Time { return pcNow },
+		OnFinish: func(action string) { finishCh <- action },
 	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	ts := httptest.NewServer(agSrv.Handler())
+	t.Cleanup(ts.Close)
+	u, _ := url.Parse(ts.URL)
+	port, _ := strconv.Atoi(u.Port())
+	agCli := &agentclient.HTTPClient{Port: port, Client: ts.Client()}
+	ip := u.Hostname()
 
+	logDir := t.TempDir()
 	eng := &Engine{
 		Agent:  agCli,
-		Ledger: &ledger.Writer{Dir: t.TempDir()},
-		Now:    func() time.Time { return time.Date(2026, 12, 13, 6, 30, 0, 0, time.UTC) },
+		Ledger: &ledger.Writer{Dir: logDir, Now: func() time.Time { return pcNow }, Location: time.UTC},
+		Now:    func() time.Time { return pcNow },
 	}
-	snap, err := eng.Inspect(context.Background(), ip)
+	// 1. 板端未过 QC 时（qc.passed=false）必须门禁拦截
+	snapNoQC, err := eng.Inspect(context.Background(), ip)
 	if err != nil {
 		t.Fatalf("IPC Inspect failed: %v", err)
+	}
+	if _, err := eng.Finish(context.Background(), snapNoQC, FinishRequest{FinishAction: "reboot", QCConfirmed: true}); err == nil {
+		t.Fatal("finish without board qc.passed must fail")
+	}
+
+	// 2. 板端落盘 qc-pass（SN 匹配）后，未勾选 QCConfirmed 仍拦截；勾选后放行并记 MAC1 台账
+	qcPassJSON = `{"status":"PASS","sn":"IPC0000000000001","ts":"2026-12-13T06:29:00Z"}`
+	snap, err := eng.Inspect(context.Background(), ip)
+	if err != nil {
+		t.Fatalf("IPC Inspect with qc-pass failed: %v", err)
+	}
+	if !snap.QC.Passed || !snap.QC.SNMatch {
+		t.Fatalf("expected qc.passed=true sn_match=true, got %+v", snap.QC)
 	}
 	if _, err := eng.Finish(context.Background(), snap, FinishRequest{FinishAction: "reboot", QCConfirmed: false}); err == nil {
 		t.Fatal("ipc-os finish without QCConfirmed must fail")
 	}
-	if _, err := eng.Finish(context.Background(), snap, FinishRequest{FinishAction: "reboot", QCConfirmed: true, Operator: "qc1"}); err != nil {
+	fres, err := eng.Finish(context.Background(), snap, FinishRequest{FinishAction: "reboot", QCConfirmed: true, Operator: "qc1"})
+	if err != nil {
 		t.Fatalf("ipc-os finish with QCConfirmed failed: %v", err)
 	}
 	if ex.stage != "shipped" {
 		t.Fatalf("expected stage=shipped, got %s", ex.stage)
+	}
+	rawCSV, err := os.ReadFile(fres.LedgerFile)
+	if err != nil {
+		t.Fatalf("read finish ledger: %v", err)
+	}
+	rows, err := csv.NewReader(strings.NewReader(string(rawCSV))).ReadAll()
+	if err != nil || len(rows) != 2 || rows[1][5] != "02:aa:bb:cc:dd:91" || rows[1][6] != "" {
+		t.Fatalf("expected finish ledger mac1=02:aa:bb:cc:dd:91 mac2='', got rows=%v err=%v", rows, err)
 	}
 	select {
 	case got := <-finishCh:
@@ -413,16 +463,16 @@ func TestT4LedgerUnwritablePrecheckAndNoSwallow(t *testing.T) {
 func TestEnrichAgingFromFallback(t *testing.T) {
 	eng := &Engine{Now: func() time.Time { return time.Date(2026, 12, 23, 3, 0, 0, 0, time.UTC) }}
 	snap := eng.InspectWithStatus(context.Background(), "192.168.10.100", proto.StatusResponse{
-		OK:        true,
-		OSFamily:  "nvr-os",
-		Board:     "rv1126b-sata",
-		MACCount:  2,
-		Stage:     "pcba-pass",
-		SN:        "SZNVRB1126001964",
-		UTCTime:   "2026-12-23T03:00:00Z",
-		Device:    proto.DeviceInfo{TempC: 28},
-		Aging:     proto.AgingStatus{Status: "fail", FailReason: "thermal 85C >= 85C"},
-		AgingFail: "thermal 85C >= 85C\nat 86:10 of 120:00, max 85C, 2026-12-22 20:09:05",
+		OK:          true,
+		OSFamily:    "nvr-os",
+		Board:       "rv1126b-sata",
+		MACCount:    2,
+		Stage:       "pcba-pass",
+		SN:          "SZNVRB1126001964",
+		UTCTime:     "2026-12-23T03:00:00Z",
+		Device:      proto.DeviceInfo{TempC: 28},
+		Aging:       proto.AgingStatus{Status: "fail", FailReason: "thermal 85C >= 85C"},
+		AgingFail:   "thermal 85C >= 85C\nat 86:10 of 120:00, max 85C, 2026-12-22 20:09:05",
 		AgingScreen: "ddr1|RUN||4 rounds\nnpu|RUN||300 rounds\nvenc|FAIL||oom\nthermal|FAIL||now 85C, max 85C, limit 85C",
 	})
 	if snap.Aging.ElapsedS != 86*60+10 || snap.Aging.TargetS != 120*60 || snap.Aging.MaxTempC != 85 || snap.Aging.TempC != 28 {
@@ -496,5 +546,91 @@ func TestInspectWithStatusPopulatesResultFailed(t *testing.T) {
 	})
 	if len(snap.Result.Failed) != 2 || snap.Result.Failed[0] != "sata" || snap.Result.Failed[1] != "eth" {
 		t.Fatalf("expected Result.Failed=[sata eth], got %v", snap.Result.Failed)
+	}
+}
+
+func TestFormatPCBASummaryWithSkipItems(t *testing.T) {
+	// SKIP 且 pass=false（旧 ipc-os 格式）不应被判定为失败项
+	got := FormatPCBASummary(board.TestSummary{
+		Status: "PASS",
+		Items: []board.ItemResult{
+			{Item: "ddr", Pass: true},
+			{Item: "tf", Pass: false, Skip: true},
+			{Item: "hdmi", Pass: true, Skip: true},
+		},
+	})
+	if got != "1/3 PASS" {
+		t.Fatalf("FormatPCBASummary with skip = %q, want %q", got, "1/3 PASS")
+	}
+
+	gotFail := FormatPCBASummary(board.TestSummary{
+		Status: "FAIL",
+		Items: []board.ItemResult{
+			{Item: "ddr", Pass: true},
+			{Item: "tf", Pass: false, Skip: true},
+			{Item: "eth", Pass: false, Skip: false},
+		},
+	})
+	if gotFail != "FAIL(1/3):eth" {
+		t.Fatalf("FormatPCBASummary with fail+skip = %q, want %q", gotFail, "FAIL(1/3):eth")
+	}
+}
+
+func TestNVRFinishLedgerFillsMAC1AndMAC2(t *testing.T) {
+	pcNow := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	ex := &mockExec{
+		board:     "rv1126b-nvr-sata",
+		stage:     "aging-pass",
+		sn:        "SZNVRB1126009001",
+		mac1:      "02:aa:bb:cc:11:01",
+		mac2:      "02:aa:bb:cc:11:02",
+		certOK:    true,
+		boardTime: pcNow,
+	}
+	agSrv, err := agent.NewServer(agent.Options{
+		FactoryCtlBin: "/usr/local/sbin/factory-ctl",
+		Exec:          ex,
+		ReadFile: func(path string) ([]byte, error) {
+			switch path {
+			case agent.DefaultBoardFile:
+				return []byte("rv1126b-nvr-sata\n"), nil
+			case agent.DefaultQCPassFile:
+				return []byte(`{"status":"PASS","sn":"SZNVRB1126009001","ts":"2026-12-26T09:59:00Z"}`), nil
+			}
+			return nil, os.ErrNotExist
+		},
+		Now: func() time.Time { return pcNow },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(agSrv.Handler())
+	t.Cleanup(ts.Close)
+	u, _ := url.Parse(ts.URL)
+	port, _ := strconv.Atoi(u.Port())
+	logDir := t.TempDir()
+	eng := &Engine{
+		Agent:  &agentclient.HTTPClient{Port: port, Client: ts.Client()},
+		Ledger: &ledger.Writer{Dir: logDir, Now: func() time.Time { return pcNow }, Location: time.UTC},
+		Now:    func() time.Time { return pcNow },
+	}
+	snap, err := eng.Inspect(context.Background(), u.Hostname())
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	fres, err := eng.Finish(context.Background(), snap, FinishRequest{FinishAction: "poweroff", Operator: "op9"})
+	if err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	raw, err := os.ReadFile(fres.LedgerFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := csv.NewReader(strings.NewReader(string(raw))).ReadAll()
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("unexpected CSV rows=%d err=%v", len(rows), err)
+	}
+	if rows[1][5] != "02:aa:bb:cc:11:01" || rows[1][6] != "02:aa:bb:cc:11:02" {
+		t.Fatalf("expected finish MAC1/MAC2 populated, got mac1=%q mac2=%q", rows[1][5], rows[1][6])
 	}
 }

@@ -31,13 +31,14 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("板端代理返回错误（HTTP %d %s）", e.StatusCode, e.Code)
 }
 
-// Agent 抽象板端 5 个固定产测 HTTP 接口，便于单测替换。
+// Agent 抽象板端 6 个固定产测 HTTP 接口，便于单测替换。
 type Agent interface {
 	Status(ctx context.Context, ip string) (proto.StatusResponse, error)
 	SyncTime(ctx context.Context, ip string, req proto.SyncTimeRequest) (proto.SyncTimeResponse, error)
 	ProvisionCSR(ctx context.Context, ip string, req proto.ProvisionCSRRequest) (proto.ProvisionCSRResponse, error)
 	CertInstall(ctx context.Context, ip string, req proto.CertInstallRequest) (proto.CertInstallResponse, error)
 	Finish(ctx context.Context, ip string, req proto.FinishRequest) (proto.FinishResponse, error)
+	RunQC(ctx context.Context, ip string, req proto.QCRunRequest) (proto.QCRunResponse, error)
 }
 
 // HTTPClient 通过纯标准库 net/http 调用板端 factory-agent（零 SSH 依赖）。
@@ -51,7 +52,7 @@ func (c *HTTPClient) httpClient() *http.Client {
 	if c.Client != nil {
 		return c.Client
 	}
-	return &http.Client{Timeout: 30 * time.Second}
+	return &http.Client{Timeout: 70 * time.Second}
 }
 
 func (c *HTTPClient) baseURL(ip string) string {
@@ -85,7 +86,7 @@ func (c *HTTPClient) doJSON(ctx context.Context, method, url string, reqBody, re
 	if err != nil {
 		return fmt.Errorf("连接主板代理失败: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
@@ -135,6 +136,12 @@ func (c *HTTPClient) CertInstall(ctx context.Context, ip string, req proto.CertI
 func (c *HTTPClient) Finish(ctx context.Context, ip string, req proto.FinishRequest) (proto.FinishResponse, error) {
 	var out proto.FinishResponse
 	err := c.doJSON(ctx, http.MethodPost, c.baseURL(ip)+proto.PathFinish, req, &out)
+	return out, err
+}
+
+func (c *HTTPClient) RunQC(ctx context.Context, ip string, req proto.QCRunRequest) (proto.QCRunResponse, error) {
+	var out proto.QCRunResponse
+	err := c.doJSON(ctx, http.MethodPost, c.baseURL(ip)+proto.PathQCRun, req, &out)
 	return out, err
 }
 

@@ -127,7 +127,12 @@ func (w *Writer) Append(rec Record, secretTokens ...string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("打开台账文件失败: %w", err)
 	}
-	defer f.Close()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+	}()
 
 	cw := csv.NewWriter(f)
 	if needHeader {
@@ -168,6 +173,13 @@ func (w *Writer) Append(rec Record, secretTokens ...string) (string, error) {
 	cw.Flush()
 	if err := cw.Error(); err != nil {
 		return "", fmt.Errorf("刷新台账文件失败: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		return "", fmt.Errorf("同步台账落盘失败: %w", err)
+	}
+	closed = true
+	if err := f.Close(); err != nil {
+		return "", fmt.Errorf("关闭台账文件失败: %w", err)
 	}
 	w.cacheValid = false
 	return filename, nil
@@ -266,7 +278,7 @@ func (w *Writer) ReadTodaySummary(maxRecent int) TodaySummary {
 	if err != nil {
 		return sum
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	cr := csv.NewReader(f)
 	cr.FieldsPerRecord = -1
