@@ -8,9 +8,94 @@ import (
 )
 
 var (
-	reAgingFailLine = regexp.MustCompile(`at\s+(\d+):(\d+)\s+of\s+(\d+):(\d+)(?:,\s*max\s+(\d+)C)?(?:,\s*([^\r\n]+))?`)
-	reScreenRounds  = regexp.MustCompile(`(?:\b(\d+)\s+rounds\b|\brounds=(\d+)\b)`)
+	reAgingFailLine    = regexp.MustCompile(`at\s+(\d+):(\d+)\s+of\s+(\d+):(\d+)(?:,\s*max\s+(\d+)C)?(?:,\s*([^\r\n]+))?`)
+	reIPCAgingFailLine = regexp.MustCompile(`^AGING FAIL \(([^)]+)\):\s*(.+)$`)
+	reIPCMaxTemp       = regexp.MustCompile(`\bmax_temp=(\d+)C?\b`)
+	reIPCDDRRounds     = regexp.MustCompile(`\bddr_rounds=(\d+)\b`)
+	reIPCNPURounds     = regexp.MustCompile(`\bnpu_rounds=(\d+)\b`)
+	reScreenRounds     = regexp.MustCompile(`(?:\b(\d+)\s+rounds\b|\brounds=(\d+)\b)`)
 )
+
+func normalizeAgingState(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "run", "running":
+		return "running"
+	case "ok", "pass", "passed":
+		return "pass"
+	case "fail", "failed", "error":
+		return "fail"
+	case "idle":
+		return "idle"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+// UnmarshalJSON 兼容解析新旧 AgingLoad：支持旧版 ipc-os 的大写 status("OK"/"FAIL") 与 detail("rounds=N")。
+func (l *AgingLoad) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Name    string `json:"name"`
+		Rounds  int    `json:"rounds"`
+		Status  string `json:"status"`
+		Message string `json:"message"`
+		Detail  string `json:"detail"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	msg := strings.TrimSpace(wire.Message)
+	if msg == "" && strings.TrimSpace(wire.Detail) != "" {
+		msg = strings.TrimSpace(wire.Detail)
+	}
+	rounds := wire.Rounds
+	if rounds == 0 && msg != "" {
+		if rm := reScreenRounds.FindStringSubmatch(msg); len(rm) >= 3 {
+			num := rm[1]
+			if num == "" {
+				num = rm[2]
+			}
+			rounds, _ = strconv.Atoi(num)
+		}
+	}
+	*l = AgingLoad{
+		Name:    strings.TrimSpace(wire.Name),
+		Rounds:  rounds,
+		Status:  normalizeAgingState(wire.Status),
+		Message: msg,
+	}
+	return nil
+}
+
+// ParseAgingProgressJSON 解析 /run/factory-ctl/aging-progress.json，兼容旧版 status 大小写、detail 与 ts 字段。
+func ParseAgingProgressJSON(raw string) (AgingStatus, bool) {
+	var m map[string]any
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return AgingStatus{}, false
+	}
+	var prog AgingStatus
+	if err := json.Unmarshal([]byte(raw), &prog); err != nil {
+		return AgingStatus{}, false
+	}
+	prog.Status = normalizeAgingState(prog.Status)
+	if prog.Status == "" {
+		return AgingStatus{}, false
+	}
+	prog.FailReason = strings.TrimSpace(prog.FailReason)
+	prog.FinishedAt = strings.TrimSpace(prog.FinishedAt)
+	if prog.FinishedAt == "" {
+		if v, ok := m["ts"].(string); ok && strings.TrimSpace(v) != "" {
+			prog.FinishedAt = strings.TrimSpace(v)
+		} else if v, ok := m["time"].(string); ok && strings.TrimSpace(v) != "" {
+			prog.FinishedAt = strings.TrimSpace(v)
+		}
+	}
+	if prog.FailReason == "" {
+		if v, ok := m["reason"].(string); ok && strings.TrimSpace(v) != "" {
+			prog.FailReason = strings.TrimSpace(v)
+		}
+	}
+	return prog, true
+}
 
 // ParsePersistedAgingJSON 兼容解析 nvr-os 与 ipc-os 多种 /userdata/.factory-ctl-aging.json 结构：
 //   - 新版统一结构（含 status/elapsed_s/target_s/max_temp_c/limit_temp_c/loads/fail_reason/finished_at）
@@ -26,7 +111,7 @@ func ParsePersistedAgingJSON(raw string) (AgingStatus, bool) {
 	_ = json.Unmarshal([]byte(raw), &direct)
 
 	ag := AgingStatus{
-		Status:     strings.ToLower(strings.TrimSpace(direct.Status)),
+		Status:     normalizeAgingState(direct.Status),
 		ElapsedS:   direct.ElapsedS,
 		TargetS:    direct.TargetS,
 		TempC:      direct.TempC,
@@ -39,7 +124,7 @@ func ParsePersistedAgingJSON(raw string) (AgingStatus, bool) {
 
 	if ag.Status == "" {
 		if v, ok := m["aging"].(string); ok && strings.TrimSpace(v) != "" {
-			ag.Status = strings.ToLower(strings.TrimSpace(v))
+			ag.Status = normalizeAgingState(v)
 		}
 	}
 	if ag.Status == "" {
@@ -82,6 +167,8 @@ func ParsePersistedAgingJSON(raw string) (AgingStatus, bool) {
 	if ag.FinishedAt == "" {
 		if v, ok := m["time"].(string); ok && strings.TrimSpace(v) != "" {
 			ag.FinishedAt = strings.TrimSpace(v)
+		} else if v, ok := m["ts"].(string); ok && strings.TrimSpace(v) != "" {
+			ag.FinishedAt = strings.TrimSpace(v)
 		}
 	}
 	if len(ag.Loads) == 0 {
@@ -121,6 +208,42 @@ func ParseAgingFailText(failRaw string) AgingStatus {
 		if len(m) >= 7 && strings.TrimSpace(m[6]) != "" {
 			ag.FinishedAt = strings.TrimSpace(m[6])
 		}
+	}
+	// 兼容新旧 ipc-os 失败文本（单行或与 at MM:SS of MM:SS 组合出现）：提取时间、max_temp 与各路 rounds
+	if m := reIPCAgingFailLine.FindStringSubmatch(firstLine); len(m) == 3 {
+		if ag.FinishedAt == "" {
+			ag.FinishedAt = strings.TrimSpace(m[1])
+		}
+		rest := strings.TrimSpace(m[2])
+		reason := rest
+		if idx := strings.Index(rest, ", max_temp="); idx >= 0 {
+			reason = strings.TrimSpace(rest[:idx])
+		}
+		if reason != "" {
+			ag.FailReason = reason
+		}
+	}
+	if ag.MaxTempC == 0 {
+		if tm := reIPCMaxTemp.FindStringSubmatch(failRaw); len(tm) == 2 {
+			ag.MaxTempC, _ = strconv.Atoi(tm[1])
+		}
+	}
+	reasonLow := strings.ToLower(ag.FailReason)
+	if dm := reIPCDDRRounds.FindStringSubmatch(failRaw); len(dm) == 2 {
+		r, _ := strconv.Atoi(dm[1])
+		st := "pass"
+		if strings.Contains(reasonLow, "ddr") || strings.Contains(reasonLow, "memtester") || r == 0 {
+			st = "fail"
+		}
+		ag.Loads = append(ag.Loads, AgingLoad{Name: "ddr", Rounds: r, Status: st})
+	}
+	if nm := reIPCNPURounds.FindStringSubmatch(failRaw); len(nm) == 2 {
+		r, _ := strconv.Atoi(nm[1])
+		st := "pass"
+		if strings.Contains(reasonLow, "npu") || r == 0 {
+			st = "fail"
+		}
+		ag.Loads = append(ag.Loads, AgingLoad{Name: "npu", Rounds: r, Status: st})
 	}
 	return ag
 }

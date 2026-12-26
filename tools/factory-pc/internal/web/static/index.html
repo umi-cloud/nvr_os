@@ -157,8 +157,13 @@
   th:last-child { border-top-right-radius:var(--radius-sm); }
   tbody tr:last-child td { border-bottom:0; }
   tr.ok > td:first-child { box-shadow:inset 3px 0 0 var(--success); }
+  tr.warn > td:first-child { box-shadow:inset 3px 0 0 var(--warning); }
   tr.fail { background:var(--danger-bg); }
   tr.fail > td:first-child { box-shadow:inset 3px 0 0 var(--danger); color:var(--danger-text); font-weight:700; }
+  .qc-box { background:var(--surface-2); border:1px solid var(--border); border-radius:var(--radius); padding:10px 12px; margin:0 0 12px; }
+  .qc-head { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px; }
+  .qc-head .qc-title { font-weight:600; font-size:13px; color:var(--text); }
+  .qc-head .qc-right { margin-left:auto; display:flex; align-items:center; gap:8px; }
   #itemsBody tr.ok > td:first-child { color:var(--success-text); font-weight:700; }
   #itemsBody tr:not(.ok):not(.fail) td { color:var(--text-3); }
   tr.rack-row { cursor:pointer; }
@@ -440,14 +445,31 @@
       </div>
 
       <div id="finishPanel" style="display:none;">
-        <p class="hint">老化已通过，请核对装机终检状态后执行出货收尾。</p>
+        <p class="hint">老化已通过，请核对整机快检（QC）与链路状态后执行出货收尾。</p>
         <div id="finishQcSummary" class="hw-strip" style="margin:0 0 10px;"></div>
+        <div id="qcCardBox" class="qc-box">
+          <div class="qc-head">
+            <span class="qc-title">整机快检（QC）</span>
+            <span id="qcStateBadge" class="pill">未执行</span>
+            <span id="qcMetaText" class="muted" style="font-size:12px;"></span>
+            <span class="qc-right">
+              <button id="btnRunQc" class="amber" onclick="submitRunQC()">重测快检</button>
+            </span>
+          </div>
+          <div class="scroll-x">
+            <table id="qcItemsTable">
+              <thead><tr><th style="width:68px">状态</th><th style="width:96px">项目</th><th>详情</th></tr></thead>
+              <tbody id="qcItemsBody"><tr><td colspan="3">等待板端上报快检结果</td></tr></tbody>
+            </table>
+          </div>
+          <div id="finishGateHint" class="msg err" style="display:none;margin-top:8px;"></div>
+        </div>
         <details style="margin:0 0 12px;">
           <summary>查看老化原始摘要</summary>
           <pre id="agingSummaryPre"></pre>
         </details>
         <label id="qcWrap" style="display:none;margin:12px 0;font-size:14px;">
-          <input id="qcCheck" type="checkbox"> 已完成外观与功能复检
+          <input id="qcCheck" type="checkbox" onchange="render()"> 已完成外观与功能复检
         </label>
         <div class="actions">
           <label>收尾动作
@@ -462,7 +484,7 @@
       </div>
 
       <div id="shippedPanel" style="display:none;">
-        <div class="msg err">该设备已出货，请勿重复操作。</div>
+        <div id="shippedNotice" class="msg err">该设备已出货，请勿重复操作。</div>
       </div>
 
       <div id="outcomeBox"></div>
@@ -489,6 +511,7 @@
         <span id="todayPassPill" class="pill ok">通过 0</span>
         <span id="todayFailPill" class="pill">失败 0</span>
         <span class="push" style="display:flex;gap:8px;align-items:center;">
+          <span id="appVersionBadge" style="font-size:12px;color:var(--text-3);font-family:var(--mono);margin-right:4px;"></span>
           <button class="ghost" onclick="event.preventDefault();event.stopPropagation();openLogDir()">打开日志目录</button>
           <button class="ghost" onclick="event.preventDefault();event.stopPropagation();downloadFile('/api/ledger/today','factory-log-today.csv')">下载今日台账</button>
         </span>
@@ -514,8 +537,14 @@ const STATUS_TONES = { running: "warn", pass: "ok", fail: "err" };
 const POOL_STATUS_LABELS = { pending: "待用", reserved: "已保留", used: "已用", skipped: "已跳过" };
 const STATION_LOG_LABELS = { pcba: "单板写号", "pcba-resign": "证书补签", finish: "出货收尾", aging: "老化" };
 const RESULT_LABELS = { PASS: "通过", OK: "通过", SUCCESS: "通过", FAIL: "失败" };
+const QC_STATE_LABELS = { "": "未执行", running: "快检中", pass: "通过", fail: "失败", timeout: "超时" };
+const QC_ITEM_LABELS = { pass: "通过", fail: "失败", pending: "待测", skip: "跳过" };
+const FINISH_ACTION_LABELS = { poweroff: "即将关机装箱", reboot: "即将重启进正式模式", none: "已切换至出货态" };
 let scan = { sn: "", m1: "", m2: "" };
 let activeNonce = "";
+let justFinishedNonce = "";
+let justFinishedAction = "";
+let shuttingDown = false;
 let lastScanFocusKey = "";
 let scanQueue = Promise.resolve();
 let inputMode = "scan";
@@ -906,7 +935,23 @@ function render() {
   const curNonce = snap.connected ? (snap.ip + "|" + (snap.boot_nonce || "")) : "";
   if (curNonce !== activeNonce) {
     activeNonce = curNonce;
+    if (curNonce !== justFinishedNonce) {
+      justFinishedNonce = "";
+      justFinishedAction = "";
+    }
     resetPendingInputs();
+  }
+
+  // 版本号：同步窗口标题与底部角标，方便产线一眼核对工具版本
+  if (state.app_version) {
+    const titleVer = `UMI 产线工具 ${state.app_version}`;
+    if (document.title !== titleVer) document.title = titleVer;
+    const vb = document.getElementById("appVersionBadge");
+    if (vb) {
+      vb.textContent = state.app_version;
+      const metaParts = [state.app_version, state.app_commit, state.app_build_time].filter(Boolean);
+      vb.title = "工具版本：" + metaParts.join(" · ");
+    }
   }
 
   // 三灯状态：令牌
@@ -968,11 +1013,40 @@ function render() {
     setBanner("blue", "等待主板接入", snap.error || "请接通主板电源与网线", meta);
     document.getElementById("pcbaPanel").style.display = "";
   } else if (snap.stage === "shipped") {
-    setBanner("red", "已出货设备", `SN ${snap.sn || "-"} 已完成出货，勿重复操作`, meta);
+    const noticeEl = document.getElementById("shippedNotice");
+    if (curNonce && curNonce === justFinishedNonce) {
+      const actTxt = FINISH_ACTION_LABELS[justFinishedAction] || "可打包出货";
+      setBanner("green", "出货收尾完成 — 可打包出货", `SN ${snap.sn || "-"} 已置为 shipped（${actTxt}），请换下一台设备`, meta);
+      if (noticeEl) {
+        noticeEl.className = "msg ok";
+        noticeEl.textContent = `出货收尾已完成并登记台账（${actTxt}），可断电装箱并接入下一台设备。`;
+      }
+    } else {
+      setBanner("red", "已出货设备", `SN ${snap.sn || "-"} 已完成出货，勿重复操作`, meta);
+      if (noticeEl) {
+        noticeEl.className = "msg err";
+        noticeEl.textContent = "该设备已出货，请勿重复操作。";
+      }
+    }
     document.getElementById("shippedPanel").style.display = "";
   } else if (snap.stage === "aging-pass") {
     const ag = snap.aging || {};
-    setBanner("green", "老化通过 — 可出货收尾", `时长 ${Math.floor((ag.elapsed_s||0)/60)} 分钟 · 峰值 ${ag.max_temp_c||0}°C`, meta);
+    const qc = snap.qc || {};
+    const qcState = qc.state || "";
+    const qcRunning = qcState === "running";
+    const qcGateOK = !!(qc.passed && qc.sn_match && !qcRunning);
+    const agSub = `老化 ${Math.floor((ag.elapsed_s||0)/60)} 分钟 · 峰值 ${ag.max_temp_c||0}°C`;
+    if (qcRunning) {
+      setBanner("amber", "老化通过 — 整机快检中...", `${agSub} · 请等待板端快检完成`, meta);
+    } else if (qcGateOK) {
+      setBanner("green", "老化与快检通过 — 可出货收尾", `${agSub} · 整机快检与 SN 校验通过`, meta);
+    } else if (qcState === "fail" || qcState === "timeout" || snap.qc_fail) {
+      setBanner("red", "整机快检未通过 — 禁止出货", `${agSub} · 请排查失败项后点击「重测快检」`, meta);
+    } else if (!qc.sn_match && (qcState === "pass" || qc.updated_at)) {
+      setBanner("red", "快检 SN 不匹配 — 请重测快检", `${agSub} · 通过记录与当前 SN 不一致`, meta);
+    } else {
+      setBanner("amber", "老化通过 — 待整机快检", `${agSub} · 等待快检通过或点击「重测快检」`, meta);
+    }
     document.getElementById("finishPanel").style.display = "";
     const links = dev.nic_links || [];
     const nicChips = links.length
@@ -985,14 +1059,64 @@ function render() {
     const certChip = `<span><b>证书</b><span class="pill ${snap.cert_verified ? "ok" : "err"}">${snap.cert_verified ? "校验通过" : "异常"}</span></span>`;
     const tempChip = `<span><b>当前温度</b>${dev.temp_c || 0}°C</span>`;
     setHTMLIfChanged(document.getElementById("finishQcSummary"), [...nicChips, certChip, tempChip].join(""));
+
+    const qcBadge = document.getElementById("qcStateBadge");
+    if (qcRunning) {
+      qcBadge.textContent = "快检中";
+      qcBadge.className = "pill warn";
+    } else if (qcGateOK) {
+      qcBadge.textContent = "通过";
+      qcBadge.className = "pill ok";
+    } else if (qcState === "fail" || qcState === "timeout" || snap.qc_fail) {
+      qcBadge.textContent = QC_STATE_LABELS[qcState] || "失败";
+      qcBadge.className = "pill err";
+    } else if (!qc.sn_match && (qcState === "pass" || qc.updated_at)) {
+      qcBadge.textContent = "SN 不匹配";
+      qcBadge.className = "pill err";
+    } else {
+      qcBadge.textContent = QC_STATE_LABELS[qcState] || "未执行";
+      qcBadge.className = "pill warn";
+    }
+    const qcMetaParts = [];
+    if (qc.elapsed_ms > 0) qcMetaParts.push(`耗时 ${(qc.elapsed_ms / 1000).toFixed(1)}s`);
+    if (qc.updated_at) qcMetaParts.push(qc.updated_at);
+    document.getElementById("qcMetaText").textContent = qcMetaParts.join(" · ");
+
+    const qcItems = qc.items || [];
+    setHTMLIfChanged(document.getElementById("qcItemsBody"), qcItems.length
+      ? qcItems.map(it => {
+          const st = (it.status || "").toLowerCase();
+          const rowCls = st === "pass" ? "ok" : (st === "fail" ? "fail" : (st === "pending" ? "warn" : ""));
+          const pillCls = st === "pass" ? "ok" : (st === "fail" ? "err" : (st === "pending" ? "warn" : ""));
+          const lbl = QC_ITEM_LABELS[st] || it.status || "-";
+          return `<tr class="${rowCls}"><td><span class="pill ${pillCls}">${esc(lbl)}</span></td><td><code>${esc(it.name)}</code></td><td>${esc(it.detail || "-")}</td></tr>`;
+        }).join("")
+      : (qcRunning
+          ? '<tr><td colspan="3">整机快检执行中，请稍候...</td></tr>'
+          : '<tr><td colspan="3">暂无快检明细（可点击右上角「重测快检」）</td></tr>'));
+
+    const gateHint = document.getElementById("finishGateHint");
+    const gateReason = getFinishQCGateReason(snap);
+    if (gateReason) {
+      gateHint.style.display = "";
+      gateHint.textContent = gateReason;
+    } else {
+      gateHint.style.display = "none";
+      gateHint.textContent = "";
+    }
+
     const actSel = document.getElementById("finishActionSelect");
     if (actSel && !finishActionInited && state.finish_action) {
       finishActionInited = true;
       actSel.value = state.finish_action;
     }
     setTextIfChanged(document.getElementById("agingSummaryPre"), snap.aging_summary || JSON.stringify(ag, null, 2));
-    document.getElementById("qcWrap").style.display = prof.os_family === "ipc-os" ? "block" : "none";
-    document.getElementById("btnFinish").disabled = actionSubmitting || !!state.busy;
+    const isIPC = prof.os_family === "ipc-os";
+    document.getElementById("qcWrap").style.display = isIPC ? "block" : "none";
+    const qcCheckEl = document.getElementById("qcCheck");
+    const ipcConfirmed = !isIPC || !!(qcCheckEl && qcCheckEl.checked);
+    document.getElementById("btnRunQc").disabled = qcRunning || actionSubmitting || !!state.busy;
+    document.getElementById("btnFinish").disabled = !qcGateOK || !ipcConfirmed || actionSubmitting || !!state.busy;
   } else if (snap.stage === "aging") {
     const ag = snap.aging || {};
     const failed = ag.status === "fail" || !!snap.aging_fail;
@@ -1207,11 +1331,34 @@ async function saveSession() {
   }
 }
 
+function getFinishQCGateReason(snap) {
+  const qc = (snap && snap.qc) || {};
+  const st = qc.state || "";
+  if (st === "running") {
+    return "整机快检正在执行中，请等待全部通过后再点击「出货收尾」。";
+  }
+  if (!qc.passed || !qc.sn_match) {
+    if (st === "fail" || st === "timeout" || (snap && snap.qc_fail)) {
+      return "板端整机快检未通过，已拦截出货收尾；请排查上方失败项后点击「重测快检」。";
+    }
+    if (!qc.sn_match && (st === "pass" || qc.updated_at)) {
+      return "板端快检通过记录与当前设备 SN 不匹配，已拦截出货收尾；请点击「重测快检」。";
+    }
+    return "板端尚未通过整机快检（qc.passed=false），已拦截出货收尾；请等待完成或点击「重测快检」。";
+  }
+  const isIPC = !!(snap && snap.profile && snap.profile.os_family === "ipc-os");
+  const qcCheckEl = document.getElementById("qcCheck");
+  if (isIPC && (!qcCheckEl || !qcCheckEl.checked)) {
+    return "IPC 机型出货前请先勾选下方「已完成外观与功能复检」。";
+  }
+  return "";
+}
+
 function setActionButtonsBusy(busy) {
   actionSubmitting = busy;
   const scanInp = document.getElementById("scanInput");
   if (scanInp) scanInp.disabled = busy;
-  for (const id of ["btnProvision", "btnResign", "btnFinish"]) {
+  for (const id of ["btnProvision", "btnResign", "btnRunQc", "btnFinish"]) {
     const el = document.getElementById(id);
     if (el && busy) el.disabled = true;
   }
@@ -1366,21 +1513,52 @@ async function submitResign() {
   await poll();
 }
 
-async function submitFinish() {
+async function submitRunQC() {
   if (actionSubmitting) return;
   setActionButtonsBusy(true);
-  showOutcome("正在执行出货收尾...", "");
+  showOutcome("正在触发板端重测整机快检...", "");
   try {
-    const actSel = document.getElementById("finishActionSelect");
+    await api("/api/qc/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(expectedPayload())
+    });
+    lastServerOutcomeKey = "";
+  } catch (err) {
+    playTone("err");
+    showOutcome("", "触发重测快检失败：" + err.message);
+  } finally {
+    setActionButtonsBusy(false);
+  }
+  await poll();
+}
+
+async function submitFinish() {
+  if (actionSubmitting) return;
+  const snap = (state && state.snapshot) || {};
+  const gateReason = getFinishQCGateReason(snap);
+  if (gateReason) {
+    playTone("err");
+    showOutcome("", gateReason);
+    return;
+  }
+  setActionButtonsBusy(true);
+  showOutcome("正在执行出货收尾...", "");
+  const actSel = document.getElementById("finishActionSelect");
+  const chosenAction = (actSel && actSel.value) || "poweroff";
+  const finishingNonce = activeNonce;
+  try {
     const resp = await api("/api/finish", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         ...expectedPayload(),
         qc_confirmed: document.getElementById("qcCheck").checked,
-        finish_action: (actSel && actSel.value) || "poweroff"
+        finish_action: chosenAction
       })
     });
+    justFinishedNonce = finishingNonce;
+    justFinishedAction = chosenAction;
     handleReconcileOutcome(resp);
     lastServerOutcomeKey = "";
     resetPendingInputs();
@@ -1417,9 +1595,10 @@ async function shutdownApp() {
   if (!confirm("确认退出产测工装？")) return;
   try {
     await api("/api/shutdown", { method: "POST" });
+    shuttingDown = true;
     ++pollSeq;
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-    if (pkiTimer) { clearInterval(pkiTimer); pkiTimer = null; }
+    if (pkiTimer) { clearTimeout(pkiTimer); pkiTimer = null; }
     setBanner("blue", "工装已退出", "可直接关闭此窗口", "");
     setTimeout(() => { window.close(); }, 120);
   } catch (err) {
@@ -1430,7 +1609,11 @@ async function shutdownApp() {
 let pkiChecking = false;
 
 function scheduleNextPKICheck(ok) {
-  if (pkiTimer) clearTimeout(pkiTimer);
+  if (pkiTimer) {
+    clearTimeout(pkiTimer);
+    pkiTimer = null;
+  }
+  if (shuttingDown) return;
   // 平台不通时每 5 秒快速复检，恢复后回落到 30 秒常规巡检
   pkiTimer = setTimeout(() => checkPKI(false), ok ? 30000 : 5000);
 }

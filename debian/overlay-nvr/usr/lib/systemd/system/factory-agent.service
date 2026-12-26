@@ -1,0 +1,17 @@
+[Unit]
+Description=NVR factory HTTP agent
+ConditionPathExists=/run/factory-ctl/active
+ConditionFileIsExecutable=/usr/local/sbin/factory-agent
+After=factory-stage.service systemd-networkd.service tee-supplicant.service userdata.mount vcache.mount
+Wants=systemd-networkd.service tee-supplicant.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/factory-agent
+Restart=on-failure
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

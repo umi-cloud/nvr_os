@@ -76,4 +76,51 @@ func TestAgingParsersTableDriven(t *testing.T) {
 			t.Fatalf("unexpected unified fail parse: ok=%v ag=%+v", ok, ag)
 		}
 	})
+
+	t.Run("ParseAgingProgressJSON legacy ipc-os detail OK FAIL ts", func(t *testing.T) {
+		raw := `{"status":"FAIL","elapsed_s":900,"target_s":7200,"temp_c":86,"max_temp_c":86,"limit_temp_c":85,"loads":[{"name":"ddr","status":"OK","detail":"rounds=3"},{"name":"npu","status":"FAIL","detail":"rounds=12"}],"fail_reason":"thermal 86C >= 85C","ts":"2026-12-26T18:00:00Z"}`
+		ag, ok := ParseAgingProgressJSON(raw)
+		if !ok || ag.Status != "fail" || ag.FinishedAt != "2026-12-26T18:00:00Z" || len(ag.Loads) != 2 {
+			t.Fatalf("unexpected legacy progress parse: ok=%v ag=%+v", ok, ag)
+		}
+		if ag.Loads[0].Status != "pass" || ag.Loads[0].Rounds != 3 || ag.Loads[0].Message != "rounds=3" {
+			t.Fatalf("unexpected loads[0]: %+v", ag.Loads[0])
+		}
+		if ag.Loads[1].Status != "fail" || ag.Loads[1].Rounds != 12 || ag.Loads[1].Message != "rounds=12" {
+			t.Fatalf("unexpected loads[1]: %+v", ag.Loads[1])
+		}
+	})
+
+	t.Run("ParsePersistedAgingJSON legacy ipc-os ts and uppercase PASS", func(t *testing.T) {
+		raw := `{"status":"PASS","minutes":120,"max_temp_c":64,"ddr_rounds":8,"npu_rounds":200,"ts":"2026-12-26T18:00:00Z"}`
+		ag, ok := ParsePersistedAgingJSON(raw)
+		if !ok || ag.Status != "pass" || ag.ElapsedS != 7200 || ag.FinishedAt != "2026-12-26T18:00:00Z" || len(ag.Loads) != 2 {
+			t.Fatalf("unexpected legacy ipc persisted parse: ok=%v ag=%+v", ok, ag)
+		}
+	})
+
+	t.Run("ParseAgingFailText ipc-os format", func(t *testing.T) {
+		raw := "AGING FAIL (2026-12-26T18:00:00Z): ddr aging stalled (2 rounds in 900s), max_temp=79C, ddr_rounds=2, npu_rounds=45\n"
+		ag := ParseAgingFailText(raw)
+		if ag.Status != "fail" || ag.FinishedAt != "2026-12-26T18:00:00Z" || ag.MaxTempC != 79 ||
+			ag.FailReason != "ddr aging stalled (2 rounds in 900s)" || len(ag.Loads) != 2 {
+			t.Fatalf("unexpected ipc fail text parse: %+v", ag)
+		}
+		if ag.Loads[0].Name != "ddr" || ag.Loads[0].Rounds != 2 || ag.Loads[0].Status != "fail" {
+			t.Fatalf("unexpected ddr load: %+v", ag.Loads[0])
+		}
+		if ag.Loads[1].Name != "npu" || ag.Loads[1].Rounds != 45 || ag.Loads[1].Status != "pass" {
+			t.Fatalf("unexpected npu load: %+v", ag.Loads[1])
+		}
+	})
+
+	t.Run("ParseAgingFailText hybrid at-line plus ipc metrics", func(t *testing.T) {
+		raw := "AGING FAIL (2026-12-26T18:10:00Z): thermal 87C >= 85C, max_temp=87C, ddr_rounds=4, npu_rounds=88\nat 32:15 of 120:00\n"
+		ag := ParseAgingFailText(raw)
+		if ag.Status != "fail" || ag.ElapsedS != 32*60+15 || ag.TargetS != 120*60 ||
+			ag.MaxTempC != 87 || ag.FinishedAt != "2026-12-26T18:10:00Z" ||
+			ag.FailReason != "thermal 87C >= 85C" || len(ag.Loads) != 2 {
+			t.Fatalf("unexpected hybrid ipc fail parse: %+v", ag)
+		}
+	})
 }

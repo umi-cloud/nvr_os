@@ -514,6 +514,9 @@ fi
 if [ -f /lib/systemd/system/factory-ctl.service ]; then
 	systemctl enable factory-stage.service factory-ctl.service
 fi
+if [ -f /lib/systemd/system/factory-agent.service ]; then
+	systemctl enable factory-agent.service
+fi
 
 # 串口控制台:内核 cmdline 是 console=tty1 console=ttyFIQ0,但 Debian 只自动启用
 # getty@tty1(要接 HDMI+键盘)。不显式开这个,串口就只有单向打印、敲回车没反应,

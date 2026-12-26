@@ -190,13 +190,13 @@ func ParseResult(out string) TestSummary {
 }
 
 var (
-	reAlphaNum   = regexp.MustCompile(`[0-9A-Za-z]+`)
-	reHexRun     = regexp.MustCompile(`[0-9A-Fa-f:-]+`)
-	reSingleMAC  = regexp.MustCompile(`^(?:[0-9A-Fa-f]{12}|(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}|(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2})$`)
-	reDoubleMAC  = regexp.MustCompile(`^[0-9A-Fa-f]{24}$`)
-	reStrictSN   = regexp.MustCompile(`^[0-9A-Z]{16}$`)
-	reStrictMAC  = regexp.MustCompile(`^([0-9a-f]{2}:){5}[0-9a-f]{2}$`)
-	reMulticast  = regexp.MustCompile(`^[0-9a-f][13579bdf]:`)
+	reAlphaNum  = regexp.MustCompile(`[0-9A-Za-z]+`)
+	reHexRun    = regexp.MustCompile(`[0-9A-Fa-f:-]+`)
+	reSingleMAC = regexp.MustCompile(`^(?:[0-9A-Fa-f]{12}|(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}|(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2})$`)
+	reDoubleMAC = regexp.MustCompile(`^[0-9A-Fa-f]{24}$`)
+	reStrictSN  = regexp.MustCompile(`^[0-9A-Z]{16}$`)
+	reStrictMAC = regexp.MustCompile(`^([0-9a-f]{2}:){5}[0-9a-f]{2}$`)
+	reMulticast = regexp.MustCompile(`^[0-9a-f][13579bdf]:`)
 )
 
 func normalizeBarcodeInput(raw string) string {

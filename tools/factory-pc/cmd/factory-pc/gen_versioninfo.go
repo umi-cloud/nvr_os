@@ -16,15 +16,12 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"unicode/utf16"
 )
 
 const (
-	verMajor = 3
-	verMinor = 0
-	verPatch = 0
-	verBuild = 0
-
 	langNeutral = 0x0000
 	langZhCN    = 0x0804 // zh-CN
 	charsetID   = 0x04B0 // Unicode (1200)
@@ -33,6 +30,29 @@ const (
 	rtGroupIcon = 14
 	rtVersion   = 16
 )
+
+func readVersionNumbers() (uint16, uint16, uint16, uint16) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "VERSION"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read VERSION: %v\n", err)
+		os.Exit(1)
+	}
+	v := strings.TrimPrefix(strings.TrimSpace(string(raw)), "v")
+	if idx := strings.IndexByte(v, '-'); idx >= 0 {
+		v = v[:idx]
+	}
+	parts := strings.Split(v, ".")
+	var nums [4]uint16
+	for i := 0; i < len(parts) && i < 4; i++ {
+		n, err := strconv.Atoi(strings.TrimSpace(parts[i]))
+		if err != nil || n < 0 || n > 65535 {
+			fmt.Fprintf(os.Stderr, "invalid VERSION %q\n", string(raw))
+			os.Exit(1)
+		}
+		nums[i] = uint16(n)
+	}
+	return nums[0], nums[1], nums[2], nums[3]
+}
 
 type rsrcLeaf struct {
 	typeID  uint32
@@ -171,21 +191,22 @@ func buildStringEntry(k, v string) []byte {
 }
 
 func buildVSVersionInfo() []byte {
+	verMajor, verMinor, verPatch, verBuild := readVersionNumbers()
 	// VS_FIXEDFILEINFO (52 bytes)
 	var ffi bytes.Buffer
-	_ = binary.Write(&ffi, binary.LittleEndian, uint32(0xFEEF04BD))                       // dwSignature
-	_ = binary.Write(&ffi, binary.LittleEndian, uint32(0x00010000))                       // dwStrucVersion
-	_ = binary.Write(&ffi, binary.LittleEndian, uint32((verMajor<<16)|verMinor))          // dwFileVersionMS
-	_ = binary.Write(&ffi, binary.LittleEndian, uint32((verPatch<<16)|verBuild))          // dwFileVersionLS
-	_ = binary.Write(&ffi, binary.LittleEndian, uint32((verMajor<<16)|verMinor))          // dwProductVersionMS
-	_ = binary.Write(&ffi, binary.LittleEndian, uint32((verPatch<<16)|verBuild))          // dwProductVersionLS
-	_ = binary.Write(&ffi, binary.LittleEndian, uint32(0x3F))                             // dwFileFlagsMask
-	_ = binary.Write(&ffi, binary.LittleEndian, uint32(0))                                // dwFileFlags
-	_ = binary.Write(&ffi, binary.LittleEndian, uint32(0x00040004))                       // dwFileOS (VOS_NT_WINDOWS32)
-	_ = binary.Write(&ffi, binary.LittleEndian, uint32(0x00000001))                       // dwFileType (VFT_APP)
-	_ = binary.Write(&ffi, binary.LittleEndian, uint32(0))                                // dwFileSubtype
-	_ = binary.Write(&ffi, binary.LittleEndian, uint32(0))                                // dwFileDateMS
-	_ = binary.Write(&ffi, binary.LittleEndian, uint32(0))                                // dwFileDateLS
+	_ = binary.Write(&ffi, binary.LittleEndian, uint32(0xFEEF04BD))                      // dwSignature
+	_ = binary.Write(&ffi, binary.LittleEndian, uint32(0x00010000))                      // dwStrucVersion
+	_ = binary.Write(&ffi, binary.LittleEndian, (uint32(verMajor)<<16)|uint32(verMinor)) // dwFileVersionMS
+	_ = binary.Write(&ffi, binary.LittleEndian, (uint32(verPatch)<<16)|uint32(verBuild)) // dwFileVersionLS
+	_ = binary.Write(&ffi, binary.LittleEndian, (uint32(verMajor)<<16)|uint32(verMinor)) // dwProductVersionMS
+	_ = binary.Write(&ffi, binary.LittleEndian, (uint32(verPatch)<<16)|uint32(verBuild)) // dwProductVersionLS
+	_ = binary.Write(&ffi, binary.LittleEndian, uint32(0x3F))                            // dwFileFlagsMask
+	_ = binary.Write(&ffi, binary.LittleEndian, uint32(0))                               // dwFileFlags
+	_ = binary.Write(&ffi, binary.LittleEndian, uint32(0x00040004))                      // dwFileOS (VOS_NT_WINDOWS32)
+	_ = binary.Write(&ffi, binary.LittleEndian, uint32(0x00000001))                      // dwFileType (VFT_APP)
+	_ = binary.Write(&ffi, binary.LittleEndian, uint32(0))                               // dwFileSubtype
+	_ = binary.Write(&ffi, binary.LittleEndian, uint32(0))                               // dwFileDateMS
+	_ = binary.Write(&ffi, binary.LittleEndian, uint32(0))                               // dwFileDateLS
 
 	verStr := fmt.Sprintf("%d.%d.%d.%d", verMajor, verMinor, verPatch, verBuild)
 	strEntries := [][]byte{

@@ -21,6 +21,7 @@ import (
 
 	"factory-pc/internal/agentclient"
 	"factory-pc/internal/board"
+	"factory-pc/internal/buildinfo"
 	"factory-pc/internal/config"
 	"factory-pc/internal/dhcpserver"
 	"factory-pc/internal/ledger"
@@ -33,12 +34,12 @@ var staticFS embed.FS
 
 // Server 提供本地回环 Web 大屏与 HTTP JSON 接口，支持单板操作与多板老化架并发监控（零 SSH）。
 type Server struct {
-	Cfg        config.Config
-	Engine     *workflow.Engine
-	Pool       *pool.Store         // 可选本地持久化 SN/MAC 号池（支持 CSV 导入、断点续传与防重号）
-	DHCP       *dhcpserver.Manager // 可选内置单网卡 DHCPv4 管理器（直通网卡发 IP 与秒级发现）
-	Prefs        UIPrefs             // 本地界面偏好（操作员、提示音、直连网卡自动开启等，绝不含令牌）
-	OnShutdown   func()              // 可选优雅退出回调（网页点击“退出工装”时触发，供无黑窗 GUI 模式使用）
+	Cfg          config.Config
+	Engine       *workflow.Engine
+	Pool         *pool.Store            // 可选本地持久化 SN/MAC 号池（支持 CSV 导入、断点续传与防重号）
+	DHCP         *dhcpserver.Manager    // 可选内置单网卡 DHCPv4 管理器（直通网卡发 IP 与秒级发现）
+	Prefs        UIPrefs                // 本地界面偏好（操作员、提示音、直连网卡自动开启等，绝不含令牌）
+	OnShutdown   func()                 // 可选优雅退出回调（网页点击“退出工装”时触发，供无黑窗 GUI 模式使用）
 	OnOpenLogDir func(dir string) error // 可选：在桌面资源管理器中打开日志/台账目录
 
 	baseCtx      context.Context
@@ -48,16 +49,17 @@ type Server struct {
 	uiCloseGen   uint64        // 定时器代际计数，防止旧回调在 cancel/reschedule 后误触发退出
 	uiCloseGrace time.Duration // 页面关闭后等待重连宽限（默认 3s，区分 F5 刷新与真正关窗）
 	token        string        // 仅驻留内存，绝不回传明文或落盘
-	operator    string
-	targetIP    string
-	selectedIP  string
-	discovered  []string
-	boards      map[string]workflow.BoardSnapshot
-	snapshot    workflow.BoardSnapshot
-	busy        bool
-	lastMessage string
-	lastError   string
-	lastResult  *workflow.ProvisionResult
+	operator     string
+	targetIP     string
+	selectedIP   string
+	discovered   []string
+	boards       map[string]workflow.BoardSnapshot
+	snapshot     workflow.BoardSnapshot
+	busy         bool
+	actionGen    uint64 // 写操作/选板代数递增计数，防止慢 pollOnce 覆盖刚完成的写号/出货状态
+	lastMessage  string
+	lastError    string
+	lastResult   *workflow.ProvisionResult
 }
 
 // NewServer 初始化本地 Web 服务。
@@ -105,6 +107,7 @@ func (s *Server) pollOnce(ctx context.Context) {
 	busy := s.busy
 	curTarget := s.targetIP
 	curSel := s.selectedIP
+	startGen := s.actionGen
 	s.mu.RUnlock()
 	if busy {
 		return
@@ -150,6 +153,10 @@ func (s *Server) pollOnce(ctx context.Context) {
 		statuses, err := agentclient.DiscoverStatusesWithPriority(pollCtx, "", priorityIPs, scanCIDRs, s.Cfg.AgentPort, s.Cfg.FactoryKey)
 		if err != nil {
 			s.mu.Lock()
+			if s.busy || s.actionGen != startGen {
+				s.mu.Unlock()
+				return
+			}
 			s.discovered = nil
 			s.boards = make(map[string]workflow.BoardSnapshot)
 			s.snapshot = workflow.BoardSnapshot{Connected: false, Error: err.Error(), UpdatedAtUTC: time.Now().UTC().Format(time.RFC3339)}
@@ -158,6 +165,10 @@ func (s *Server) pollOnce(ctx context.Context) {
 		}
 		if len(statuses) == 0 {
 			s.mu.Lock()
+			if s.busy || s.actionGen != startGen {
+				s.mu.Unlock()
+				return
+			}
 			s.discovered = nil
 			s.selectedIP = ""
 			s.boards = make(map[string]workflow.BoardSnapshot)
@@ -216,6 +227,10 @@ func (s *Server) pollOnce(ctx context.Context) {
 	}
 
 	s.mu.Lock()
+	if s.busy || s.actionGen != startGen {
+		s.mu.Unlock()
+		return
+	}
 	s.discovered = ips
 	s.boards = nextBoards
 	s.selectedIP = selected
@@ -235,6 +250,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/parse-barcode", s.handleParseBarcode)
 	mux.HandleFunc("/api/provision", s.handleProvision)
 	mux.HandleFunc("/api/resign", s.handleResign)
+	mux.HandleFunc("/api/qc/run", s.handleQCRun)
 	mux.HandleFunc("/api/finish", s.handleFinish)
 	mux.HandleFunc("/api/refresh", s.handleRefresh)
 	mux.HandleFunc("/api/shutdown", s.handleShutdown)
@@ -459,24 +475,27 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	todaySum := s.readTodaySummary()
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"pki_url":       s.Cfg.PKIURL,
-		"agent_port":    s.Cfg.AgentPort,
-		"token_set":     tokenSet,
-		"operator":      operator,
-		"target_ip":     targetIP,
-		"selected_ip":   selectedIP,
-		"discovered":    discovered,
-		"boards":        boardList,
-		"finish_action": s.Cfg.FinishAction,
-		"busy":          busy,
-		"snapshot":      snap,
-		"pool":          poolSummary,
-		"dhcp":          s.dhcpStatus(),
-		"prefs":         prefs,
-		"today":         todaySum,
-		"last_message":  lastMessage,
-		"last_error":    lastError,
-		"last_result":   lastResult,
+		"app_version":    buildinfo.Display(),
+		"app_commit":     buildinfo.Commit,
+		"app_build_time": buildinfo.BuildTime,
+		"pki_url":        s.Cfg.PKIURL,
+		"agent_port":     s.Cfg.AgentPort,
+		"token_set":      tokenSet,
+		"operator":       operator,
+		"target_ip":      targetIP,
+		"selected_ip":    selectedIP,
+		"discovered":     discovered,
+		"boards":         boardList,
+		"finish_action":  s.Cfg.FinishAction,
+		"busy":           busy,
+		"snapshot":       snap,
+		"pool":           poolSummary,
+		"dhcp":           s.dhcpStatus(),
+		"prefs":          prefs,
+		"today":          todaySum,
+		"last_message":   lastMessage,
+		"last_error":     lastError,
+		"last_result":    lastResult,
 	})
 }
 
@@ -496,6 +515,7 @@ func (s *Server) handleSelect(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	snap, ok := s.boards[ip]
 	if ok && snap.Connected {
+		s.actionGen++
 		s.selectedIP = ip
 		s.snapshot = snap
 		s.mu.Unlock()
@@ -582,6 +602,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		savePrefs = true
 	}
 	if body.TargetIP != nil {
+		s.actionGen++
 		s.targetIP = strings.TrimSpace(*body.TargetIP)
 		s.selectedIP = s.targetIP
 	}
@@ -857,7 +878,7 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.endAction()
 
-	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 90*time.Second)
 	defer cancel()
 
 	snap, err := s.Engine.Inspect(ctx, body.ExpectedIP)
@@ -990,7 +1011,7 @@ func (s *Server) handleResign(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.endAction()
 
-	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 90*time.Second)
 	defer cancel()
 
 	snap, err := s.Engine.Inspect(ctx, body.ExpectedIP)
@@ -1027,6 +1048,68 @@ func (s *Server) handleResign(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
 }
 
+func (s *Server) handleQCRun(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "仅支持 POST"})
+		return
+	}
+	var body struct {
+		expectedIdentity
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求 JSON 无效"})
+		return
+	}
+	body.ExpectedIP = strings.TrimSpace(body.ExpectedIP)
+	body.ExpectedBootNonce = strings.TrimSpace(body.ExpectedBootNonce)
+	if body.ExpectedIP == "" || body.ExpectedBootNonce == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少板卡身份绑定参数（expected_ip / expected_boot_nonce）"})
+		return
+	}
+	_, _, ok := s.beginActionFor(body.ExpectedIP)
+	if !ok {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有操作正在执行，请稍候", "code": "busy"})
+		return
+	}
+	defer s.endAction()
+
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+	defer cancel()
+
+	snap, err := s.Engine.Inspect(ctx, body.ExpectedIP)
+	if err != nil {
+		s.setOutcome("", err.Error(), nil)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := verifyExpectedBoard(snap, body.expectedIdentity); err != nil {
+		s.setOutcome("", err.Error(), nil)
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "board_identity_changed"})
+		return
+	}
+	resp, err := s.Engine.RunQC(ctx, snap)
+	if err != nil {
+		s.setOutcome("", err.Error(), nil)
+		var apiErr *agentclient.APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": apiErr.Code})
+			return
+		}
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+		return
+	}
+	snap.QC.State = "running"
+	snap.QC.Passed = false
+	s.mu.Lock()
+	s.boards[body.ExpectedIP] = snap
+	if s.selectedIP == "" || s.selectedIP == body.ExpectedIP {
+		s.snapshot = snap
+	}
+	s.mu.Unlock()
+	s.setOutcome("已触发板端重新执行整机快检，请等待结果刷新", "", nil)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": resp.State, "started": resp.Started, "message": resp.Message})
+}
+
 func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "仅支持 POST"})
@@ -1059,7 +1142,7 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.endAction()
 
-	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 75*time.Second)
 	defer cancel()
 
 	snap, err := s.Engine.Inspect(ctx, body.ExpectedIP)
@@ -1112,6 +1195,7 @@ func (s *Server) beginActionFor(ip string) (token, operator string, ok bool) {
 		return "", "", false
 	}
 	s.busy = true
+	s.actionGen++
 	s.lastError = ""
 	return s.token, s.operator, true
 }
@@ -1119,6 +1203,7 @@ func (s *Server) beginActionFor(ip string) (token, operator string, ok bool) {
 func (s *Server) endAction() {
 	s.mu.Lock()
 	s.busy = false
+	s.actionGen++
 	s.mu.Unlock()
 }
 

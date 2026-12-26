@@ -28,18 +28,33 @@ import (
 )
 
 type spyAgent struct {
+	mu             sync.Mutex
 	status         proto.StatusResponse
 	provisionCalls int
 	provisionErr   error
+	qcRunCalls     int
+	qcRunLastReq   proto.QCRunRequest
+	qcRunErr       error
+	statusHook     func(ctx context.Context, ip string)
 }
 
-func (s *spyAgent) Status(_ context.Context, _ string) (proto.StatusResponse, error) {
+func (s *spyAgent) Status(ctx context.Context, ip string) (proto.StatusResponse, error) {
+	s.mu.Lock()
+	hook := s.statusHook
+	s.mu.Unlock()
+	if hook != nil {
+		hook(ctx, ip)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.status, nil
 }
 func (s *spyAgent) SyncTime(_ context.Context, _ string, _ proto.SyncTimeRequest) (proto.SyncTimeResponse, error) {
 	return proto.SyncTimeResponse{OK: true}, nil
 }
 func (s *spyAgent) ProvisionCSR(_ context.Context, _ string, req proto.ProvisionCSRRequest) (proto.ProvisionCSRResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.provisionCalls++
 	if s.provisionErr != nil {
 		return proto.ProvisionCSRResponse{}, s.provisionErr
@@ -49,12 +64,24 @@ func (s *spyAgent) ProvisionCSR(_ context.Context, _ string, req proto.Provision
 	return proto.ProvisionCSRResponse{OK: true, Provisioned: true, CSR: json.RawMessage(`{"csr_pem":"-----BEGIN CERTIFICATE REQUEST-----"}`)}, nil
 }
 func (s *spyAgent) CertInstall(_ context.Context, _ string, _ proto.CertInstallRequest) (proto.CertInstallResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.status.Stage = "pcba-pass"
 	s.status.CertVerified = true
 	return proto.CertInstallResponse{OK: true, Stage: "pcba-pass"}, nil
 }
 func (s *spyAgent) Finish(_ context.Context, _ string, _ proto.FinishRequest) (proto.FinishResponse, error) {
 	return proto.FinishResponse{OK: true}, nil
+}
+func (s *spyAgent) RunQC(_ context.Context, _ string, req proto.QCRunRequest) (proto.QCRunResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.qcRunCalls++
+	s.qcRunLastReq = req
+	if s.qcRunErr != nil {
+		return proto.QCRunResponse{}, s.qcRunErr
+	}
+	return proto.QCRunResponse{OK: true, State: "running", Started: true, Message: "started"}, nil
 }
 
 type fakePKISigner struct {
@@ -820,6 +847,7 @@ func TestHandleFinishMultiBoardNoSnapshotPollution(t *testing.T) {
 			OK: true, OSFamily: "nvr-os", Board: "rv1126b-sata", MACCount: 2,
 			Stage: "aging-pass", SN: "UMI0000000000020", BootNonce: "nonce-20",
 			UTCTime: "2026-12-23T06:00:00Z",
+			QC:      proto.QCStatus{State: "pass", Passed: true, SNMatch: true},
 		},
 	}
 	eng := &workflow.Engine{
@@ -869,6 +897,7 @@ func TestHandleFinishNeedsReconcilePassesWarning(t *testing.T) {
 			OK: true, OSFamily: "nvr-os", Board: "rv1126b-sata", MACCount: 2,
 			Stage: "aging-pass", SN: "UMI0000000000021", BootNonce: "nonce-21",
 			UTCTime: "2026-12-23T06:00:00Z",
+			QC:      proto.QCStatus{State: "pass", Passed: true, SNMatch: true},
 		},
 	}
 	eng := &workflow.Engine{
@@ -892,5 +921,102 @@ func TestHandleFinishNeedsReconcilePassesWarning(t *testing.T) {
 	}
 	if resp["needs_reconcile"] != true || strings.TrimSpace(fmt.Sprint(resp["warning"])) == "" {
 		t.Fatalf("expected needs_reconcile=true with warning, got: %s", rr.Body.String())
+	}
+}
+
+func TestHandleQCRunAndFinishQCGate(t *testing.T) {
+	cfg := config.Default()
+	cfg.LogDir = t.TempDir()
+	ag := &spyAgent{
+		status: proto.StatusResponse{
+			OK: true, OSFamily: "nvr-os", Board: "rv1126b-sata", MACCount: 2,
+			Stage: "aging-pass", SN: "UMI0000000000030", BootNonce: "nonce-30",
+			UTCTime: "2026-12-26T06:00:00Z",
+			QC:      proto.QCStatus{State: "fail", Passed: false, SNMatch: false},
+		},
+	}
+	eng := &workflow.Engine{Agent: ag, Ledger: &ledger.Writer{Dir: cfg.LogDir}}
+	srv := NewServer(cfg, eng)
+	h := srv.Handler()
+
+	// 1. QC 未通过时 /api/finish 必须拦截返回 422
+	finBody := `{"expected_ip":"192.168.10.30","expected_boot_nonce":"nonce-30","expected_stage":"aging-pass","expected_sn":"UMI0000000000030"}`
+	rrFin := httptest.NewRecorder()
+	h.ServeHTTP(rrFin, httptest.NewRequest(http.MethodPost, "/api/finish", strings.NewReader(finBody)))
+	if rrFin.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("finish without QC pass expected 422, got %d: %s", rrFin.Code, rrFin.Body.String())
+	}
+
+	// 2. /api/qc/run 触发重测成功并传 expected_stage="aging-pass"、响应含 state="running"
+	qcBody := `{"expected_ip":"192.168.10.30","expected_boot_nonce":"nonce-30","expected_stage":"aging-pass","expected_sn":"UMI0000000000030"}`
+	rrQC := httptest.NewRecorder()
+	h.ServeHTTP(rrQC, httptest.NewRequest(http.MethodPost, "/api/qc/run", strings.NewReader(qcBody)))
+	if rrQC.Code != http.StatusOK || ag.qcRunCalls != 1 || ag.qcRunLastReq.ExpectedStage != "aging-pass" || !strings.Contains(rrQC.Body.String(), `"state":"running"`) {
+		t.Fatalf("qc/run expected 200 state=running expected_stage=aging-pass, got %d calls=%d req=%+v body=%s", rrQC.Code, ag.qcRunCalls, ag.qcRunLastReq, rrQC.Body.String())
+	}
+	srv.mu.RLock()
+	st := srv.boards["192.168.10.30"].QC.State
+	srv.mu.RUnlock()
+	if st != "running" {
+		t.Fatalf("expected board QC state running after /api/qc/run, got %q", st)
+	}
+}
+
+func TestPollOnceActionGenPreventsStaleOverwrite(t *testing.T) {
+	cfg := config.Default()
+	cfg.LogDir = t.TempDir()
+	cfg.TargetIP = "192.168.10.40"
+	cfg.FinishAction = "none"
+
+	pollEntered := make(chan struct{})
+	pollRelease := make(chan struct{})
+	var firstCall atomic.Bool
+
+	ag := &spyAgent{
+		status: proto.StatusResponse{
+			OK: true, OSFamily: "nvr-os", Board: "rv1126b-sata", MACCount: 2,
+			Stage: "aging-pass", SN: "UMI0000000000040", BootNonce: "nonce-40",
+			UTCTime: "2026-12-26T06:00:00Z",
+			QC:      proto.QCStatus{State: "pass", Passed: true, SNMatch: true},
+		},
+		statusHook: func(_ context.Context, _ string) {
+			if firstCall.CompareAndSwap(false, true) {
+				close(pollEntered)
+				<-pollRelease
+			}
+		},
+	}
+	eng := &workflow.Engine{
+		Agent:  ag,
+		Ledger: &ledger.Writer{Dir: cfg.LogDir},
+		Now:    func() time.Time { return time.Date(2026, 12, 26, 6, 0, 0, 0, time.UTC) },
+	}
+	srv := NewServer(cfg, eng)
+
+	// 1. 后台发起一次慢 pollOnce，停在 Status 调用中（拿到的将是旧 aging-pass 状态）
+	pollDone := make(chan struct{})
+	go func() {
+		srv.pollOnce(context.Background())
+		close(pollDone)
+	}()
+	<-pollEntered
+
+	// 2. 在慢 pollOnce 飞行期间完成 /api/finish，将状态推进至 shipped 并递增 actionGen
+	finBody := `{"expected_ip":"192.168.10.40","expected_boot_nonce":"nonce-40","expected_stage":"aging-pass","expected_sn":"UMI0000000000040"}`
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/finish", strings.NewReader(finBody)))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("finish expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 3. 放行陈旧 pollOnce，验证其不会把刚完成的 shipped 回滚为 aging-pass
+	close(pollRelease)
+	<-pollDone
+
+	srv.mu.RLock()
+	gotStage := srv.snapshot.Stage
+	srv.mu.RUnlock()
+	if gotStage != "shipped" {
+		t.Fatalf("stale pollOnce overwrote shipped state back to %q", gotStage)
 	}
 }

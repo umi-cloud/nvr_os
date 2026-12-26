@@ -12,7 +12,7 @@ for m in /userdata /vcache; do
 	findmnt -n "$m" >/dev/null || { echo "$m not mounted"; exit 1; }
 done
 [ -b /dev/block/by-name/security ] || { echo "security partition missing"; exit 1; }
-f=/userdata/.factory-ctl-emmc
+f=$(mktemp /userdata/.factory-ctl-emmc.XXXXXX) || { echo "mktemp failed"; exit 1; }
 trap 'rm -f "$f"' EXIT
 dd if=/dev/urandom of="$f" bs=1M count=32 conv=fsync 2>/dev/null || { echo "write failed"; exit 1; }
 want=$(sha256sum < "$f")

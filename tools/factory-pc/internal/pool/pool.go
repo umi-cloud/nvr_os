@@ -240,7 +240,7 @@ func normalizeStrictMAC(raw string) (string, error) {
 		return "", fmt.Errorf("格式应为 12 位十六进制或冒号分隔，当前: %q", raw)
 	}
 	for _, ch := range hex {
-		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
 			return "", fmt.Errorf("包含非法十六进制字符: %q", raw)
 		}
 	}
