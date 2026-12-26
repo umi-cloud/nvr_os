@@ -1,17 +1,19 @@
 #!/bin/bash
 # 产测(工厂测试)。同一份固件走完全部工序,开机读厂商区阶段标记决定这次做什么:
-#   空且未写 SN → pcba:单板自动测试,全过后等扫码枪(插主板)扫主板条码写 SN 与两个 MAC
+#   空且未写 SN → pcba:单板自动测试,全过后等扫码枪或 PC 产测工装写 SN/MAC 并签发设备证书
 #   pcba-pass    → aging:老化 AGING_MINUTES 分钟,必须一次开机内连续跑满;中途断电/重启则阶段
 #                  不变,下次开机从零重来。跑满且无异常 → aging-pass
-#   aging-pass   → finish:已组装,开机即自动收尾(清现场、阶段 → shipped)并重启进正常模式。
-#                  用重启不用关机:组装工位若没上过电,第一次上电的就是用户,关机会让用户以为坏了
+#   aging-pass   → finish:已组装终检,先执行整机快检 cmd_qc(落盘 qc.json 与 .factory-ctl-qc-pass),
+#                  默认 FACTORY_AUTO_FINISH=0 由 PC 产测工装统一放行出货并登记台账;若显式设 1 则在
+#                  过 qc 且拿到 IP 后等待 20s 无 PC 接入再自动收尾并重启进正常模式
 #   shipped      → 正常启动(nvr-edge/vsync)
 #   空但已写 SN  → 产测上线前就写过号的开发板,按 shipped 处理
 # 产测期间 getty@tty1、nvr、vsync 不启动(各自 drop-in 的 ConditionPathExists)。
+# factory-agent 由独立 systemd 单元 factory-agent.service 托管,避免 factory-ctl 退出时 cgroup 误杀。
 # 结果显示在 tty1(HDMI)与工作灯上,明细落 /run/factory-ctl;也可经 ssh 调用,见 usage()。
 # 运行时输出一律英文:tty1 的 fbcon 只有西文字形。
 set -u
-. /usr/local/lib/factory-ctl/common.sh
+. "${FACTORY_COMMON_SH:-/usr/local/lib/factory-ctl/common.sh}"
 
 ITEMS=$FACTORY_LIB/items
 ACTIVE=$FACTORY_RUN/active      # 产测模式标记,由 cmd_boot 创建
@@ -21,16 +23,23 @@ SCREEN=$FACTORY_RUN/screen      # 屏幕列表数据源,每行 item|status|secon
 AG=$FACTORY_RUN/aging           # 老化各路负载的轮数、失败标记与最后一轮输出
 AGENT_BIN=/usr/local/sbin/factory-agent
 AGENT_PID=$FACTORY_RUN/agent.pid
-PC_ATTACHED=$FACTORY_RUN/pc-attached   # factory-agent 收到 PC 探测后创建，finish 阶段据此取消自动倒计时
-AGING_RESULT=/userdata/.factory-ctl-aging.json   # /run 重启即清空,老化结论另存;finish/stage set 时删除
+PC_ATTACHED=$FACTORY_RUN/pc-attached   # factory-agent 收到 PC 探测后创建/刷新,qc/finish 据此交由 PC 放行
+USERDATA_DIR=${USERDATA_DIR:-/userdata}
+VCACHE_DIR=${VCACHE_DIR:-/vcache}
+AGING_RESULT=$USERDATA_DIR/.factory-ctl-aging.json   # /run 重启即清空,老化结论另存;finish/stage set 时删除
 # 老化失败记录:老化架没有显示器,失败板断电后换工位接显示器看原因,所以失败细节存 userdata,
 # 下次开机直接显示、不再重跑老化(重跑会冲掉现场)。stage set 或 finish 时删除
-AGING_FAIL=/userdata/.factory-ctl-aging-fail
+AGING_FAIL=$USERDATA_DIR/.factory-ctl-aging-fail
 # 老化周期检查点(每 5 分钟原子落盘,正常 PASS/FAIL 后清除);重启若仍存在说明上次发生看门狗复位/异常断电
-AGING_CHECKPOINT=/userdata/.factory-ctl-aging-checkpoint.json
+AGING_CHECKPOINT=$USERDATA_DIR/.factory-ctl-aging-checkpoint.json
 AGING_CHECKPOINT_INTERVAL=300
+QC_REPORT=$FACTORY_RUN/qc.json
+QC_PASS=$USERDATA_DIR/.factory-ctl-qc-pass
+QC_FAIL=$USERDATA_DIR/.factory-ctl-qc-fail
 TTY=/dev/tty1
 LED=/sys/class/leds/work-led
+
+is_mounted() { mountpoint -q "$1"; }
 
 usage() {
 	cat >&2 <<'EOF'
@@ -42,7 +51,8 @@ usage: factory-ctl <command>
   cert-install <cert> [ca] [SN]      install signed device cert (and optional CA chain) into slot-a
   cert-verify [SN]                   verify active device cert against OP-TEE key and /etc/ssl/local/root-ca.pem
   cert-sign <SN> [MAC1] [MAC2]       init CSR, sign via FACTORY_PKI_URL + FACTORY_TOKEN, install & verify
-  finish [--no-poweroff|--reboot]    from aging-pass: verify cert, clean up, stage -> shipped
+  qc [--no-finish]                   whole-machine fast QC in aging-pass (writes /run/factory-ctl/qc.json & .factory-ctl-qc-pass)
+  finish [--poweroff|--reboot|--no-poweroff]   from aging-pass: verify QC & cert, clean up, stage -> shipped
   stage [set pcba|pcba-pass|aging-pass|shipped]   show or change stage (repair: set pcba)
   boot | auto                        called by systemd at boot
 EOF
@@ -55,7 +65,10 @@ items_for() {
 	rk3566-nvr-sata) echo board ddr emmc tee eth usbeth sata usb3 rtc npu venc thermal watchdog hdmi ;;
 	# xml 板(C032):比 SATA 板多 USB2 口(J9908,接 OTG0);TF 卡槽不产测(2026-11-10 定)
 	rk3566-nvr-sata-xml) echo board ddr emmc tee eth usbeth sata usb3 usb rtc npu venc thermal watchdog hdmi ;;
-	rk3566-nvr) echo board ddr emmc eth usb3 tf npu venc thermal watchdog hdmi ;;
+	# 无 SATA 旧工程板(已归档、未入 A/B OTA 量产矩阵,单千兆网口无 usbeth/SATA/电池 RTC):
+	# parameter-nvr.txt 含 4M security 分区且全局 FACTORY_TEE_REQUIRED=1,补齐 tee 项保持与 emmc/PKI 口径一致;
+	# 单网口仅保留 eth,cmd_qc 自动 skip sata/usbeth/rtc
+	rk3566-nvr) echo board ddr emmc tee eth usb3 tf npu venc thermal watchdog hdmi ;;
 	# RV1126B SATA 板:无 HDMI、无 TF;USB3 只有硬盘桥这一路(并入 sata 项),前面板 USB-A 是 USB2 → usb 项
 	rv1126b-nvr-sata) echo board ddr emmc tee eth usbeth sata usb rtc npu venc thermal watchdog ;;
 	esac
@@ -126,6 +139,57 @@ draw() {
 	return 0
 }
 
+# ---------- 原子写盘辅助 ----------
+
+# 原子写盘:同目录 mktemp → 写数据 → sync 文件 → mv 替换 → sync 父目录,全检返回码防半截文件
+atomic_write_file() {
+	local dst=$1 dir base tmp
+	dir=$(dirname "$dst")
+	base=$(basename "$dst")
+	mkdir -p "$dir" || return 1
+	tmp=$(mktemp "$dir/.${base}.tmp.XXXXXX") || return 1
+	if ! cat > "$tmp"; then
+		rm -f "$tmp"
+		return 1
+	fi
+	if ! sync "$tmp" 2>/dev/null; then
+		if ! sync; then
+			rm -f "$tmp"
+			return 1
+		fi
+	fi
+	if ! mv -f "$tmp" "$dst"; then
+		rm -f "$tmp"
+		return 1
+	fi
+	sync "$dir" 2>/dev/null || sync || return 1
+	return 0
+}
+
+atomic_copy_file() {
+	local src=$1 dst=$2 dir base tmp
+	dir=$(dirname "$dst")
+	base=$(basename "$dst")
+	mkdir -p "$dir" || return 1
+	tmp=$(mktemp "$dir/.${base}.tmp.XXXXXX") || return 1
+	if ! cp -- "$src" "$tmp"; then
+		rm -f "$tmp"
+		return 1
+	fi
+	if ! sync "$tmp" 2>/dev/null; then
+		if ! sync; then
+			rm -f "$tmp"
+			return 1
+		fi
+	fi
+	if ! mv -f "$tmp" "$dst"; then
+		rm -f "$tmp"
+		return 1
+	fi
+	sync "$dir" 2>/dev/null || sync || return 1
+	return 0
+}
+
 # ---------- 单板测试 ----------
 
 # full:是否跑了本板全部测试项且没有跳过任何一项;写号只认 full 的 PASS
@@ -133,7 +197,7 @@ write_summary() {
 	local result=$1 full=$2 failed=$3
 	printf '{"board":"%s","stage":"%s","sn":"%s","result":"%s","full":%s,"failed":[%s],"time":"%s"}\n' \
 		"$(board)" "$(json_esc "$(stage_get)")" "$(sn_get)" "$result" "$full" "$failed" \
-		"$(date -Iseconds)" > "$SUMMARY"
+		"$(date -Iseconds)" | atomic_write_file "$SUMMARY"
 }
 
 # 记一项结果:JSON 给工装 PC,$SCREEN 给 tty1,stdout 给 ssh 上的人
@@ -146,53 +210,60 @@ record() {
 	printf '%-4s  %-9s %4ss  %s\n' "$st" "$it" "$sec" "$msg"
 }
 
-# 跑测试项并汇总;$@ 为空时跑本板全部。返回 0 = 全部通过
+# 跑测试项并汇总;$@ 为空时跑本板全部。加 flock 防并发冲突,使用 mktemp 避免固定临时文件竞争。返回 0 = 全部通过
 run_items() {
-	local b list it out rc t0 to full=false failed= n=0 total fails=0
+	local b list it
 	b=$(board)
 	list=${*:-$(items_for "$b")}
 	[ -n "$list" ] || { echo "unknown board, no test items" >&2; return 1; }
 	for it in $list; do
 		[ -f "$ITEMS/$it" ] || { echo "unknown item: $it" >&2; return 2; }
 	done
+	mkdir -p "$FACTORY_RUN" || return 1
+	local full=false
 	[ $# = 0 ] && [ -z "$FACTORY_SKIP" ] && full=true
-	total=$(echo $list | wc -w)
-	mkdir -p $FACTORY_RUN
-	: > "$RESULTS"
-	: > "$SCREEN"
-	write_summary RUNNING $full ""
-	led busy
-	for it in $list; do
-		n=$((n + 1))
-		case " $FACTORY_SKIP " in *" $it "*)
-			record "$it" SKIP 0 "skipped by FACTORY_SKIP"
-			continue ;;
-		esac
-		draw 44 "TESTING  $n/$total   board=$b" "running: $it ..."
-		t0=$(date +%s)
-		to=$(timeout_for "$it")
-		out=$(timeout "$to" bash "$ITEMS/$it" 2>>"$FACTORY_RUN/$it.log")
-		rc=$?
-		[ $rc = 124 ] && out="timeout after ${to}s"
-		out=$(printf '%s' "$out" | tail -1)
-		if [ $rc = 0 ]; then
-			record "$it" OK $(($(date +%s) - t0)) "$out"
-		else
-			fails=$((fails + 1))
-			failed="$failed${failed:+,}\"$it\""
-			record "$it" FAIL $(($(date +%s) - t0)) "$out"
+	(
+		flock -n 9 || { echo "test already in progress" >&2; exit 1; }
+		local out rc t0 to failed= n=0 total fails=0 tmp_out
+		tmp_out=$(mktemp "$FACTORY_RUN/.item-out.XXXXXX") || { echo "mktemp failed" >&2; exit 1; }
+		trap 'rm -f "$tmp_out"' EXIT INT TERM
+		total=$(echo $list | wc -w)
+		: > "$RESULTS"
+		: > "$SCREEN"
+		write_summary RUNNING "$full" "" || exit 1
+		led busy
+		for it in $list; do
+			n=$((n + 1))
+			case " $FACTORY_SKIP " in *" $it "*)
+				record "$it" SKIP 0 "skipped by FACTORY_SKIP"
+				continue ;;
+			esac
+			draw 44 "TESTING  $n/$total   board=$b" "running: $it ..."
+			t0=$(date +%s)
+			to=$(timeout_for "$it")
+			timeout "$to" bash "$ITEMS/$it" >"$tmp_out" 2>>"$FACTORY_RUN/$it.log"
+			rc=$?
+			out=$(tail -1 "$tmp_out" 2>/dev/null || true)
+			[ $rc = 124 ] && out="timeout after ${to}s"
+			if [ $rc = 0 ]; then
+				record "$it" OK $(($(date +%s) - t0)) "$out"
+			else
+				fails=$((fails + 1))
+				failed="$failed${failed:+,}\"$it\""
+				record "$it" FAIL $(($(date +%s) - t0)) "$out"
+			fi
+		done
+		if [ $fails = 0 ]; then
+			write_summary PASS "$full" "" || exit 1
+			led pass
+			draw 42 "PASS  $total/$total   board=$b" "waiting for provisioning (SN / MAC)"
+			exit 0
 		fi
-	done
-	if [ $fails = 0 ]; then
-		write_summary PASS $full ""
-		led pass
-		draw 42 "PASS  $total/$total   board=$b" "waiting for provisioning (SN / MAC)"
-		return 0
-	fi
-	write_summary FAIL $full "$failed"
-	led fail
-	draw 41 "FAIL  $fails/$total failed   board=$b" "send to repair; details: factory-ctl result"
-	return 1
+		write_summary FAIL "$full" "$failed" || exit 1
+		led fail
+		draw 41 "FAIL  $fails/$total failed   board=$b" "send to repair; details: factory-ctl result"
+		exit 1
+	) 9>"$FACTORY_RUN/test.lock"
 }
 
 # ---------- 扫码写号 ----------
@@ -305,21 +376,69 @@ aging_load() {
 	done
 }
 
-# 原子写盘:先写同目录 .tmp 再 sync 文件,mv 替换后 sync 父目录,避免瞬断电留下 0 字节或半截文件
-atomic_write_file() {
-	local dst=$1 tmp="${1}.tmp.$$"
-	cat > "$tmp" || { rm -f "$tmp"; return 1; }
-	sync "$tmp" 2>/dev/null || sync
-	mv -f "$tmp" "$dst" || { rm -f "$tmp"; return 1; }
-	sync "$(dirname "$dst")" 2>/dev/null || true
-}
+# 使用纯 perl-base 状态机提取老化 JSON 字段(支持换行、转义引号与消息内含 ']' 的 loads 数组),
+# 依次按 5 行输出:elapsed_s / target_s / max_temp_c / finished_at / loads
+parse_aging_json_fields() {
+	perl -0777 -e '
+		use strict;
+		use warnings;
+		my $s = do { local $/; <> };
+		$s = "" unless defined $s;
 
-atomic_copy_file() {
-	local src=$1 dst=$2 tmp="${2}.tmp.$$"
-	cp "$src" "$tmp" || { rm -f "$tmp"; return 1; }
-	sync "$tmp" 2>/dev/null || sync
-	mv -f "$tmp" "$dst" || { rm -f "$tmp"; return 1; }
-	sync "$(dirname "$dst")" 2>/dev/null || true
+		sub grab_int {
+			my ($k) = @_;
+			return $1 if $s =~ /"\Q$k\E"\s*:\s*([0-9]+)/;
+			return "";
+		}
+
+		sub grab_str {
+			my ($k) = @_;
+			return "" unless $s =~ /"\Q$k\E"\s*:\s*"((?:[^"\\]|\\.)*)"/s;
+			my $v = $1;
+			my %m = (q(")=>q("), q(\\)=>q(\\), q(/)=>q(/), b=>"\b", f=>"\f", n=>"\n", r=>"\r", t=>"\t");
+			$v =~ s/\\(["\\\/bfnrt]|u([0-9a-fA-F]{4}))/defined($2) ? chr(hex($2)) : $m{$1}/ge;
+			$v =~ s/[\r\n\t]/ /g;
+			return $v;
+		}
+
+		sub grab_array {
+			my ($k) = @_;
+			pos($s) = 0;
+			return "[]" unless $s =~ /"\Q$k\E"\s*:\s*(?=\[)/g;
+			my $start = pos($s);
+			my ($depth, $in_str, $esc) = (0, 0, 0);
+			my $len = length($s);
+			for (my $i = $start; $i < $len; $i++) {
+				my $ch = substr($s, $i, 1);
+				if ($in_str) {
+					if ($esc) { $esc = 0; }
+					elsif ($ch eq "\\") { $esc = 1; }
+					elsif ($ch eq "\"") { $in_str = 0; }
+				} else {
+					if ($ch eq "\"") { $in_str = 1; }
+					elsif ($ch eq "[") { $depth++; }
+					elsif ($ch eq "]") {
+						$depth--;
+						if ($depth == 0) {
+							my $arr = substr($s, $start, $i - $start + 1);
+							$arr =~ s/[\r\n]+/ /g;
+							return $arr;
+						}
+					}
+				}
+			}
+			return "[]";
+		}
+
+		my $el  = grab_int("elapsed_s");  $el  = grab_int("seconds")  if $el  eq "";
+		my $dur = grab_int("target_s");
+		my $max = grab_int("max_temp_c"); $max = grab_int("max_temp") if $max eq "";
+		my $ts  = grab_str("finished_at");
+		$ts = grab_str("time") if $ts eq "";
+		$ts = grab_str("ts")   if $ts eq "";
+		my $loads = grab_array("loads");
+		print "$el\n$dur\n$max\n$ts\n$loads\n";
+	' "$1"
 }
 
 # 显示老化失败记录:红色横幅写原因,列表是失败那一刻各路负载的状态,下面是时间温度与出错现场
@@ -394,18 +513,19 @@ aging_render_screen() {
 
 # 发现上次老化未正常结束(看门狗复位/kernel panic/OOM/异常掉电)时,把遗留检查点转为可识别失败记录
 aging_recover_interrupted_checkpoint() {
-	local raw el dur max ts loads clock reason now_iso fin_ts
+	local el= dur= max= ts= loads= clock reason now_iso fin_ts
 	[ -s "$AGING_CHECKPOINT" ] || return 1
-	raw=$(cat "$AGING_CHECKPOINT" 2>/dev/null || true)
-	el=$(printf '%s' "$raw" | sed -nE 's/.*"elapsed_s":([0-9]+).*/\1/p')
-	dur=$(printf '%s' "$raw" | sed -nE 's/.*"target_s":([0-9]+).*/\1/p')
-	max=$(printf '%s' "$raw" | sed -nE 's/.*"max_temp_c":([0-9]+).*/\1/p')
-	ts=$(printf '%s' "$raw" | sed -nE 's/.*"finished_at":"([^"]*)".*/\1/p')
-	loads=$(printf '%s' "$raw" | sed -nE 's/.*"loads":(\[[^]]*\]).*/\1/p')
+	{
+		IFS= read -r el || true
+		IFS= read -r dur || true
+		IFS= read -r max || true
+		IFS= read -r ts || true
+		IFS= read -r loads || true
+	} < <(parse_aging_json_fields "$AGING_CHECKPOINT" 2>/dev/null || true)
 	[[ "$el" =~ ^[0-9]+$ ]] || el=0
 	[[ "$dur" =~ ^[0-9]+$ ]] || dur=$((AGING_MINUTES * 60))
 	[[ "$max" =~ ^[0-9]+$ ]] || max=0
-	[ -n "$loads" ] || loads='[]'
+	[[ "$loads" == "["*"]" ]] || loads='[]'
 	clock=$(printf '%02d:%02d' $((el / 60)) $((el % 60)))
 	now_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 	fin_ts=${ts:-$now_iso}
@@ -428,13 +548,14 @@ aging_recover_interrupted_checkpoint() {
 aging_run() {
 	local dur=$((AGING_MINUTES * 60)) t0 el=0 temp max=0 fail= pids= p sn i r clock last_cp=-1 now_iso
 	local -A load_pid=()
-	local h264=/tmp/factory-ctl-aging.h264
-	if ! mountpoint -q /userdata; then
+	local h264
+	if ! is_mounted "$USERDATA_DIR"; then
 		led fail
-		draw 41 "USERDATA NOT MOUNTED" "/userdata mount failed - send to repair"
-		echo "/userdata is not mounted" >&2
+		draw 41 "USERDATA NOT MOUNTED" "$USERDATA_DIR mount failed - send to repair"
+		echo "$USERDATA_DIR is not mounted" >&2
 		return 1
 	fi
+	h264=$(mktemp /tmp/factory-ctl-aging.XXXXXX.h264) || { echo "mktemp failed" >&2; return 1; }
 	sn=$(sn_get)
 	# 启动新老化前清理旧持久化结论、残留检查点与旧 screen,防止历史数据污染本次结果
 	rm -f "$AGING_RESULT" "$AGING_CHECKPOINT" "$AGING_FAIL.screen"
@@ -573,33 +694,434 @@ aging_run() {
 	journalctl --sync 2>/dev/null
 }
 
+# ---------- 整机组装快检(QC, 目标 ~3-5s) ----------
+
+qc_now_ms() {
+	if [ -r /proc/uptime ]; then
+		awk '{printf "%.0f\n", $1 * 1000}' /proc/uptime
+	else
+		echo $(($(date +%s) * 1000))
+	fi
+}
+
+has_global_ipv4() {
+	ip -4 -o addr show scope global 2>/dev/null | grep -q ' inet '
+}
+
+# 原子写出统一跨仓契约 /run/factory-ctl/qc.json
+qc_write_report() {
+	local b=$1 sn=$2 st=$3 el_ms=$4 items_json=$5
+	local ts
+	ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+	printf '{"schema_version":1,"board":"%s","sn":"%s","state":"%s","elapsed_ms":%d,"updated_at":"%s","items":[%s]}\n' \
+		"$(json_esc "$b")" "$(json_esc "$sn")" "$(json_esc "$st")" "$el_ms" "$ts" "$items_json" |
+		atomic_write_file "$QC_REPORT"
+}
+
+# SATA 在线 / 链路速率 / 4MB 只读采样
+qc_check_sata() {
+	local b=$1 dev= link= d s mbps
+	case "$b" in
+	rk3566-nvr)
+		echo "SKIP|no SATA on rk3566-nvr"
+		return 0
+		;;
+	rv1126b-nvr-sata)
+		for bdev in /sys/block/sd*; do
+			[ -e "$bdev" ] || continue
+			s=$(usb_speed_of "${bdev##*/}")
+			[ -n "$s" ] && [ "$s" -ge 5000 ] && { dev=${bdev##*/}; link="usb ${s}Mbps"; break; }
+		done
+		[ -n "$dev" ] || { echo "FAIL|no disk behind USB3-SATA bridge"; return 1; }
+		d=$(readlink -f "/sys/block/$dev/device")
+		while [ -n "$d" ] && [ "$d" != / ]; do
+			[ -L "$d/driver" ] && case "$(basename "$(readlink -f "$d/driver")")" in
+				uas | usb-storage) link="$link $(basename "$(readlink -f "$d/driver")")"; break ;;
+			esac
+			d=${d%/*}
+		done
+		;;
+	*)
+		for bdev in /sys/block/sd*; do
+			[ -e "$bdev" ] || continue
+			readlink -f "$bdev" | grep -q '/ata[0-9]' && { dev=${bdev##*/}; break; }
+		done
+		[ -n "$dev" ] || { echo "FAIL|no SATA disk found"; return 1; }
+		link=$(cat /sys/class/ata_link/link*/sata_spd 2>/dev/null | grep -v '<unknown>' | head -1)
+		;;
+	esac
+	mbps=$(read_mbps "/dev/$dev" 4) || { echo "FAIL|$dev 4MB read failed (link ${link:-?})"; return 1; }
+	echo "PASS|$dev link ${link:-?}, 4MB read ${mbps}MB/s"
+}
+
+# 快速校验指定网口链路速率(不跑长时 DHCP/ping)
+qc_check_nic_fast() {
+	local ifc=$1 want=$2 n=/sys/class/net/$1 i speed duplex
+	[ -d "$n" ] || { echo "FAIL|no $ifc"; return 1; }
+	for i in 1 2 3; do
+		[ "$(cat "$n/carrier" 2>/dev/null)" = 1 ] && break
+		sleep 0.5
+	done
+	[ "$(cat "$n/carrier" 2>/dev/null)" = 1 ] || { echo "FAIL|$ifc no link"; return 1; }
+	read -r speed duplex < <(nic_speed_duplex "$ifc")
+	if [ "$speed" = "$want" ] && { [ "$duplex" = full ] || [ "$duplex" = n/a ]; }; then
+		echo "PASS|$ifc ${speed}M/${duplex}"
+		return 0
+	fi
+	echo "FAIL|$ifc link ${speed}M/${duplex}, need ${want}M/full"
+	return 1
+}
+
+qc_check_eth() {
+	qc_check_nic_fast end0 1000
+}
+
+qc_check_usbeth() {
+	local b=$1 nic= n
+	if [ "$b" = rk3566-nvr ]; then
+		echo "SKIP|single-NIC board (rk3566-nvr)"
+		return 0
+	fi
+	for n in /sys/class/net/*; do
+		case "$(basename "$(readlink -f "$n/device/driver" 2>/dev/null)")" in
+		r8152 | cdc_ether) nic=${n##*/}; break ;;
+		esac
+	done
+	[ -n "$nic" ] || { echo "FAIL|no onboard USB NIC (r8152/cdc_ether)"; return 1; }
+	qc_check_nic_fast "$nic" 100
+}
+
+# 前置 USB 枚举检查(兼容 U 盘与普通 USB 外设,排除集线器、板载 USB 网卡与 RV1126B SATA 桥)
+qc_check_usb() {
+	local b=$1 bdev s udev cls spd vid pid intf drv skip_dev
+	for bdev in /sys/block/sd*; do
+		[ -e "$bdev" ] || continue
+		s=$(usb_speed_of "${bdev##*/}")
+		[ -n "$s" ] || continue
+		if [ "$b" = rv1126b-nvr-sata ]; then
+			[ "$s" = 480 ] && { echo "PASS|${bdev##*/} usb2 (${s}Mbps)"; return 0; }
+		else
+			[ "$s" -ge 480 ] && { echo "PASS|${bdev##*/} usb (${s}Mbps)"; return 0; }
+		fi
+	done
+	for udev in /sys/bus/usb/devices/*; do
+		[ -f "$udev/idVendor" ] && [ -f "$udev/idProduct" ] || continue
+		cls=$(cat "$udev/bDeviceClass" 2>/dev/null || true)
+		[ "$cls" = "09" ] && continue
+		spd=$(cat "$udev/speed" 2>/dev/null || echo 0)
+		if [ "$b" = rv1126b-nvr-sata ] && [[ "$spd" =~ ^[0-9]+$ ]] && [ "$spd" -ge 5000 ]; then
+			continue
+		fi
+		skip_dev=0
+		for intf in "$udev"/*:*; do
+			[ -L "$intf/driver" ] || continue
+			drv=$(basename "$(readlink -f "$intf/driver" 2>/dev/null)")
+			case "$drv" in
+			hub | r8152 | cdc_ether) skip_dev=1; break ;;
+			esac
+		done
+		[ "$skip_dev" = 1 ] && continue
+		vid=$(cat "$udev/idVendor" 2>/dev/null || echo "?")
+		pid=$(cat "$udev/idProduct" 2>/dev/null || echo "?")
+		echo "PASS|usb ${vid}:${pid} (${spd}Mbps)"
+		return 0
+	done
+	echo "FAIL|no front USB device enumerated"
+	return 1
+}
+
+# RTC 掉电走时保持:电池备电 RTC 存在、非 1970/2020 且 >= QC_RTC_MIN_EPOCH 并持续走时
+qc_check_rtc() {
+	local b=$1 r=/sys/class/rtc/rtc0 name want min_epoch a b_ep delta
+	if [ "$b" = rk3566-nvr ]; then
+		echo "SKIP|no battery-backed RTC on rk3566-nvr"
+		return 0
+	fi
+	[ -d "$r" ] || { echo "FAIL|no rtc0"; return 1; }
+	name=$(cut -d' ' -f1 "$r/name" 2>/dev/null || true)
+	case "$b" in
+	rv1126b-nvr-sata) want=rockchip-rtc ;;
+	*) want=hym8563 ;;
+	esac
+	case "$name" in *$want*) ;; *) echo "FAIL|rtc0 is ${name:-unknown}, expected $want"; return 1 ;; esac
+	min_epoch=${QC_RTC_MIN_EPOCH:-1767225600}
+	[[ "$min_epoch" =~ ^[0-9]+$ ]] || min_epoch=1767225600
+	a=$(cat "$r/since_epoch" 2>/dev/null || true)
+	[[ "$a" =~ ^[0-9]+$ ]] || { echo "FAIL|$name epoch unreadable"; return 1; }
+	if [ "$a" -lt "$min_epoch" ]; then
+		echo "FAIL|$name lost time (epoch=$a < $min_epoch, check battery)"
+		return 1
+	fi
+	sleep 1
+	b_ep=$(cat "$r/since_epoch" 2>/dev/null || true)
+	[[ "$b_ep" =~ ^[0-9]+$ ]] || { echo "FAIL|$name second read failed"; return 1; }
+	delta=$((b_ep - a))
+	if [ "$delta" -lt 1 ] || [ "$delta" -gt 3 ]; then
+		echo "FAIL|$name not ticking (delta=${delta}s in 1s)"
+		return 1
+	fi
+	echo "PASS|$name $(date -u -d "@$b_ep" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "epoch=$b_ep") ticking"
+}
+
+qc_check_thermal() {
+	local temp
+	temp=$(max_temp_c) || { echo "FAIL|thermal sensor unreadable"; return 1; }
+	if [ "$temp" -ge "$THERMAL_MAX_C" ]; then
+		echo "FAIL|SoC temp ${temp}C >= ${THERMAL_MAX_C}C"
+		return 1
+	fi
+	echo "PASS|SoC ${temp}C (< ${THERMAL_MAX_C}C)"
+}
+
+qc_check_cert() {
+	local sn=$1
+	if [ "${FACTORY_CERT_REQUIRED:-1}" != 1 ]; then
+		echo "SKIP|FACTORY_CERT_REQUIRED=0"
+		return 0
+	fi
+	if cmd_cert_verify "$sn" >/dev/null 2>&1; then
+		echo "PASS|cert & OP-TEE key verified"
+		return 0
+	fi
+	echo "FAIL|cert-verify failed for SN=${sn:-<empty>}"
+	return 1
+}
+
+# 显式开启 FACTORY_AUTO_FINISH=1 时的脱机自动收尾流:
+# 必须先拿到全局 IPv4 再起算 20s 倒计时,期间发现 $PC_ATTACHED 立刻转交 PC,
+# 进 cmd_finish 持有 finish.lock 后再二次复查 $PC_ATTACHED 防竞态。
+wait_ip_and_auto_finish() {
+	local ag_brief=${1:-} wait_ip wait_sec i pc_seen=0 rc
+	led finish_wait
+	if [ -e "$PC_ATTACHED" ]; then
+		draw 42 "QC PASS (PC)   SN=$(sn_get)" \
+			"PC connected - waiting for PC tool to trigger finish${ag_brief:+   $ag_brief}"
+		return 0
+	fi
+	wait_ip=${ETH_DHCP_WAIT_SEC:-60}
+	[[ "$wait_ip" =~ ^[0-9]+$ ]] || wait_ip=60
+	if ! has_global_ipv4; then
+		draw 42 "QC PASS   SN=$(sn_get)" \
+			"waiting for IPv4 before auto-finish countdown${ag_brief:+   $ag_brief}"
+		for i in $(seq 1 "$wait_ip"); do
+			[ -e "$PC_ATTACHED" ] && { pc_seen=1; break; }
+			has_global_ipv4 && break
+			sleep 1
+		done
+	fi
+	if [ "$pc_seen" = 1 ] || [ -e "$PC_ATTACHED" ]; then
+		draw 42 "QC PASS (PC)   SN=$(sn_get)" \
+			"PC connected - waiting for PC tool to trigger finish${ag_brief:+   $ag_brief}"
+		return 0
+	fi
+	wait_sec=${FACTORY_AUTO_FINISH_WAIT_SEC:-20}
+	[[ "$wait_sec" =~ ^[0-9]+$ ]] || wait_sec=20
+	draw 42 "QC PASS   SN=$(sn_get)" \
+		"auto-finish in ${wait_sec}s unless PC connects${ag_brief:+   $ag_brief}"
+	for i in $(seq 1 "$wait_sec"); do
+		if [ -e "$PC_ATTACHED" ]; then
+			pc_seen=1
+			break
+		fi
+		sleep 1
+	done
+	if [ "$pc_seen" = 1 ] || [ -e "$PC_ATTACHED" ]; then
+		draw 42 "QC PASS (PC)   SN=$(sn_get)" \
+			"PC connected - waiting for PC tool to trigger finish${ag_brief:+   $ag_brief}"
+		return 0
+	fi
+	led busy
+	draw 42 "FINISHING   SN=$(sn_get)" \
+		"factory flow complete - rebooting into normal mode${ag_brief:+   $ag_brief}"
+	FACTORY_FINISH_CHECK_PC_ATTACHED=1 cmd_finish --reboot 2>"$FACTORY_RUN/finish.err"
+	rc=$?
+	if [ "$rc" = 10 ] || [ -e "$PC_ATTACHED" ]; then
+		led finish_wait
+		draw 42 "QC PASS (PC)   SN=$(sn_get)" \
+			"PC connected - waiting for PC tool to trigger finish${ag_brief:+   $ag_brief}"
+		return 0
+	fi
+	if [ "$rc" != 0 ]; then
+		cat "$FACTORY_RUN/finish.err" >&2
+		led fail
+		draw 41 "FINISH FAILED   SN=$(sn_get)" \
+			"$(head -1 "$FACTORY_RUN/finish.err" | tr -cd '[:print:]' | cut -c1-80) - send to repair"
+		return "$rc"
+	fi
+	return 0
+}
+
+# 整机组装快检(仅允许在 aging-pass 执行):逐项原子写 /run/factory-ctl/qc.json,全过后写 .factory-ctl-qc-pass
+cmd_qc() {
+	local do_finish=1 a
+	for a in "$@"; do
+		case "$a" in
+		--no-finish) do_finish=0 ;;
+		*) usage ;;
+		esac
+	done
+	mkdir -p "$FACTORY_RUN" || return 1
+	local qc_rc=0
+	(
+		flock -n 9 || { echo "qc already in progress" >&2; exit 1; }
+		local b sn st t0_ms now_ms el_ms fails=0 fail_list=
+		local -a names=(sata eth usbeth usb rtc thermal cert)
+		local -A st_map=() dt_map=()
+		local nm res tag detail items_json i
+
+		st=$(stage_get)
+		if [ "$st" != aging-pass ]; then
+			echo "stage is ${st:-<empty>}, qc requires aging-pass" >&2
+			exit 1
+		fi
+		b=$(board)
+		sn=$(sn_get)
+		t0_ms=$(qc_now_ms)
+
+		build_qc_items_json() {
+			local out= n
+			for n in "${names[@]}"; do
+				out="$out${out:+,}{\"name\":\"$(json_esc "$n")\",\"status\":\"$(json_esc "${st_map[$n]}")\",\"detail\":\"$(json_esc "${dt_map[$n]}")\"}"
+			done
+			printf '%s' "$out"
+		}
+
+		for nm in "${names[@]}"; do
+			st_map[$nm]=pending
+			dt_map[$nm]=""
+		done
+		: > "$SCREEN"
+		led busy
+		qc_write_report "$b" "$sn" running 0 "$(build_qc_items_json)" || exit 1
+		draw 44 "QC RUNNING   SN=${sn:-<empty>}" "checking sata / nic / usb / rtc / thermal / cert ..."
+
+		for nm in "${names[@]}"; do
+			case "$nm" in
+			sata) res=$(qc_check_sata "$b") ;;
+			eth) res=$(qc_check_eth) ;;
+			usbeth) res=$(qc_check_usbeth "$b") ;;
+			usb) res=$(qc_check_usb "$b") ;;
+			rtc) res=$(qc_check_rtc "$b") ;;
+			thermal) res=$(qc_check_thermal) ;;
+			cert) res=$(qc_check_cert "$sn") ;;
+			esac
+			tag=${res%%|*}
+			detail=${res#*|}
+			case "$tag" in
+			PASS)
+				st_map[$nm]=pass
+				dt_map[$nm]=$detail
+				printf '%s|OK||%s\n' "$nm" "$(printf '%s' "$detail" | tr -d '|')" >> "$SCREEN"
+				;;
+			SKIP)
+				st_map[$nm]=skip
+				dt_map[$nm]=$detail
+				printf '%s|SKIP||%s\n' "$nm" "$(printf '%s' "$detail" | tr -d '|')" >> "$SCREEN"
+				;;
+			*)
+				st_map[$nm]=fail
+				dt_map[$nm]=$detail
+				fails=$((fails + 1))
+				fail_list="$fail_list${fail_list:+, }$nm($detail)"
+				printf '%s|FAIL||%s\n' "$nm" "$(printf '%s' "$detail" | tr -d '|')" >> "$SCREEN"
+				;;
+			esac
+			now_ms=$(qc_now_ms)
+			el_ms=$((now_ms - t0_ms))
+			[ "$el_ms" -lt 0 ] && el_ms=0
+			qc_write_report "$b" "$sn" running "$el_ms" "$(build_qc_items_json)" || true
+		done
+
+		now_ms=$(qc_now_ms)
+		el_ms=$((now_ms - t0_ms))
+		[ "$el_ms" -lt 0 ] && el_ms=0
+		items_json=$(build_qc_items_json)
+
+		if [ "$fails" -eq 0 ]; then
+			if ! is_mounted "$USERDATA_DIR"; then
+				fails=1
+				fail_list="$USERDATA_DIR not mounted"
+			elif ! printf '{"status":"PASS","sn":"%s","ts":"%s"}\n' \
+				"$(json_esc "$sn")" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" | atomic_write_file "$QC_PASS"; then
+				fails=1
+				fail_list="failed to persist $QC_PASS"
+			fi
+		fi
+
+		if [ "$fails" -gt 0 ]; then
+			rm -f "$QC_PASS"
+			qc_write_report "$b" "$sn" fail "$el_ms" "$items_json" || true
+			if is_mounted "$USERDATA_DIR"; then
+				printf 'QC FAIL (%s): %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$fail_list" |
+					atomic_write_file "$QC_FAIL" || true
+			fi
+			led fail
+			draw 41 "QC FAILED   SN=${sn:-<empty>}" "$fail_list"
+			echo "qc FAIL (${el_ms}ms): $fail_list" >&2
+			exit 1
+		fi
+
+		rm -f "$QC_FAIL"
+		qc_write_report "$b" "$sn" pass "$el_ms" "$items_json" || exit 1
+		led finish_wait
+		draw 42 "QC PASS   SN=${sn:-<empty>}" "ready for PC finish (${el_ms}ms)"
+		echo "qc PASS (${el_ms}ms)"
+		exit 0
+	) 9>"$FACTORY_RUN/qc.lock"
+	qc_rc=$?
+	[ "$qc_rc" -eq 0 ] || return "$qc_rc"
+
+	# 检测到 --no-finish、$PC_ATTACHED 存在或默认 FACTORY_AUTO_FINISH=0 时绝不自动调 cmd_finish
+	if [ "$do_finish" = 0 ] || [ -e "$PC_ATTACHED" ] || [ "${FACTORY_AUTO_FINISH:-0}" != 1 ]; then
+		return 0
+	fi
+	wait_ip_and_auto_finish ""
+}
+
 # ---------- 命令 ----------
 
-agent_start() {
-	local pid
-	[ -x "$AGENT_BIN" ] || return 0
-	if [ -f "$AGENT_PID" ]; then
-		pid=$(cat "$AGENT_PID" 2>/dev/null || true)
-		[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && return 0
-	fi
-	"$AGENT_BIN" >>"$FACTORY_RUN/agent.log" 2>&1 &
-	echo $! > "$AGENT_PID"
+is_ancestor_pid() {
+	local target=$1 cur=$$ depth=0 next
+	[[ "$target" =~ ^[1-9][0-9]*$ ]] || return 1
+	while [ "$depth" -lt 16 ] && [ -n "$cur" ] && [ "$cur" -gt 1 ]; do
+		[ "$cur" = "$target" ] && return 0
+		if [ "$cur" = "$$" ]; then
+			next=$PPID
+		else
+			next=$(awk '{sub(/^.*\) /, ""); print $2}' "/proc/$cur/stat" 2>/dev/null || true)
+		fi
+		[ -n "$next" ] && [ "$next" != "$cur" ] || break
+		cur=$next
+		depth=$((depth + 1))
+	done
+	return 1
 }
 
 agent_stop() {
-	local pid
-	[ -f "$AGENT_PID" ] || return 0
-	pid=$(cat "$AGENT_PID" 2>/dev/null || true)
-	rm -f "$AGENT_PID"
-	# 若 finish 正由 factory-agent 自身发起(PPID==agent),留给 agent 刷完 HTTP 200 回执后自行退出
-	[ -n "$pid" ] && [ "$pid" != "$$" ] && [ "$pid" != "${PPID:-}" ] || return 0
-	kill "$pid" 2>/dev/null || true
+	local svc_pid= pid=
+	if command -v systemctl >/dev/null 2>&1; then
+		svc_pid=$(systemctl show -p MainPID --value factory-agent.service 2>/dev/null || true)
+		if [[ "$svc_pid" =~ ^[1-9][0-9]*$ ]]; then
+			# 若 finish 正由 factory-agent.service 触发,留给 agent 刷完 HTTP 200 回执后自行退出
+			if ! is_ancestor_pid "$svc_pid"; then
+				systemctl stop factory-agent.service 2>/dev/null || true
+			fi
+		fi
+	fi
+	if [ -f "$AGENT_PID" ]; then
+		pid=$(cat "$AGENT_PID" 2>/dev/null || true)
+		rm -f "$AGENT_PID"
+		if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && ! is_ancestor_pid "$pid"; then
+			kill "$pid" 2>/dev/null || true
+		fi
+	fi
+	return 0
 }
 
 cmd_boot() {
 	local st mode i
-	mkdir -p $FACTORY_RUN
-	rm -f $ACTIVE
+	mkdir -p "$FACTORY_RUN"
+	rm -f "$ACTIVE"
 	# vendor 区没就绪时阶段与 SN 都读成空,会把老化板误判成新板重跑单板测试;等一会儿,仍没有就报错
 	for i in $(seq 100); do vendor_ready && break; sleep 0.1; done
 	st=$(stage_get)
@@ -617,10 +1139,21 @@ cmd_boot() {
 		*) mode=unknown ;; # 不认识的标记一律不放行到正常启动
 		esac
 	fi
-	echo "$mode" > $FACTORY_RUN/mode
+	echo "$mode" > "$FACTORY_RUN/mode"
 	if [ "$mode" != normal ]; then
-		touch $ACTIVE
-		agent_start
+		touch "$ACTIVE"
+		# 非正常态早期立即接管 work-led(打破 DTS 默认 default-on 假常亮),
+		# 异常状态或 /userdata 未挂载立即切 fail 慢闪,正常产测切 busy 快闪待 factory-ctl.service 接续
+		case "$mode" in
+		novendor | unknown) led fail ;;
+		*)
+			if ! is_mounted "$USERDATA_DIR" || ! is_mounted "$VCACHE_DIR"; then
+				led fail
+			else
+				led busy
+			fi
+			;;
+		esac
 	else
 		# 正常出货开机早期即切 heartbeat，打破 DTS 默认 default-on 假象，待 led-watch.service 确认就绪后再常亮
 		[ -d "$LED" ] && echo heartbeat > "$LED/trigger" 2>/dev/null || true
@@ -630,20 +1163,19 @@ cmd_boot() {
 
 cmd_auto() {
 	local n
-	in_factory && agent_start
 	TERM=linux setterm --blank 0 --powerdown 0 --cursor off > $TTY 2>/dev/null
 	# 上一行向 tty1 输出,fbcon 随之接管,接管之后才能切画面
 	fb_show
-	case "$(cat $FACTORY_RUN/mode 2>/dev/null)" in
+	case "$(cat "$FACTORY_RUN/mode" 2>/dev/null)" in
 	pcba)
 		n=$(items_for "$(board)" | wc -w)
 		run_items && scan_provision "PASS  $n/$n   board=$(board)"
 		;;
 	aging)
-		if ! mountpoint -q /userdata; then
+		if ! is_mounted "$USERDATA_DIR"; then
 			led fail
-			draw 41 "USERDATA NOT MOUNTED" "/userdata mount failed - send to repair"
-		elif [ -f $AGING_FAIL ]; then
+			draw 41 "USERDATA NOT MOUNTED" "$USERDATA_DIR mount failed - send to repair"
+		elif [ -f "$AGING_FAIL" ]; then
 			aging_fail_show
 		elif aging_recover_interrupted_checkpoint; then
 			aging_fail_show
@@ -652,50 +1184,31 @@ cmd_auto() {
 		fi
 		;;
 	finish)
-		# 组装后上电终检:默认 FACTORY_AUTO_FINISH=1 时先 0.5s 匀闪等待 FACTORY_AUTO_FINISH_WAIT_SEC(默认 20s);
-		# 期间只要 PC 产测工装接入(创建 $PC_ATTACHED)即取消自动倒计时、交由 PC 点「出货收尾」记台账;
-		# 若无人连 PC(例如漏检直发客户),超时自动完成证书复验/清场并重启进正式模式。
+		# 组装后上电终检:先执行整机快检 cmd_qc --no-finish;
+		# 默认 FACTORY_AUTO_FINISH=0 由 PC 产测工装统一核对 qc.json 并点「出货收尾」登记出货台账;
+		# 若显式开启 FACTORY_AUTO_FINISH=1,在过 qc 且拿到 IPv4 后等待 20s 无 PC 接入再自动收尾。
 		: > "$SCREEN"
-		local ag_brief="" ag_raw ag_el ag_max wait_sec i pc_seen=0
+		local ag_brief="" ag_el= ag_dur= ag_max= ag_ts= ag_loads=
 		if [ -s "$AGING_RESULT" ]; then
-			ag_raw=$(cat "$AGING_RESULT" 2>/dev/null || true)
-			ag_el=$(printf '%s' "$ag_raw" | sed -nE 's/.*"elapsed_s":([0-9]+).*/\1/p')
-			[ -n "$ag_el" ] || ag_el=$(printf '%s' "$ag_raw" | sed -nE 's/.*"seconds":([0-9]+).*/\1/p')
-			ag_max=$(printf '%s' "$ag_raw" | sed -nE 's/.*"max_temp_c":([0-9]+).*/\1/p')
-			[ -n "$ag_max" ] || ag_max=$(printf '%s' "$ag_raw" | sed -nE 's/.*"max_temp":([0-9]+).*/\1/p')
-			[ -n "$ag_el" ] && ag_brief="$((ag_el / 60))min"
-			[ -n "$ag_max" ] && ag_brief="${ag_brief:+$ag_brief }max ${ag_max}C"
+			{
+				IFS= read -r ag_el || true
+				IFS= read -r ag_dur || true
+				IFS= read -r ag_max || true
+				IFS= read -r ag_ts || true
+				IFS= read -r ag_loads || true
+			} < <(parse_aging_json_fields "$AGING_RESULT" 2>/dev/null || true)
+			[[ "$ag_el" =~ ^[0-9]+$ ]] && ag_brief="$((ag_el / 60))min"
+			[[ "$ag_max" =~ ^[0-9]+$ ]] && ag_brief="${ag_brief:+$ag_brief }max ${ag_max}C"
 		fi
-		led finish_wait
-		if [ "${FACTORY_AUTO_FINISH:-1}" = 1 ]; then
-			wait_sec=${FACTORY_AUTO_FINISH_WAIT_SEC:-20}
-			[[ "$wait_sec" =~ ^[0-9]+$ ]] || wait_sec=20
-			draw 42 "AGING PASS   SN=$(sn_get)" \
-				"auto-finish in ${wait_sec}s unless PC connects${ag_brief:+   $ag_brief}"
-			for i in $(seq 1 "$wait_sec"); do
-				if [ -e "$PC_ATTACHED" ]; then
-					pc_seen=1
-					break
-				fi
-				sleep 1
-			done
-			if [ "$pc_seen" = 1 ]; then
-				draw 42 "AGING PASS (PC)   SN=$(sn_get)" \
-					"PC connected - waiting for PC tool to trigger finish${ag_brief:+   $ag_brief}"
-			else
-				# 0.1s 快闪提示正在做证书复验与清场、勿断电
-				led busy
-				draw 42 "FINISHING   SN=$(sn_get)" \
-					"factory flow complete - rebooting into normal mode${ag_brief:+   $ag_brief}"
-				if ! cmd_finish --reboot 2>"$FACTORY_RUN/finish.err"; then
-					cat "$FACTORY_RUN/finish.err" >&2
-					led fail
-					draw 41 "FINISH FAILED   SN=$(sn_get)" \
-						"$(head -1 "$FACTORY_RUN/finish.err" | tr -cd '[:print:]' | cut -c1-80) - send to repair"
-				fi
-			fi
+		if ! cmd_qc --no-finish; then
+			led fail
+			draw 41 "QC FAILED   SN=$(sn_get)" \
+				"fix issue and click re-run QC on PC${ag_brief:+   $ag_brief}"
+		elif [ "${FACTORY_AUTO_FINISH:-0}" = 1 ]; then
+			wait_ip_and_auto_finish "$ag_brief"
 		else
-			draw 42 "AGING PASS   SN=$(sn_get)" \
+			led finish_wait
+			draw 42 "QC PASS   SN=$(sn_get)" \
 				"waiting for PC tool to trigger finish${ag_brief:+   $ag_brief}"
 		fi
 		;;
@@ -713,9 +1226,9 @@ cmd_auto() {
 
 # ---------- PKI 产线发证与出厂校验(对齐 security-pki-v3.md §1.3.1) ----------
 
-NVR_WORK_DIR=/userdata/nvr
+NVR_WORK_DIR=${NVR_WORK_DIR:-$USERDATA_DIR/nvr}
 ROOT_CA_CHAIN=/etc/ssl/local/root-ca.pem
-FACTORY_TOKEN_FILE=/userdata/.factory-ctl-token
+FACTORY_TOKEN_FILE=$USERDATA_DIR/.factory-ctl-token
 
 nvr_edge_bin() {
 	if [ -x /userdata/nvr/bin/nvr-edge ]; then
@@ -929,15 +1442,49 @@ cmd_provision() {
 }
 
 cmd_finish() {
-	local action=${1:-}
-	mkdir -p "$FACTORY_RUN"
+	local action="--poweroff" rc=0
+	if [ $# -gt 1 ]; then
+		echo "usage: factory-ctl finish [--poweroff|--reboot|--no-poweroff]" >&2
+		return 2
+	fi
+	if [ $# -eq 1 ]; then
+		case "$1" in
+		--poweroff | --reboot | --no-poweroff) action=$1 ;;
+		*)
+			echo "invalid finish option: $1 (expected --poweroff|--reboot|--no-poweroff)" >&2
+			return 2
+			;;
+		esac
+	fi
+	mkdir -p "$FACTORY_RUN" || return 1
 	(
 		flock -n 9 || { echo "finish already in progress" >&2; exit 1; }
-		local st sn f
-		mountpoint -q /userdata || { echo "/userdata is not mounted" >&2; exit 1; }
+		local st sn f rem
+		# 自动收尾持锁后二次复查 $PC_ATTACHED,避免倒计时结束瞬间与 PC 放行发生竞态
+		if [ "${FACTORY_FINISH_CHECK_PC_ATTACHED:-0}" = 1 ] && [ -e "$PC_ATTACHED" ]; then
+			echo "PC attached ($PC_ATTACHED) after acquiring finish.lock; aborting auto-finish" >&2
+			exit 10
+		fi
+		is_mounted "$USERDATA_DIR" || { echo "$USERDATA_DIR is not mounted" >&2; exit 1; }
+		is_mounted "$VCACHE_DIR" || { echo "$VCACHE_DIR is not mounted" >&2; exit 1; }
 		st=$(stage_get)
 		[ "$st" = aging-pass ] || { echo "stage is ${st:-<empty>}, finish requires aging-pass" >&2; exit 1; }
 		sn=$(sn_get)
+		# 强制整机快检门禁:校验无 .factory-ctl-qc-fail 且存在与当前 SN 匹配的 .factory-ctl-qc-pass
+		if [ "${FACTORY_QC_REQUIRED:-1}" = 1 ]; then
+			if [ -e "$QC_FAIL" ]; then
+				echo "QC failed ($QC_FAIL exists); refusing to finish" >&2
+				exit 1
+			fi
+			if [ ! -s "$QC_PASS" ]; then
+				echo "missing QC pass evidence ($QC_PASS); refusing to finish" >&2
+				exit 1
+			fi
+			if [ -z "$sn" ] || ! grep -Fq '"status":"PASS"' "$QC_PASS" || ! grep -Fq "\"sn\":\"$(json_esc "$sn")\"" "$QC_PASS"; then
+				echo "QC pass evidence SN/status mismatch (expected SN=${sn:-<empty>}); refusing to finish" >&2
+				exit 1
+			fi
+		fi
 		# 强制证书门禁(security-pki-v3.md §1.3.1):清理前先核验当前槽证书、OP-TEE 私钥、CA 链与 SN 一致
 		if [ "${FACTORY_CERT_REQUIRED:-1}" = 1 ]; then
 			if ! cmd_cert_verify "$sn" >/dev/null; then
@@ -948,16 +1495,23 @@ cmd_finish() {
 		# 1-3. 全面清理产测临时目录/文件、令牌与返修测试残留业务脏数据
 		# 红线:严禁删除 /userdata/nvr/certs/、/userdata/nvr/secrets/pki/、/root/.ssh/authorized_keys 与 OP-TEE 安全存储
 		rm -rf /tmp/factory-* || { echo "failed to remove /tmp/factory-*" >&2; exit 1; }
-		rm -f /userdata/.factory-ctl-* /etc/nvr/factory-token /root/.bash_history /root/.ash_history ||
+		rm -f "$USERDATA_DIR"/.factory-ctl-* /etc/nvr/factory-token /root/.bash_history /root/.ash_history ||
 			{ echo "failed to remove factory temp files" >&2; exit 1; }
-		for f in /userdata/.factory-ctl-* "$FACTORY_TOKEN_FILE" /etc/nvr/factory-token; do
+		for f in "$USERDATA_DIR"/.factory-ctl-* "$FACTORY_TOKEN_FILE" /etc/nvr/factory-token; do
 			[ ! -e "$f" ] || { echo "factory residual still exists after cleanup: $f" >&2; exit 1; }
 		done
-		rm -rf /userdata/nvr/config/nvr.db* /userdata/nvr/config/config-snapshot.json \
-			/userdata/nvr/cache/* /userdata/nvr/logs/* ||
+		rm -rf "$NVR_WORK_DIR"/config/nvr.db* "$NVR_WORK_DIR"/config/config-snapshot.json \
+			"$NVR_WORK_DIR"/cache/* "$NVR_WORK_DIR"/logs/* ||
 			{ echo "failed to clean test/repair business data" >&2; exit 1; }
-		if mountpoint -q /vcache; then
-			rm -rf /vcache/recordings/* || { echo "failed to clean /vcache/recordings/*" >&2; exit 1; }
+		rm -f "$VCACHE_DIR"/.factory-ctl-* || { echo "failed to clean $VCACHE_DIR/.factory-ctl-*" >&2; exit 1; }
+		for f in "$VCACHE_DIR"/.factory-ctl-*; do
+			[ ! -e "$f" ] || { echo "vcache factory residual still exists: $f" >&2; exit 1; }
+		done
+		if [ -d "$VCACHE_DIR/recordings" ]; then
+			find "$VCACHE_DIR/recordings" -mindepth 1 -delete ||
+				{ echo "failed to clean $VCACHE_DIR/recordings" >&2; exit 1; }
+			rem=$(find "$VCACHE_DIR/recordings" -mindepth 1 -maxdepth 1 2>/dev/null | head -1)
+			[ -z "$rem" ] || { echo "vcache recordings cleanup verification failed: $rem still exists" >&2; exit 1; }
 		fi
 		# 4. 清理日志、machine-id 与 SSH 主机密钥(保留 /root/.ssh/authorized_keys 运维公钥不动)
 		journalctl --rotate >/dev/null 2>&1 || echo "warn: journalctl --rotate failed" >&2
@@ -987,7 +1541,9 @@ cmd_finish() {
 		rm -f "$ACTIVE"
 		echo "finished, stage -> shipped"
 		journalctl --sync 2>/dev/null
-	) 9>"$FACTORY_RUN/finish.lock" || return 1
+	) 9>"$FACTORY_RUN/finish.lock"
+	rc=$?
+	[ "$rc" -eq 0 ] || return "$rc"
 	case "$action" in
 	--no-poweroff) ;;
 	--reboot)
@@ -997,7 +1553,9 @@ cmd_finish() {
 		fi
 		systemctl reboot
 		;;
-	*) systemctl poweroff ;;
+	--poweroff)
+		systemctl poweroff
+		;;
 	esac
 }
 
@@ -1016,23 +1574,26 @@ cmd_stage() {
 	[ "$1" = set ] && [ $# = 2 ] || usage
 	case "$2" in pcba | pcba-pass | aging-pass | shipped) ;; *) echo "invalid stage: $2" >&2; return 2 ;; esac
 	stage_set "$2" || return 1
-	# 维修后重新老化:改阶段即清掉上次的老化失败记录、历史结论与检查点,否则下次开机仍显示旧状态
-	rm -f "$AGING_FAIL" "$AGING_FAIL.screen" "$AGING_RESULT" "$AGING_CHECKPOINT"
+	# 维修后重新老化/快检:改阶段即清掉上次的老化与快检残留记录,否则下次开机仍显示旧状态
+	rm -f "$AGING_FAIL" "$AGING_FAIL.screen" "$AGING_RESULT" "$AGING_CHECKPOINT" "$QC_FAIL" "$QC_PASS"
 	sync
 	echo "stage -> $2 (takes effect after reboot)"
 }
 
-case "${1:-}" in
-boot) cmd_boot ;;
-auto) cmd_auto ;;
-test) shift; run_items "$@" ;;
-result) cat "$RESULTS" "$SUMMARY" 2>/dev/null ;;
-provision) shift; cmd_provision "$@" ;;
-csr) shift; cmd_csr "$@" ;;
-cert-install) shift; cmd_cert_install "$@" ;;
-cert-verify) shift; cmd_cert_verify "$@" ;;
-cert-sign) shift; cmd_cert_sign "$@" ;;
-finish) shift; cmd_finish "$@" ;;
-stage) shift; cmd_stage "$@" ;;
-*) usage ;;
-esac
+if [ "${FACTORY_CTL_SOURCE_ONLY:-0}" != 1 ]; then
+	case "${1:-}" in
+	boot) cmd_boot ;;
+	auto) cmd_auto ;;
+	test) shift; run_items "$@" ;;
+	result) cat "$RESULTS" "$SUMMARY" 2>/dev/null ;;
+	provision) shift; cmd_provision "$@" ;;
+	csr) shift; cmd_csr "$@" ;;
+	cert-install) shift; cmd_cert_install "$@" ;;
+	cert-verify) shift; cmd_cert_verify "$@" ;;
+	cert-sign) shift; cmd_cert_sign "$@" ;;
+	qc) shift; cmd_qc "$@" ;;
+	finish) shift; cmd_finish "$@" ;;
+	stage) shift; cmd_stage "$@" ;;
+	*) usage ;;
+	esac
+fi

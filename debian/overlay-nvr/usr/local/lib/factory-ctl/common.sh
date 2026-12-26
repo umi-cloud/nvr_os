@@ -1,8 +1,9 @@
 # factory-ctl 公共函数,由主程序与各测试项 source。
 # 测试项约定:stdout 只输出一行结论(测量值或失败原因,英文),过程细节写 stderr;退出码 0 = 通过。
 
-FACTORY_LIB=/usr/local/lib/factory-ctl
-FACTORY_RUN=/run/factory-ctl
+FACTORY_LIB=${FACTORY_LIB:-/usr/local/lib/factory-ctl}
+FACTORY_RUN=${FACTORY_RUN:-/run/factory-ctl}
+FACTORY_CONF_DIR=${FACTORY_CONF_DIR:-/etc/nvr}
 NPU_BIN=$FACTORY_LIB/npu-check
 NPU_MODEL=$FACTORY_LIB/npu-check.rknn
 # 阶段标记存厂商区自定义 ID 0x20,与 SN(VENDOR_SN_ID)/MAC(VENDOR_LAN_MAC_ID)并列,
@@ -11,6 +12,7 @@ STAGE_ID=VENDOR_CUSTOM_ID_20
 
 # 板型:rk3566-nvr-sata / rk3566-nvr-sata-xml / rk3566-nvr / rv1126b-nvr-sata / 空(未知)
 board() {
+	[ -r /proc/device-tree/compatible ] || return 0
 	case "$(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null)" in
 	*rockchip,rk3566-nvr-ddr3-sata-v1.0*) echo rk3566-nvr-sata ;;
 	*rockchip,rk3566-nvr-ddr3-sata-xml-v1.0*) echo rk3566-nvr-sata-xml ;;
@@ -19,9 +21,9 @@ board() {
 	esac
 }
 
-. /etc/nvr/factory.conf
+. "$FACTORY_CONF_DIR/factory.conf"
 # 板型差异(内存容量、无 HDMI/TF 等)放 factory-<板型>.conf,叠加在通用阈值之上
-[ -f "/etc/nvr/factory-$(board).conf" ] && . "/etc/nvr/factory-$(board).conf"
+[ -f "$FACTORY_CONF_DIR/factory-$(board).conf" ] && . "$FACTORY_CONF_DIR/factory-$(board).conf"
 # 调试用覆盖,在 /run 下,重启即失效,不会带进出厂状态
 [ -f "$FACTORY_RUN/factory.conf" ] && . "$FACTORY_RUN/factory.conf"
 
@@ -101,6 +103,36 @@ max_temp_c() {
 	echo $((max / 1000))
 }
 
+# 读取指定网卡链路速率(Mbps)与双工模式,输出 "<speed> <duplex>"。
+# RV1126B stmmac 读 sysfs speed 返回 EINVAL/-1 时,依次回退 ethtool 与 dmesg 最新链路日志
+nic_speed_duplex() {
+	local ifc=$1 n=/sys/class/net/$1 speed duplex eo gbps l
+	speed=$(cat "$n/speed" 2>/dev/null || true)
+	duplex=$(cat "$n/duplex" 2>/dev/null || true)
+	if ! [[ "$speed" =~ ^[1-9][0-9]*$ ]]; then
+		if command -v ethtool >/dev/null 2>&1; then
+			eo=$(ethtool "$ifc" 2>/dev/null || true)
+			speed=$(printf '%s\n' "$eo" | sed -nE 's/^[[:space:]]*Speed:[[:space:]]*([0-9]+)Mb\/s.*/\1/Ip' | head -1)
+			if [ -z "$speed" ]; then
+				gbps=$(printf '%s\n' "$eo" | sed -nE 's/^[[:space:]]*Speed:[[:space:]]*([0-9]+)Gb\/s.*/\1/Ip' | head -1)
+				[ -n "$gbps" ] && speed=$((gbps * 1000))
+			fi
+			if [ -z "$duplex" ] || [ "$duplex" = unknown ]; then
+				duplex=$(printf '%s\n' "$eo" | sed -nE 's/^[[:space:]]*Duplex:[[:space:]]*([A-Za-z]+).*/\1/Ip' | head -1 | tr 'A-Z' 'a-z')
+			fi
+		fi
+	fi
+	if ! [[ "$speed" =~ ^[1-9][0-9]*$ ]]; then
+		l=$(dmesg 2>/dev/null | grep -o "$ifc: Link is Up - [0-9]*[MG]bps/[A-Za-z]*" | tail -1 || true)
+		case "$l" in *" - 1Gbps/"*) speed=1000 ;; *" - 100Mbps/"*) speed=100 ;; *" - 10Mbps/"*) speed=10 ;; esac
+		case "$l" in */Full) duplex=full ;; */Half) duplex=half ;; esac
+	fi
+	# CDC-ECM(cdc_ether,xml 板的 SR9900)协议只上报速率不上报双工,sysfs 恒为 half,不能据此判。
+	# 2026-11-09 实测 SR9900 双向同时收发 8.9+8.1MB/s,超过百兆半双工上限,实为全双工
+	[ "$(basename "$(readlink -f "$n/device/driver" 2>/dev/null)")" = cdc_ether ] && duplex=n/a
+	printf '%s %s\n' "${speed:-0}" "${duplex:-unknown}"
+}
+
 # 网口检查:有 link、协商到 $2 Mbps 全双工、DHCP 拿到地址、对网关(或 ETH_PING_TARGET)ping 零丢包。
 # ping 最多测 ETH_PING_TRIES 轮,有一轮零丢包即通过:几十块板同时测时网关会限速丢 ICMP,
 # 一轮偶发丢包不该判坏板;网口真有问题时每轮都丢,照样拦下。不放宽单轮丢包率,理由同上。
@@ -113,16 +145,7 @@ nic_check() {
 		sleep 1
 	done
 	[ "$(cat "$n/carrier" 2>/dev/null)" = 1 ] || { echo "$ifc no link"; return 1; }
-	speed=$(cat "$n/speed" 2>/dev/null); duplex=$(cat "$n/duplex" 2>/dev/null)
-	if [ -z "$speed" ] || [ "$speed" = -1 ]; then
-		# rv1126b 的 stmmac 读 sysfs speed 返回 EINVAL(2026-10-30 上板),退回取内核最后一条链路消息
-		local l; l=$(dmesg | grep -o "$ifc: Link is Up - [0-9]*[MG]bps/[A-Za-z]*" | tail -1)
-		case "$l" in *" - 1Gbps/"*) speed=1000 ;; *" - 100Mbps/"*) speed=100 ;; *" - 10Mbps/"*) speed=10 ;; esac
-		case "$l" in */Full) duplex=full ;; */Half) duplex=half ;; esac
-	fi
-	# CDC-ECM(cdc_ether,xml 板的 SR9900)协议只上报速率不上报双工,sysfs 恒为 half,不能据此判。
-	# 2026-11-09 实测 SR9900 双向同时收发 8.9+8.1MB/s,超过百兆半双工上限,实为全双工
-	[ "$(basename "$(readlink -f "$n/device/driver" 2>/dev/null)")" = cdc_ether ] && duplex=n/a
+	read -r speed duplex < <(nic_speed_duplex "$ifc")
 	[ "$speed" = "$want" ] && { [ "$duplex" = full ] || [ "$duplex" = n/a ]; } ||
 		{ echo "$ifc link ${speed}M/${duplex}, need ${want}M/full"; return 1; }
 	for i in $(seq "$ETH_DHCP_WAIT_SEC"); do
