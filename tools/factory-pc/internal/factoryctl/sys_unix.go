@@ -82,19 +82,10 @@ func RunCommandWithPgid(ctx context.Context, name string, args ...string) (strin
 }
 
 // ConfigureProcessGroup 为子进程启用独立进程组，确保超时或取消时可整组回收。
+// 注意：调用方使用 exec.Command（非 CommandContext）并通过 TerminateProcessGroup 显式收口，
+// 严禁在此设置 cmd.Cancel（否则 Go os/exec.Start 会直接报 non-nil Cancel 错误）。
 func ConfigureProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.WaitDelay = 5 * time.Second
-	cmd.Cancel = func() error {
-		if cmd.Process == nil || cmd.Process.Pid <= 0 {
-			return os.ErrProcessDone
-		}
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-		if errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		}
-		return err
-	}
 }
 
 // TerminateProcessGroup 按 SIGTERM -> grace -> SIGKILL 顺序强杀整个进程组，返回进程是否已完全退出回收。
