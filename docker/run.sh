@@ -18,6 +18,7 @@ TTY_FLAG=""
 
 ENV_FLAGS=()
 [ -n "${FW_VERSION:-}" ] && ENV_FLAGS+=(-e FW_VERSION)
+[ -n "${MIN_FW_VERSION:-}" ] && ENV_FLAGS+=(-e MIN_FW_VERSION)
 
 # --privileged: debian rootfs 构建需要 chroot + binfmt + mount
 # --network=host: 规避 bridge 网络下 buildkit/DNS 问题,rootfs 构建需在线装包
