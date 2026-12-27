@@ -529,7 +529,7 @@
     </div>
   </div>
 
-  <dialog id="agingResetDialog" class="confirm-dlg">
+  <dialog id="agingResetDialog" class="confirm-dlg" onclose="pendingAgingResetTarget = null">
     <h3>确认解锁重跑老化</h3>
     <div id="agingResetFailSummary" class="dlg-warn"></div>
     <p class="dlg-tip">请先确认主板供电、散热及异常项已排查正常。确认后将清除本次老化失败记录，并立即重启主板重新开始老化。</p>
@@ -584,6 +584,7 @@ let justFinishedAction = "";
 let shuttingDown = false;
 let lastScanFocusKey = "";
 let scanQueue = Promise.resolve();
+let pendingAgingResetTarget = null;
 let inputMode = "scan";
 let userChoseMode = false;
 let soundEnabled = true;
@@ -942,7 +943,7 @@ function renderAging(snap) {
   const canReset = !!(snap.connected && snap.stage === "pcba-pass" && (ag.status === "fail" || !!snap.aging_fail));
   if (resetBar) resetBar.style.display = canReset ? "" : "none";
   const btnReset = document.getElementById("btnAgingReset");
-  if (btnReset) btnReset.disabled = !canReset || actionSubmitting;
+  if (btnReset) btnReset.disabled = !canReset || actionSubmitting || !!(state && state.busy);
 }
 
 function renderToday(today) {
@@ -1636,12 +1637,14 @@ async function submitRunQC() {
 }
 
 function openAgingResetDialog() {
-  if (actionSubmitting) return;
+  if (actionSubmitting || (state && state.busy)) return;
   const snap = (state && state.snapshot) || {};
   const ag = snap.aging || {};
   if (!snap.connected || snap.stage !== "pcba-pass" || (ag.status !== "fail" && !snap.aging_fail)) {
     return;
   }
+  // 冻结打开弹窗瞬间的目标板乐观锁参数，防止轮询自动切板绕过校验
+  pendingAgingResetTarget = expectedPayload();
   const failReason = ag.fail_reason || (snap.aging_fail || "").split("\n")[0] || "未知老化失败原因";
   const summaryEl = document.getElementById("agingResetFailSummary");
   if (summaryEl) {
@@ -1656,16 +1659,25 @@ function openAgingResetDialog() {
     dlg.showModal();
   } else if (confirm(`确认解锁重跑老化？\n\n主板：${snap.sn || snap.ip}\n失败原因：${failReason}\n\n请先确认供电与散热已排查正常。`)) {
     submitAgingReset();
+  } else {
+    pendingAgingResetTarget = null;
   }
 }
 
 function closeAgingResetDialog() {
+  pendingAgingResetTarget = null;
   const dlg = document.getElementById("agingResetDialog");
   if (dlg && dlg.open) dlg.close();
 }
 
 async function submitAgingReset() {
   if (actionSubmitting) return;
+  const target = pendingAgingResetTarget;
+  if (!target || !target.expected_ip || !target.expected_boot_nonce) {
+    closeAgingResetDialog();
+    showOutcome("", "未锁定待解锁主板，请重新点击「解锁重跑老化」");
+    return;
+  }
   const reasonInp = document.getElementById("agingResetReasonInput");
   const reason = reasonInp ? reasonInp.value.trim() : "";
   setActionButtonsBusy(true);
@@ -1675,7 +1687,7 @@ async function submitAgingReset() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        ...expectedPayload(),
+        ...target,
         reboot: true,
         reason
       })
