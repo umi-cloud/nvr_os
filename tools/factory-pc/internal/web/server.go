@@ -495,6 +495,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/provision", s.handleProvision)
 	mux.HandleFunc("/api/resign", s.handleResign)
 	mux.HandleFunc("/api/qc/run", s.handleQCRun)
+	mux.HandleFunc("/api/aging/reset", s.handleAgingReset)
 	mux.HandleFunc("/api/finish", s.handleFinish)
 	mux.HandleFunc("/api/refresh", s.handleRefresh)
 	mux.HandleFunc("/api/shutdown", s.handleShutdown)
@@ -1470,6 +1471,122 @@ func (s *Server) handleQCRun(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	s.setOutcome("已触发板端重新执行整机快检，请等待结果刷新", "", nil)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": resp.State, "started": resp.Started, "message": resp.Message})
+}
+
+func (s *Server) handleAgingReset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "仅支持 POST"})
+		return
+	}
+	var body struct {
+		expectedIdentity
+		Reboot *bool  `json:"reboot"`
+		Reason string `json:"reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求 JSON 无效"})
+		return
+	}
+	body.ExpectedIP = strings.TrimSpace(body.ExpectedIP)
+	body.ExpectedBootNonce = strings.TrimSpace(body.ExpectedBootNonce)
+	if body.ExpectedIP == "" || body.ExpectedBootNonce == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少板卡身份绑定参数（expected_ip / expected_boot_nonce）"})
+		return
+	}
+	if body.ExpectedStage != "pcba-pass" {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "解锁重跑老化仅允许在 pcba-pass 老化失败态执行", "code": "stage_mismatch"})
+		return
+	}
+	reboot := true
+	if body.Reboot != nil {
+		reboot = *body.Reboot
+	}
+
+	_, op, ok := s.beginActionFor(body.ExpectedIP)
+	if !ok {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "已有操作正在执行，请稍候", "code": "busy"})
+		return
+	}
+	defer s.endAction()
+
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 75*time.Second)
+	defer cancel()
+
+	snap, err := s.Engine.Inspect(ctx, body.ExpectedIP)
+	if err != nil {
+		s.setOutcome("", err.Error(), nil)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := verifyExpectedBoard(snap, body.expectedIdentity); err != nil {
+		s.mu.Lock()
+		s.boards[body.ExpectedIP] = snap
+		if s.selectedIP == body.ExpectedIP {
+			s.snapshot = snap
+		}
+		s.mu.Unlock()
+		s.setOutcome("", err.Error(), nil)
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "board_identity_changed"})
+		return
+	}
+
+	res, err := s.Engine.ResetAging(ctx, snap, workflow.AgingResetRequest{
+		Reboot:   reboot,
+		Reason:   body.Reason,
+		Operator: op,
+	})
+	if err != nil {
+		s.setOutcome("", err.Error(), nil)
+		var apiErr *agentclient.APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": apiErr.Code})
+			return
+		}
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+		return
+	}
+
+	snap.AgingFail = ""
+	snap.Aging = proto.AgingStatus{Status: "idle"}
+	if !reboot {
+		if snapAfter, ierr := s.Engine.Inspect(ctx, body.ExpectedIP); ierr == nil && snapAfter.Connected {
+			snap = snapAfter
+		}
+	}
+	s.mu.Lock()
+	s.boards[body.ExpectedIP] = snap
+	if s.selectedIP == "" || s.selectedIP == body.ExpectedIP {
+		s.snapshot = snap
+	}
+	s.mu.Unlock()
+
+	if res.NeedsReconcile {
+		warn := "板端已解锁老化失败，但台账写盘失败，请人工核对台账：" + res.LedgerError
+		s.setOutcome("", warn, nil)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":              true,
+			"stage":           res.Stage,
+			"action":          res.Action,
+			"cleared_reason":  res.ClearedReason,
+			"needs_reconcile": true,
+			"warning":         warn,
+			"ledger_error":    res.LedgerError,
+		})
+		return
+	}
+
+	msg := "已解锁老化失败，主板正在重启重跑老化"
+	if res.Action != "reboot" {
+		msg = "已解锁老化失败记录（当前未触发重启）"
+	}
+	s.setOutcome(msg, "", nil)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"stage":          res.Stage,
+		"action":         res.Action,
+		"cleared_reason": res.ClearedReason,
+		"ledger_file":    res.LedgerFile,
+	})
 }
 
 func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {

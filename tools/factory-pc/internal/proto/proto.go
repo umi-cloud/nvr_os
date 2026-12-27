@@ -16,6 +16,7 @@ const (
 	PathCertInstall  = "/api/v1/cert-install"
 	PathFinish       = "/api/v1/finish"
 	PathQCRun        = "/api/v1/qc/run"
+	PathAgingReset   = "/api/v1/aging/reset"
 )
 
 // ErrorResponse 统一错误返回体。
@@ -233,4 +234,20 @@ type QCRunResponse struct {
 	State   string `json:"state"` // "running"
 	Started bool   `json:"started,omitempty"`
 	Message string `json:"message,omitempty"`
+}
+
+// AgingResetRequest 对应 POST /api/v1/aging/reset（受控返修：清理老化失败状态并可选重启重跑）。
+type AgingResetRequest struct {
+	BootNonce     string `json:"boot_nonce"`
+	ExpectedStage string `json:"expected_stage,omitempty"`
+	Reboot        bool   `json:"reboot"`
+	Reason        string `json:"reason,omitempty"`
+}
+
+// AgingResetResponse 对应 POST /api/v1/aging/reset 响应。
+type AgingResetResponse struct {
+	OK            bool   `json:"ok"`
+	Stage         string `json:"stage"`
+	Action        string `json:"action"` // "reboot" / "none"
+	ClearedReason string `json:"cleared_reason,omitempty"`
 }

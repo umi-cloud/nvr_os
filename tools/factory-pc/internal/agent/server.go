@@ -392,7 +392,7 @@ func (s *Server) readSummary(ctx context.Context) board.TestSummary {
 	return board.ParseResult(resOut)
 }
 
-// Handler 返回仅包含 6 个白名单 HTTP 路由的处理器。
+// Handler 返回仅包含白名单 HTTP 路由的处理器。
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(proto.PathStatus, s.withKey(s.handleStatus))
@@ -401,6 +401,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc(proto.PathCertInstall, s.withKey(s.handleCertInstall))
 	mux.HandleFunc(proto.PathFinish, s.withKey(s.handleFinish))
 	mux.HandleFunc(proto.PathQCRun, s.withKey(s.handleQCRun))
+	mux.HandleFunc(proto.PathAgingReset, s.withKey(s.handleAgingReset))
 	return mux
 }
 
@@ -1049,6 +1050,92 @@ func (s *Server) handleQCRun(w http.ResponseWriter, r *http.Request) {
 		Started: true,
 		Message: "整机快检已启动",
 	})
+}
+
+func (s *Server) handleAgingReset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "仅支持 POST")
+		return
+	}
+	var req proto.AgingResetRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "请求 JSON 无效")
+		return
+	}
+	if req.BootNonce != s.bootNonce {
+		writeError(w, http.StatusConflict, "boot_nonce_mismatch", "boot_nonce 不匹配（可能已换板或重启），请刷新后重试")
+		return
+	}
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	s.qcMu.Lock()
+	if s.qcRunning {
+		s.qcMu.Unlock()
+		writeError(w, http.StatusConflict, "qc_running", "整机快检正在执行中，禁止解锁老化")
+		return
+	}
+	if s.finishing {
+		s.qcMu.Unlock()
+		writeError(w, http.StatusConflict, "finish_running", "出货收尾正在执行或已完成，禁止解锁老化")
+		return
+	}
+	s.qcMu.Unlock()
+
+	ctx, cancel := s.writeContext()
+	defer cancel()
+	curStage, _, err := s.CheckAllowed(ctx)
+	if err != nil {
+		writeCheckAllowedError(w, err)
+		return
+	}
+	if curStage != "pcba-pass" || (req.ExpectedStage != "" && req.ExpectedStage != curStage) {
+		writeError(w, http.StatusConflict, "stage_mismatch",
+			fmt.Sprintf("老化解锁仅允许在 pcba-pass 失败态执行，当前阶段为 %q（预期 %q）", curStage, req.ExpectedStage))
+		return
+	}
+
+	ag, failSummary := s.collectAgingStatus(curStage)
+	failFileRaw := s.readTrimmed(s.agingFailFile)
+	if ag.Status == "running" {
+		writeError(w, http.StatusConflict, "aging_running", "主板老化正在正常运行中，禁止解锁重跑")
+		return
+	}
+	if failFileRaw == "" && ag.Status != "fail" && failSummary == "" {
+		writeError(w, http.StatusConflict, "aging_not_failed", "主板当前无老化失败记录，无需解锁重跑")
+		return
+	}
+	clearedReason := firstNonEmpty(ag.FailReason, failSummary)
+
+	if s.ctrl != nil {
+		if err := s.ctrl.SetStage(ctx, "pcba-pass"); err != nil {
+			writeError(w, http.StatusInternalServerError, "aging_reset_failed", err.Error())
+			return
+		}
+	} else {
+		if out, stderr, err := s.exec.Run(ctx, s.ctlBin, "stage", "set", "pcba-pass"); err != nil {
+			writeError(w, http.StatusInternalServerError, "aging_reset_failed", firstNonEmpty(stderr, out, err.Error()))
+			return
+		}
+	}
+
+	action := "none"
+	if req.Reboot {
+		action = "reboot"
+	}
+	writeJSON(w, http.StatusOK, proto.AgingResetResponse{
+		OK:            true,
+		Stage:         "pcba-pass",
+		Action:        action,
+		ClearedReason: clearedReason,
+	})
+	if fl, ok := w.(http.Flusher); ok {
+		fl.Flush()
+	}
+	if action == "reboot" && s.onFinish != nil {
+		go s.onFinish("reboot")
+	}
 }
 
 // fallbackQCReportIfStillRunning 在后台 QC 异常退出或超时后兜底覆写滞留在 running 态的 qc.json。
