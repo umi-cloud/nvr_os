@@ -76,9 +76,10 @@ type ProvisionResult struct {
 
 // FinishResult 为老化后出货收尾结果。
 type FinishResult struct {
-	LedgerFile     string `json:"ledger_file,omitempty"`
-	LedgerError    string `json:"ledger_error,omitempty"`
-	NeedsReconcile bool   `json:"needs_reconcile,omitempty"`
+	LedgerFile       string `json:"ledger_file,omitempty"`
+	LedgerError      string `json:"ledger_error,omitempty"`
+	NeedsReconcile   bool   `json:"needs_reconcile,omitempty"`
+	ReconcileMessage string `json:"reconcile_message,omitempty"`
 }
 
 // FinishRequest 为老化后出货收尾请求。
@@ -548,12 +549,66 @@ func (e *Engine) Finish(ctx context.Context, snap BoardSnapshot, req FinishReque
 		Action:        action,
 		QCConfirmed:   req.QCConfirmed,
 	}); err != nil {
-		_, _ = e.appendLedger(ledger.Record{
+		// Finish 返回错误时（如板端已收尾断电导致回执中断），立即复查一次板端状态避免台账错记 FAIL
+		checkCtx, cancelCheck := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		checkSt, checkErr := e.Agent.Status(checkCtx, snap.IP)
+		cancelCheck()
+
+		confirmedShipped := checkErr == nil && checkSt.Stage == "shipped"
+		if !confirmedShipped && checkErr != nil {
+			var apiErr *agentclient.APIError
+			if errors.As(checkErr, &apiErr) && apiErr.StatusCode == http.StatusForbidden && apiErr.Code == "shipped" {
+				confirmedShipped = true
+			}
+		}
+
+		if confirmedShipped {
+			note := "出货回执中断后复查确认板端已出货（原错误：" + err.Error() + "）"
+			f, lerr := e.appendLedger(ledger.Record{
+				Station: "finish", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
+				DeviceSN: snap.SN, MAC1: mac1, MAC2: mac2, StageBefore: "aging-pass", StageAfter: "shipped",
+				AgingMinutes: snap.Aging.ElapsedS / 60, AgingMaxTempC: snap.Aging.MaxTempC,
+				Result: "PASS", ErrorMessage: note, Operator: req.Operator,
+			})
+			out.LedgerFile = f
+			out.ReconcileMessage = note
+			if lerr != nil {
+				out.LedgerError = lerr.Error()
+				out.NeedsReconcile = true
+			}
+			return out, nil
+		}
+
+		if checkErr == nil && checkSt.Stage == "aging-pass" {
+			_, _ = e.appendLedger(ledger.Record{
+				Station: "finish", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
+				DeviceSN: snap.SN, MAC1: mac1, MAC2: mac2, StageBefore: "aging-pass", StageAfter: "aging-pass",
+				Result: "FAIL", ErrorMessage: err.Error(), Operator: req.Operator,
+			})
+			return out, fmt.Errorf("出货收尾失败: %w", err)
+		}
+
+		// 复查仍连不上或返回非预期状态：记为 NEEDS_RECONCILE（待核对），不误记为未出货 FAIL
+		checkDetail := "未知状态"
+		if checkErr != nil {
+			checkDetail = checkErr.Error()
+		} else {
+			checkDetail = "stage=" + stageLabel(checkSt.Stage)
+		}
+		reconcileMsg := fmt.Sprintf("出货回执中断且复查无法确认板端状态，已记为待核对，请人工确认是否已出货（finish=%v；复查=%s）", err, checkDetail)
+		f, lerr := e.appendLedger(ledger.Record{
 			Station: "finish", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
-			DeviceSN: snap.SN, MAC1: mac1, MAC2: mac2, StageBefore: "aging-pass", StageAfter: "aging-pass",
-			Result: "FAIL", ErrorMessage: err.Error(), Operator: req.Operator,
+			DeviceSN: snap.SN, MAC1: mac1, MAC2: mac2, StageBefore: "aging-pass", StageAfter: "unknown",
+			AgingMinutes: snap.Aging.ElapsedS / 60, AgingMaxTempC: snap.Aging.MaxTempC,
+			Result: "NEEDS_RECONCILE", ErrorMessage: reconcileMsg, Operator: req.Operator,
 		})
-		return out, fmt.Errorf("出货收尾失败: %w", err)
+		out.LedgerFile = f
+		out.NeedsReconcile = true
+		out.ReconcileMessage = reconcileMsg
+		if lerr != nil {
+			out.LedgerError = lerr.Error()
+		}
+		return out, errors.New(reconcileMsg)
 	}
 	f, lerr := e.appendLedger(ledger.Record{
 		Station: "finish", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,

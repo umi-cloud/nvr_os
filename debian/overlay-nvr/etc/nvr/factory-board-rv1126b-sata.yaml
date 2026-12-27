@@ -102,7 +102,7 @@ aging:
 qc:
   mode: builtin_items                 # builtin_items | external_qc
   item_timeout_sec: 20
-  items: [sata, usbeth, usb, rtc, cert, led]
+  items: [sata, eth, usbeth, usb, rtc, cert, led]
 
 finish:
   verify_root_locked: true            # 只读核验 /etc/shadow 中 root 为 ! 或 *（构建期由 mk-rootfs-bookworm.sh 直接锁定）

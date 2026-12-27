@@ -359,8 +359,8 @@ func (e *Env) checkNIC(ctx context.Context, iface string, minSpeed int, pingTarg
 	carrierTries := 10
 	carrierInterval := time.Second
 	if fastOnly {
-		carrierTries = 3
-		carrierInterval = 500 * time.Millisecond
+		// QC 模式由外层 pollQCReady 在 item_timeout_sec 内持续轮询，此处单次快速判定
+		carrierTries = 1
 	}
 	carrier := false
 	for i := 0; i < carrierTries; i++ {

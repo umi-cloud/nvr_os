@@ -793,3 +793,171 @@ func TestEngineResetAgingRejectsNonFailed(t *testing.T) {
 		t.Fatalf("agent must not be called when rejected locally, got %d", ag.calls)
 	}
 }
+
+type finishReconcileAgent struct {
+	finishErr error
+	statusOut proto.StatusResponse
+	statusErr error
+}
+
+func (a *finishReconcileAgent) Status(_ context.Context, _ string) (proto.StatusResponse, error) {
+	return a.statusOut, a.statusErr
+}
+func (a *finishReconcileAgent) SyncTime(context.Context, string, proto.SyncTimeRequest) (proto.SyncTimeResponse, error) {
+	return proto.SyncTimeResponse{}, nil
+}
+func (a *finishReconcileAgent) ProvisionCSR(context.Context, string, proto.ProvisionCSRRequest) (proto.ProvisionCSRResponse, error) {
+	return proto.ProvisionCSRResponse{}, nil
+}
+func (a *finishReconcileAgent) CertInstall(context.Context, string, proto.CertInstallRequest) (proto.CertInstallResponse, error) {
+	return proto.CertInstallResponse{}, nil
+}
+func (a *finishReconcileAgent) Finish(context.Context, string, proto.FinishRequest) (proto.FinishResponse, error) {
+	return proto.FinishResponse{}, a.finishErr
+}
+func (a *finishReconcileAgent) RunQC(context.Context, string, proto.QCRunRequest) (proto.QCRunResponse, error) {
+	return proto.QCRunResponse{}, nil
+}
+func (a *finishReconcileAgent) ResetAging(context.Context, string, proto.AgingResetRequest) (proto.AgingResetResponse, error) {
+	return proto.AgingResetResponse{}, nil
+}
+
+func TestEngineFinishInterruptReconcileBranches(t *testing.T) {
+	pcNow := time.Date(2026, 12, 27, 18, 0, 0, 0, time.UTC)
+	baseSnap := BoardSnapshot{
+		IP:           "192.168.10.30",
+		Connected:    true,
+		Profile:      board.Profile{Board: "rv1126b-sata", OSFamily: "nvr-os", MACCount: 2},
+		Capabilities: proto.Capabilities{MACCount: 2},
+		BootID:       "boot-1",
+		Stage:        "aging-pass",
+		SN:           "SZNVRB1126001964",
+		MAC1:         "c4:2a:fe:00:96:44",
+		MAC2:         "c4:2a:fe:00:9e:14",
+		BootNonce:    "nonce-fin-1",
+		Aging:        proto.AgingStatus{Status: "pass", ElapsedS: 7200, MaxTempC: 68},
+		QC:           proto.QCStatus{State: "pass", Passed: true, SNMatch: true, BootMatch: true},
+	}
+
+	readLastRow := func(t *testing.T, dir string) []string {
+		t.Helper()
+		fp := filepath.Join(dir, "factory-log-"+pcNow.In(time.Local).Format("20060102")+".csv")
+		raw, err := os.ReadFile(fp)
+		if err != nil {
+			t.Fatalf("read ledger: %v", err)
+		}
+		rows, err := csv.NewReader(strings.NewReader(string(raw))).ReadAll()
+		if err != nil || len(rows) < 2 {
+			t.Fatalf("unexpected ledger rows: %v (err=%v)", rows, err)
+		}
+		return rows[len(rows)-1]
+	}
+
+	// 分支 1a：回执中断，复查 status 返回 stage=shipped -> 补记 PASS/shipped
+	t.Run("recheck confirms shipped via status stage", func(t *testing.T) {
+		dir := t.TempDir()
+		eng := &Engine{
+			Agent: &finishReconcileAgent{
+				finishErr: errors.New("EOF"),
+				statusOut: proto.StatusResponse{OK: true, Stage: "shipped"},
+			},
+			Ledger: &ledger.Writer{Dir: dir, Now: func() time.Time { return pcNow }},
+			Now:    func() time.Time { return pcNow },
+		}
+		res, err := eng.Finish(context.Background(), baseSnap, FinishRequest{FinishAction: "poweroff", Operator: "OP1"})
+		if err != nil {
+			t.Fatalf("expected nil err when recheck confirms shipped, got %v", err)
+		}
+		if res.NeedsReconcile || !strings.Contains(res.ReconcileMessage, "确认板端已出货") {
+			t.Fatalf("unexpected FinishResult: %+v", res)
+		}
+		row := readLastRow(t, dir)
+		if row[10] != "shipped" || row[14] != "PASS" {
+			t.Fatalf("expected stage_after=shipped result=PASS, got %v", row)
+		}
+	})
+
+	// 分支 1b：回执中断，复查 status 返回 403 shipped 硬锁 -> 补记 PASS/shipped
+	t.Run("recheck confirms shipped via 403 shipped", func(t *testing.T) {
+		dir := t.TempDir()
+		eng := &Engine{
+			Agent: &finishReconcileAgent{
+				finishErr: errors.New("connection reset by peer"),
+				statusErr: &agentclient.APIError{StatusCode: http.StatusForbidden, Code: "shipped", Message: "device is shipped"},
+			},
+			Ledger: &ledger.Writer{Dir: dir, Now: func() time.Time { return pcNow }},
+			Now:    func() time.Time { return pcNow },
+		}
+		_, err := eng.Finish(context.Background(), baseSnap, FinishRequest{FinishAction: "poweroff", Operator: "OP1"})
+		if err != nil {
+			t.Fatalf("expected nil err on 403 shipped, got %v", err)
+		}
+		row := readLastRow(t, dir)
+		if row[10] != "shipped" || row[14] != "PASS" {
+			t.Fatalf("expected stage_after=shipped result=PASS, got %v", row)
+		}
+	})
+
+	// 分支 2：回执中断，复查明确仍在 aging-pass -> 记 FAIL/aging-pass
+	t.Run("recheck confirms still aging-pass records FAIL", func(t *testing.T) {
+		dir := t.TempDir()
+		eng := &Engine{
+			Agent: &finishReconcileAgent{
+				finishErr: errors.New("finish write failed"),
+				statusOut: proto.StatusResponse{OK: true, Stage: "aging-pass"},
+			},
+			Ledger: &ledger.Writer{Dir: dir, Now: func() time.Time { return pcNow }},
+			Now:    func() time.Time { return pcNow },
+		}
+		res, err := eng.Finish(context.Background(), baseSnap, FinishRequest{FinishAction: "poweroff", Operator: "OP2"})
+		if err == nil || res.NeedsReconcile {
+			t.Fatalf("expected normal FAIL error (not reconcile), got res=%+v err=%v", res, err)
+		}
+		row := readLastRow(t, dir)
+		if row[10] != "aging-pass" || row[14] != "FAIL" {
+			t.Fatalf("expected stage_after=aging-pass result=FAIL, got %v", row)
+		}
+	})
+
+	// 分支 3：回执中断且复查仍连不上 -> 记 NEEDS_RECONCILE/unknown 且 NeedsReconcile=true
+	t.Run("recheck unreachable records NEEDS_RECONCILE", func(t *testing.T) {
+		dir := t.TempDir()
+		eng := &Engine{
+			Agent: &finishReconcileAgent{
+				finishErr: errors.New("EOF"),
+				statusErr: errors.New("dial tcp timeout"),
+			},
+			Ledger: &ledger.Writer{Dir: dir, Now: func() time.Time { return pcNow }},
+			Now:    func() time.Time { return pcNow },
+		}
+		res, err := eng.Finish(context.Background(), baseSnap, FinishRequest{FinishAction: "poweroff", Operator: "OP3"})
+		if err == nil || !res.NeedsReconcile || res.LedgerFile == "" {
+			t.Fatalf("expected NeedsReconcile=true with error and ledger file, got res=%+v err=%v", res, err)
+		}
+		row := readLastRow(t, dir)
+		if row[10] != "unknown" || row[14] != "NEEDS_RECONCILE" {
+			t.Fatalf("expected stage_after=unknown result=NEEDS_RECONCILE, got %v", row)
+		}
+	})
+
+	// 分支 3b：回执中断且复查返回非 shipped 的 HTTP 403（如代理拦截/空 code）-> 必须记 NEEDS_RECONCILE，绝不误判为 PASS
+	t.Run("recheck non-shipped 403 records NEEDS_RECONCILE", func(t *testing.T) {
+		dir := t.TempDir()
+		eng := &Engine{
+			Agent: &finishReconcileAgent{
+				finishErr: errors.New("EOF"),
+				statusErr: &agentclient.APIError{StatusCode: http.StatusForbidden, Code: "proxy_blocked", Message: "forbidden"},
+			},
+			Ledger: &ledger.Writer{Dir: dir, Now: func() time.Time { return pcNow }},
+			Now:    func() time.Time { return pcNow },
+		}
+		res, err := eng.Finish(context.Background(), baseSnap, FinishRequest{FinishAction: "poweroff", Operator: "OP4"})
+		if err == nil || !res.NeedsReconcile {
+			t.Fatalf("non-shipped 403 must require reconcile, got res=%+v err=%v", res, err)
+		}
+		row := readLastRow(t, dir)
+		if row[10] != "unknown" || row[14] != "NEEDS_RECONCILE" {
+			t.Fatalf("expected stage_after=unknown result=NEEDS_RECONCILE, got %v", row)
+		}
+	})
+}

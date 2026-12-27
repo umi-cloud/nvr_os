@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"factory-pc/internal/factoryctl"
 	"factory-pc/internal/factoryctl/items"
 	"factory-pc/internal/proto"
 )
@@ -333,6 +334,10 @@ func (s *Server) collectQCStatus(sn, curBootID string) proto.QCStatus {
 	}
 
 	qcFailRaw := s.readQCFailSummary()
+	// 若 qc.json 停留在 running 但本进程未跑 QC 且 qc.lock 未被任何活进程持有，说明外部快检进程已异常退出，自动收敛为 fail
+	if !s.isQCRunning() && out.State == "running" && s.qcLockFile != "" {
+		s.reconcileStaleQCRunning(&out, sn)
+	}
 	running := s.isQCRunning() || out.State == "running"
 	switch {
 	case running:
@@ -355,6 +360,59 @@ func (s *Server) collectQCStatus(sn, curBootID string) proto.QCStatus {
 		out.Passed = false
 	}
 	return out
+}
+
+// reconcileStaleQCRunning 通过非阻塞 flock 探活检测快检进程是否已异常退出：
+// 若能立即拿到 qc.lock 且 qc.json 仍停在 running，则原子收敛为 fail 并写明原因，让 PC 端重测按钮恢复可点。
+func (s *Server) reconcileStaleQCRunning(out *proto.QCStatus, sn string) {
+	lock, err := factoryctl.AcquireLock(s.qcLockFile)
+	if err != nil {
+		return // qc.lock 仍被活进程持有，维持 running
+	}
+	defer lock.Release()
+
+	// 持锁后复查一次 qc.json，避免外部快检在拿锁瞬间刚正常收尾写盘
+	type qcReportDoc struct {
+		SchemaVersion int            `json:"schema_version"`
+		Board         string         `json:"board"`
+		SN            string         `json:"sn"`
+		State         string         `json:"state"`
+		ElapsedMs     int64          `json:"elapsed_ms"`
+		UpdatedAt     string         `json:"updated_at"`
+		Items         []proto.QCItem `json:"items"`
+	}
+	var doc qcReportDoc
+	if raw := s.readTrimmed(s.qcReportFile); raw != "" {
+		if jerr := json.Unmarshal([]byte(raw), &doc); jerr == nil {
+			st := strings.ToLower(strings.TrimSpace(doc.State))
+			if st != "" && st != "running" {
+				out.State = st
+				return
+			}
+		}
+	}
+
+	const reason = "快检进程异常退出（未持有 qc.lock），状态已自动收敛为失败，请点击重测快检"
+	prof, _ := s.boardProfileAndCaps()
+	if doc.SchemaVersion == 0 {
+		doc.SchemaVersion = 1
+	}
+	if doc.Board == "" {
+		doc.Board = prof.Board
+	}
+	if doc.SN == "" {
+		doc.SN = sn
+	}
+	doc.State = "fail"
+	doc.UpdatedAt = s.nowFn().UTC().Format(time.RFC3339)
+	doc.Items = append(doc.Items, proto.QCItem{Name: "qc", Status: "fail", Detail: reason})
+	if payload, merr := json.Marshal(doc); merr == nil && s.qcReportFile != "" {
+		_ = factoryctl.AtomicWriteFile(s.qcReportFile, append(payload, '\n'), 0o644)
+	}
+	out.State = "fail"
+	out.Passed = false
+	out.UpdatedAt = doc.UpdatedAt
+	out.Items = doc.Items
 }
 
 func ifaceIPv4(name string) string {

@@ -1406,3 +1406,25 @@ func TestHandleAgingResetSuccessAndGuards(t *testing.T) {
 		t.Fatalf("expected legacy upgrade hint, got %s", rr.Body.String())
 	}
 }
+
+func TestStaticUIClearsQCCheckOnRunQCAndSupportsNeedsReconcile(t *testing.T) {
+	raw, err := staticFS.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(raw)
+	if !strings.Contains(html, `NEEDS_RECONCILE: "待核对"`) {
+		t.Fatal("index.html RESULT_LABELS must map NEEDS_RECONCILE")
+	}
+	idx := strings.Index(html, "async function submitRunQC()")
+	if idx < 0 {
+		t.Fatal("submitRunQC not found in index.html")
+	}
+	snippet := html[idx : idx+400]
+	if !strings.Contains(snippet, "qcCheckEl.checked = false") {
+		t.Fatalf("submitRunQC must clear qcCheck before triggering retest, snippet=%s", snippet)
+	}
+	if !strings.Contains(html, "if (resp && resp.ok !== false)") {
+		t.Fatal("submitFinish must guard justFinishedNonce with resp.ok !== false")
+	}
+}

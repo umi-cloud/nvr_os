@@ -447,3 +447,51 @@ func TestProbeNICSpeedFallsBackToPHYRegistersWithoutExec(t *testing.T) {
 		t.Fatalf("probeNICSpeedUncached via phy_registers expected 1000, got %d", sp)
 	}
 }
+
+func TestCollectQCStatusSelfHealsStaleRunningWhenProcessDead(t *testing.T) {
+	tmp := t.TempDir()
+	qcReport := filepath.Join(tmp, "qc.json")
+	qcLock := filepath.Join(tmp, "qc.lock")
+	staleDoc := `{"schema_version":1,"board":"rv1126b-sata","sn":"SZNVRB1126001964","state":"running","elapsed_ms":1200,"updated_at":"2026-12-27T18:00:00Z","items":[]}`
+	if err := os.WriteFile(qcReport, []byte(staleDoc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(Options{
+		Board:        "rv1126b-sata",
+		OSFamily:     "nvr-os",
+		QCReportFile: qcReport,
+		QCLockFile:   qcLock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 外部进程仍持有 qc.lock 时，必须保持 running 不误收敛
+	extLock, err := factoryctl.AcquireLock(qcLock)
+	if err != nil {
+		t.Fatalf("acquire qc.lock: %v", err)
+	}
+	stAlive := srv.collectQCStatus("SZNVRB1126001964", "boot-1")
+	if stAlive.State != "running" || stAlive.Passed {
+		extLock.Release()
+		t.Fatalf("expected running while qc.lock held, got %+v", stAlive)
+	}
+
+	// 2. 释放 qc.lock 模拟快检进程崩溃退出 -> 自动收敛为 fail 并覆写 qc.json
+	extLock.Release()
+	stDead := srv.collectQCStatus("SZNVRB1126001964", "boot-1")
+	if stDead.State != "fail" || stDead.Passed {
+		t.Fatalf("expected self-healed fail state when qc.lock free, got %+v", stDead)
+	}
+	if len(stDead.Items) == 0 || !strings.Contains(stDead.Items[len(stDead.Items)-1].Detail, "异常退出") {
+		t.Fatalf("expected failure detail explaining crashed process, got %+v", stDead.Items)
+	}
+	persisted, err := os.ReadFile(qcReport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(persisted), `"state":"fail"`) {
+		t.Fatalf("expected qc.json persisted as fail, got %s", string(persisted))
+	}
+}

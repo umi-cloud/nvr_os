@@ -183,7 +183,11 @@ func (c *Controller) runBuiltinQC(ctx context.Context, sn string, t0 time.Time) 
 		cancel()
 
 		if itTimedOut {
-			qcItems[i] = proto.QCItem{Name: name, Status: "fail", Detail: fmt.Sprintf("timeout after %ds", int(itemTimeout.Seconds()))}
+			detail := fmt.Sprintf("timeout after %ds", int(itemTimeout.Seconds()))
+			if strings.TrimSpace(res.Msg) != "" {
+				detail = fmt.Sprintf("%s (%s)", detail, strings.TrimSpace(res.Msg))
+			}
+			qcItems[i] = proto.QCItem{Name: name, Status: "fail", Detail: detail}
 			failedItems = append(failedItems, name)
 		} else if res.Skip {
 			qcItems[i] = proto.QCItem{Name: name, Status: "skip", Detail: res.Msg}

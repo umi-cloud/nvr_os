@@ -1641,6 +1641,21 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 		Operator:     op,
 	})
 	if err != nil {
+		if fres.NeedsReconcile {
+			warn := fres.ReconcileMessage
+			if warn == "" {
+				warn = err.Error()
+			}
+			s.setOutcome("", warn, nil)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":              false,
+				"needs_reconcile": true,
+				"warning":         warn,
+				"ledger_file":     fres.LedgerFile,
+				"ledger_error":    fres.LedgerError,
+			})
+			return
+		}
 		s.setOutcome("", err.Error(), nil)
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 		return
@@ -1658,7 +1673,11 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "needs_reconcile": true, "warning": warn, "ledger_error": fres.LedgerError})
 		return
 	}
-	s.setOutcome("出货收尾完成（stage → shipped），可打包出货", "", nil)
+	msg := "出货收尾完成（stage → shipped），可打包出货"
+	if fres.ReconcileMessage != "" {
+		msg = "出货收尾完成（" + fres.ReconcileMessage + "），可打包出货"
+	}
+	s.setOutcome(msg, "", nil)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ledger_file": fres.LedgerFile})
 }
 
