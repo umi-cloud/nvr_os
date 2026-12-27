@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"factory-pc/internal/agentclient"
 	"factory-pc/internal/board"
 	"factory-pc/internal/config"
 	"factory-pc/internal/dhcpserver"
@@ -32,11 +33,15 @@ type spyAgent struct {
 	status         proto.StatusResponse
 	provisionCalls int
 	provisionErr   error
-	qcRunCalls     int
-	qcRunLastReq   proto.QCRunRequest
-	qcRunErr       error
-	statusHook     func(ctx context.Context, ip string)
-	finishHook     func()
+	qcRunCalls       int
+	qcRunLastReq     proto.QCRunRequest
+	qcRunErr         error
+	agingResetCalls  int
+	agingResetReq    proto.AgingResetRequest
+	agingResetResp   proto.AgingResetResponse
+	agingResetErr    error
+	statusHook       func(ctx context.Context, ip string)
+	finishHook       func()
 }
 
 func (s *spyAgent) Status(ctx context.Context, ip string) (proto.StatusResponse, error) {
@@ -89,6 +94,26 @@ func (s *spyAgent) RunQC(_ context.Context, _ string, req proto.QCRunRequest) (p
 		return proto.QCRunResponse{}, s.qcRunErr
 	}
 	return proto.QCRunResponse{OK: true, State: "running", Started: true, Message: "started"}, nil
+}
+func (s *spyAgent) ResetAging(_ context.Context, _ string, req proto.AgingResetRequest) (proto.AgingResetResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.agingResetCalls++
+	s.agingResetReq = req
+	if s.agingResetErr != nil {
+		return proto.AgingResetResponse{}, s.agingResetErr
+	}
+	resp := s.agingResetResp
+	if !resp.OK {
+		resp.OK = true
+		resp.Stage = "pcba-pass"
+		if req.Reboot {
+			resp.Action = "reboot"
+		} else {
+			resp.Action = "none"
+		}
+	}
+	return resp, nil
 }
 
 type fakePKISigner struct {
@@ -1306,4 +1331,78 @@ func TestMultiBoardDebounceBusyNonBlockingAndReconcileAndResignMarkUsed(t *testi
 			t.Fatal("handleResign must mark reserved pool entry as used")
 		}
 	})
+}
+
+func TestHandleAgingResetSuccessAndGuards(t *testing.T) {
+	dir := t.TempDir()
+	ag := &spyAgent{
+		status: proto.StatusResponse{
+			OK:           true,
+			OSFamily:     "nvr-os",
+			Board:        "rv1126b-sata",
+			MACCount:     2,
+			Capabilities: proto.Capabilities{MACCount: 2},
+			Stage:        "pcba-pass",
+			SN:           "SZNVRB1126001964",
+			MAC1:         "c4:2a:fe:00:96:44",
+			MAC2:         "c4:2a:fe:00:9e:14",
+			BootNonce:    "nonce-aging-fail-1",
+			UTCTime:      "2026-12-27T12:00:00Z",
+			Aging:        proto.AgingStatus{Status: "fail", ElapsedS: 900, MaxTempC: 91, FailReason: "overheat 91C"},
+			AgingFail:    "overheat 91C",
+		},
+		agingResetResp: proto.AgingResetResponse{
+			OK:            true,
+			Stage:         "pcba-pass",
+			Action:        "reboot",
+			ClearedReason: "overheat 91C",
+		},
+	}
+	cfg := config.Default()
+	cfg.LogDir = dir
+	cfg.Operator = "OP99"
+	srv := NewServer(cfg, &workflow.Engine{
+		Agent:  ag,
+		Ledger: &ledger.Writer{Dir: dir},
+	})
+
+	// 1. 乐观锁拦截（boot_nonce 不匹配 -> 409）
+	wrongNonceBody := `{"expected_ip":"192.168.10.64","expected_boot_nonce":"stale-nonce","expected_stage":"pcba-pass","expected_sn":"SZNVRB1126001964"}`
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/aging/reset", strings.NewReader(wrongNonceBody)))
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on boot_nonce mismatch, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if ag.agingResetCalls != 0 {
+		t.Fatalf("ResetAging must not be called on 409 mismatch, got %d", ag.agingResetCalls)
+	}
+
+	// 2. 正常解锁成功 -> 200
+	okBody := `{"expected_ip":"192.168.10.64","expected_boot_nonce":"nonce-aging-fail-1","expected_stage":"pcba-pass","expected_sn":"SZNVRB1126001964","reason":"重装散热片"}`
+	rr = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/aging/reset", strings.NewReader(okBody)))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp["ok"] != true || resp["action"] != "reboot" || resp["cleared_reason"] != "overheat 91C" {
+		t.Fatalf("unexpected response body: %v", resp)
+	}
+	if ag.agingResetCalls != 1 || !ag.agingResetReq.Reboot || ag.agingResetReq.Reason != "重装散热片" {
+		t.Fatalf("unexpected agent ResetAging call: calls=%d req=%+v", ag.agingResetCalls, ag.agingResetReq)
+	}
+
+	// 3. 旧版板端 404 -> 422 且返回友好提示
+	ag.agingResetErr = &agentclient.APIError{StatusCode: http.StatusNotFound, Message: "404 page not found"}
+	rr = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/aging/reset", strings.NewReader(okBody)))
+	if rr.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on legacy 404, got %d: %s", rr.Code, rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), "factory-ctl stage set pcba-pass") {
+		t.Fatalf("expected legacy upgrade hint, got %s", rr.Body.String())
+	}
 }

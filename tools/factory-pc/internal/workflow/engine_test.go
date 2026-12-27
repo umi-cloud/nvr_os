@@ -654,3 +654,142 @@ func TestEngineRunQCSendsExpectedStageAndGetsRunningState(t *testing.T) {
 		t.Fatalf("unexpected RunQC response: %+v", resp)
 	}
 }
+
+type stubResetAgent struct {
+	resetResp proto.AgingResetResponse
+	resetErr  error
+	lastReq   proto.AgingResetRequest
+	calls     int
+}
+
+func (s *stubResetAgent) Status(_ context.Context, _ string) (proto.StatusResponse, error) {
+	return proto.StatusResponse{}, nil
+}
+func (s *stubResetAgent) SyncTime(_ context.Context, _ string, _ proto.SyncTimeRequest) (proto.SyncTimeResponse, error) {
+	return proto.SyncTimeResponse{}, nil
+}
+func (s *stubResetAgent) ProvisionCSR(_ context.Context, _ string, _ proto.ProvisionCSRRequest) (proto.ProvisionCSRResponse, error) {
+	return proto.ProvisionCSRResponse{}, nil
+}
+func (s *stubResetAgent) CertInstall(_ context.Context, _ string, _ proto.CertInstallRequest) (proto.CertInstallResponse, error) {
+	return proto.CertInstallResponse{}, nil
+}
+func (s *stubResetAgent) Finish(_ context.Context, _ string, _ proto.FinishRequest) (proto.FinishResponse, error) {
+	return proto.FinishResponse{}, nil
+}
+func (s *stubResetAgent) RunQC(_ context.Context, _ string, _ proto.QCRunRequest) (proto.QCRunResponse, error) {
+	return proto.QCRunResponse{}, nil
+}
+func (s *stubResetAgent) ResetAging(_ context.Context, _ string, req proto.AgingResetRequest) (proto.AgingResetResponse, error) {
+	s.calls++
+	s.lastReq = req
+	if s.resetErr != nil {
+		return proto.AgingResetResponse{}, s.resetErr
+	}
+	return s.resetResp, nil
+}
+
+func TestEngineResetAgingSuccessAndLedger(t *testing.T) {
+	pcNow := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	ag := &stubResetAgent{
+		resetResp: proto.AgingResetResponse{
+			OK:            true,
+			Stage:         "pcba-pass",
+			Action:        "reboot",
+			ClearedReason: "ddr1 memtester error",
+		},
+	}
+	eng := &Engine{
+		Agent:  ag,
+		Ledger: &ledger.Writer{Dir: dir, Now: func() time.Time { return pcNow }},
+		Now:    func() time.Time { return pcNow },
+	}
+	snap := BoardSnapshot{
+		IP:        "192.168.10.20",
+		Connected: true,
+		Profile:   board.Profile{Board: "rv1126b-sata", OSFamily: "nvr-os", MACCount: 2},
+		Stage:     "pcba-pass",
+		SN:        "SZNVRB1126001964",
+		MAC1:      "c4:2a:fe:00:96:44",
+		MAC2:      "c4:2a:fe:00:9e:14",
+		BootNonce: "nonce-reset-1",
+		Aging:     proto.AgingStatus{Status: "fail", ElapsedS: 1800, MaxTempC: 88, FailReason: "ddr1 memtester error"},
+	}
+
+	res, err := eng.ResetAging(context.Background(), snap, AgingResetRequest{
+		Reboot:   true,
+		Reason:   "更换电源并重涂硅脂",
+		Operator: "OP01",
+	})
+	if err != nil {
+		t.Fatalf("ResetAging failed: %v", err)
+	}
+	if ag.calls != 1 || !ag.lastReq.Reboot || ag.lastReq.ExpectedStage != "pcba-pass" || ag.lastReq.BootNonce != "nonce-reset-1" {
+		t.Fatalf("unexpected ResetAging agent req: calls=%d req=%+v", ag.calls, ag.lastReq)
+	}
+	if res.Action != "reboot" || res.ClearedReason != "ddr1 memtester error" || res.LedgerFile == "" {
+		t.Fatalf("unexpected ResetAging result: %+v", res)
+	}
+
+	raw, err := os.ReadFile(res.LedgerFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := csv.NewReader(strings.NewReader(string(raw))).ReadAll()
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("unexpected ledger rows: %v (err=%v)", rows, err)
+	}
+	if rows[1][1] != "aging_reset" || rows[1][4] != "SZNVRB1126001964" || rows[1][14] != "PASS" || rows[1][16] != "OP01" {
+		t.Fatalf("unexpected ledger row: %v", rows[1])
+	}
+	if !strings.Contains(rows[1][11], "ddr1 memtester error") || !strings.Contains(rows[1][11], "更换电源并重涂硅脂") {
+		t.Fatalf("expected cleared_reason and note in ledger summary, got %q", rows[1][11])
+	}
+}
+
+func TestEngineResetAgingLegacy404FriendlyError(t *testing.T) {
+	pcNow := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	ag := &stubResetAgent{
+		resetErr: &agentclient.APIError{StatusCode: http.StatusNotFound, Message: "404 page not found"},
+	}
+	eng := &Engine{
+		Agent:  ag,
+		Ledger: &ledger.Writer{Dir: dir, Now: func() time.Time { return pcNow }},
+		Now:    func() time.Time { return pcNow },
+	}
+	snap := BoardSnapshot{
+		IP:        "192.168.10.21",
+		Connected: true,
+		Stage:     "pcba-pass",
+		SN:        "SZNVRB1126001965",
+		BootNonce: "nonce-old-agent",
+		AgingFail: "overheat 90C",
+	}
+
+	_, err := eng.ResetAging(context.Background(), snap, AgingResetRequest{Reboot: true, Operator: "OP02"})
+	if err == nil {
+		t.Fatal("expected friendly error on 404")
+	}
+	if !strings.Contains(err.Error(), "factory-ctl stage set pcba-pass && reboot") {
+		t.Fatalf("expected legacy 404 hint, got %q", err.Error())
+	}
+}
+
+func TestEngineResetAgingRejectsNonFailed(t *testing.T) {
+	ag := &stubResetAgent{}
+	eng := &Engine{Agent: ag}
+	snap := BoardSnapshot{
+		IP:        "192.168.10.22",
+		Connected: true,
+		Stage:     "pcba-pass",
+		Aging:     proto.AgingStatus{Status: "running"},
+	}
+	if _, err := eng.ResetAging(context.Background(), snap, AgingResetRequest{Reboot: true}); err == nil {
+		t.Fatal("expected running aging to be rejected")
+	}
+	if ag.calls != 0 {
+		t.Fatalf("agent must not be called when rejected locally, got %d", ag.calls)
+	}
+}

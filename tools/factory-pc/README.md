@@ -7,7 +7,7 @@ UMI 产线统一双二进制产测与组装终检工装，遵循 `nvr-contracts/
 - **`cmd/factory-ctl`**（Linux arm64 静态单文件，`nvr-os` 与 `ipc-os` 共用，无任何软链）：
   - 统一承载板端全部产测子命令：`boot`、`auto`、`test`、`provision`、`csr`、`cert-install`、`cert-verify`、`aging`、`qc`、`finish`、`status`、`result`、`stage`、`profile`、`led`、`version`，并通过显式子命令 **`factory-ctl agent`** 启动 `:18080` HTTP 产测代理。
   - `factory-ctl agent` 仅在产测态启动（`nvr-os` 由独立 `factory-agent.service` 托管，按 `ConditionPathExists=/run/factory-ctl/agent-enabled` 启停，避免 `factory-ctl.service` 退出时 cgroup 误杀）。
-  - 暴露 **6 个固定 HTTP 接口**（默认 `:18080`）：`GET /api/v1/status`、`POST /api/v1/sync-time`、`POST /api/v1/provision-csr`、`POST /api/v1/cert-install`、`POST /api/v1/qc/run`、`POST /api/v1/finish`。
+  - 暴露 **7 个固定 HTTP 接口**（默认 `:18080`）：`GET /api/v1/status`、`POST /api/v1/sync-time`、`POST /api/v1/provision-csr`、`POST /api/v1/cert-install`、`POST /api/v1/qc/run`、`POST /api/v1/aging/reset`、`POST /api/v1/finish`。
   - 声明式板级配置 `/etc/nvr/factory-board.yaml`（强校 `/etc/nvr/board` 一致性）、零 shell 拼接、进程组隔离超时（`Setpgid` + `SIGTERM -> 5s -> SIGKILL`）、原生 `syscall.Flock` 与 `syscall.Fsync`、写接口脱离 `r.Context()` 独立 60s 超时上下文、`shipped` 硬锁拒启、`128-bit boot_nonce` 防串台、可选 `X-Factory-Key` 防误触。
   - 关机/重启优先检测 `/run/systemd/system` 调 `systemctl` 并失败回退 `/sbin/poweroff` 或 `/sbin/reboot`（Buildroot/BusyBox `ipc-os` 直接走 `/sbin/`）。
 - **`cmd/factory-pc`**（Windows amd64 单文件，内置 `go:embed` 回环 Web 大屏，版本由 `VERSION` 编译注入）：
@@ -34,6 +34,7 @@ UMI 产线统一双二进制产测与组装终检工装，遵循 `nvr-contracts/
 
 - **本轮快检通过凭证 `/run/factory-ctl/qc-pass.json`（tmpfs）**：`{"status":"PASS","sn":"...","boot_id":"...","ts":"..."}`（绑定当次开机内核 `boot_id`，断电重启自动失效）。`GET /api/v1/status` 的 `qc` 字段同步返回 `state`、`passed`、`sn_match`、`boot_id`、`boot_match`、`items`、`elapsed_ms`、`updated_at`。
 - **在线重测闭环 `POST /api/v1/qc/run`**（PC 端路由 `POST /api/qc/run`）：后台异步持 `qc.lock` 执行快检，占锁冲突返回 `409 Conflict` 且不覆写进行中的 `qc.json`。
+- **老化失败受控解锁重跑 `POST /api/v1/aging/reset`**（PC 端路由 `POST /api/aging/reset`）：仅允许在 `pcba-pass` 且存在老化失败记录时执行（运行中 / `aging-pass` / `shipped` 均拒绝），清理持久化失败证据与 `/run/factory-ctl/*` 缓存并异步延迟重启，PC 端自动追加当日 `aging_reset` 台账留痕。
 - **PC 单主控放行与门禁**：
   - `factory-ctl agent` 收到 PC 探测后创建/刷新 `/run/factory-ctl/pc-attached`；默认 `auto_finish: false`，交由 PC 核验并登记 17 列台账后调 `POST /api/v1/finish` 收尾（`finish_action` 默认 `"poweroff"`）。
   - PC 终检卡片展示 QC 各项绿/红/黄状态与「重测快检」按钮；未满足 `qc.passed && qc.sn_match && qc.boot_match`（或 `capabilities.manual_qc_confirm == true` 未勾选感官复检确认）时，前后端双重拦截「出货收尾」。

@@ -31,7 +31,7 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("板端代理返回错误（HTTP %d %s）", e.StatusCode, e.Code)
 }
 
-// Agent 抽象板端 6 个固定产测 HTTP 接口，便于单测替换。
+// Agent 抽象板端固定产测 HTTP 接口，便于单测替换。
 type Agent interface {
 	Status(ctx context.Context, ip string) (proto.StatusResponse, error)
 	SyncTime(ctx context.Context, ip string, req proto.SyncTimeRequest) (proto.SyncTimeResponse, error)
@@ -39,6 +39,7 @@ type Agent interface {
 	CertInstall(ctx context.Context, ip string, req proto.CertInstallRequest) (proto.CertInstallResponse, error)
 	Finish(ctx context.Context, ip string, req proto.FinishRequest) (proto.FinishResponse, error)
 	RunQC(ctx context.Context, ip string, req proto.QCRunRequest) (proto.QCRunResponse, error)
+	ResetAging(ctx context.Context, ip string, req proto.AgingResetRequest) (proto.AgingResetResponse, error)
 }
 
 // HTTPClient 通过纯标准库 net/http 调用板端 factory-agent（零 SSH 依赖）。
@@ -142,6 +143,12 @@ func (c *HTTPClient) Finish(ctx context.Context, ip string, req proto.FinishRequ
 func (c *HTTPClient) RunQC(ctx context.Context, ip string, req proto.QCRunRequest) (proto.QCRunResponse, error) {
 	var out proto.QCRunResponse
 	err := c.doJSON(ctx, http.MethodPost, c.baseURL(ip)+proto.PathQCRun, req, &out)
+	return out, err
+}
+
+func (c *HTTPClient) ResetAging(ctx context.Context, ip string, req proto.AgingResetRequest) (proto.AgingResetResponse, error) {
+	var out proto.AgingResetResponse
+	err := c.doJSON(ctx, http.MethodPost, c.baseURL(ip)+proto.PathAgingReset, req, &out)
 	return out, err
 }
 

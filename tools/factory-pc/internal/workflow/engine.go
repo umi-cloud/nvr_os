@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"strings"
 	"time"
 
@@ -85,6 +86,23 @@ type FinishRequest struct {
 	FinishAction string `json:"finish_action"` // none / poweroff / reboot
 	QCConfirmed  bool   `json:"qc_confirmed"`  // capabilities.manual_qc_confirm=true 时必填
 	Operator     string `json:"operator"`
+}
+
+// AgingResetRequest 为老化失败解锁重跑请求。
+type AgingResetRequest struct {
+	Reboot   bool   `json:"reboot"`
+	Reason   string `json:"reason,omitempty"`
+	Operator string `json:"operator,omitempty"`
+}
+
+// AgingResetResult 为老化失败解锁重跑结果。
+type AgingResetResult struct {
+	Stage          string `json:"stage"`
+	Action         string `json:"action"`
+	ClearedReason  string `json:"cleared_reason,omitempty"`
+	LedgerFile     string `json:"ledger_file,omitempty"`
+	LedgerError    string `json:"ledger_error,omitempty"`
+	NeedsReconcile bool   `json:"needs_reconcile,omitempty"`
 }
 
 // Engine 实现方案 B（零 SSH 私钥）双 OS 统一产线工作流引擎（全量 capabilities 驱动）。
@@ -398,6 +416,99 @@ func (e *Engine) RunQC(ctx context.Context, snap BoardSnapshot) (proto.QCRunResp
 		BootNonce:     snap.BootNonce,
 		ExpectedStage: "aging-pass",
 	})
+}
+
+// ResetAging 解锁老化失败主板并可选重启重跑（POST /api/v1/aging/reset），同时写入当日台账留痕。
+func (e *Engine) ResetAging(ctx context.Context, snap BoardSnapshot, req AgingResetRequest) (AgingResetResult, error) {
+	var out AgingResetResult
+	if snap.Stage != "pcba-pass" {
+		return out, fmt.Errorf("当前阶段为 %s，解锁重跑老化仅允许在 pcba-pass 老化失败态执行", stageLabel(snap.Stage))
+	}
+	if snap.Aging.Status == "running" {
+		return out, errors.New("主板老化正在正常运行中，禁止解锁重跑")
+	}
+	isFailed := snap.Aging.Status == "fail" || strings.TrimSpace(snap.AgingFail) != ""
+	if !isFailed {
+		return out, errors.New("主板当前不处于老化失败状态，无需解锁重跑")
+	}
+	if e.Ledger != nil {
+		if err := e.Ledger.CheckWritable(); err != nil {
+			return out, err
+		}
+	}
+
+	mac1, mac2 := snapshotMACs(snap)
+	note := strings.TrimSpace(req.Reason)
+	resp, err := e.Agent.ResetAging(ctx, snap.IP, proto.AgingResetRequest{
+		BootNonce:     snap.BootNonce,
+		ExpectedStage: "pcba-pass",
+		Reboot:        req.Reboot,
+		Reason:        note,
+	})
+	if err != nil {
+		var apiErr *agentclient.APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+			friendlyErr := errors.New("板端 factory-agent 版本较旧，不支持远程解锁；请在板端执行 `factory-ctl stage set pcba-pass && reboot`（更新板端镜像后即可一键解锁）")
+			_, _ = e.appendLedger(ledger.Record{
+				Station: "aging_reset", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
+				DeviceSN: snap.SN, MAC1: mac1, MAC2: mac2, StageBefore: "pcba-pass", StageAfter: "pcba-pass",
+				AgingMinutes: snap.Aging.ElapsedS / 60, AgingMaxTempC: snap.Aging.MaxTempC,
+				Result: "FAIL", ErrorMessage: friendlyErr.Error(), Operator: req.Operator,
+			})
+			return out, friendlyErr
+		}
+		_, _ = e.appendLedger(ledger.Record{
+			Station: "aging_reset", Board: snap.Profile.Board, OSFamily: snap.Profile.OSFamily,
+			DeviceSN: snap.SN, MAC1: mac1, MAC2: mac2, StageBefore: "pcba-pass", StageAfter: "pcba-pass",
+			AgingMinutes: snap.Aging.ElapsedS / 60, AgingMaxTempC: snap.Aging.MaxTempC,
+			Result: "FAIL", ErrorMessage: err.Error(), Operator: req.Operator,
+		})
+		return out, fmt.Errorf("解锁重跑老化失败: %w", err)
+	}
+
+	clearedReason := strings.TrimSpace(resp.ClearedReason)
+	if clearedReason == "" {
+		clearedReason = strings.TrimSpace(snap.Aging.FailReason)
+	}
+	if clearedReason == "" {
+		clearedReason = strings.TrimSpace(strings.Split(snap.AgingFail, "\n")[0])
+	}
+	summaryParts := []string{"action=aging_reset"}
+	if clearedReason != "" {
+		summaryParts = append(summaryParts, "cleared_reason="+clearedReason)
+	}
+	if note != "" {
+		summaryParts = append(summaryParts, "note="+note)
+	}
+
+	out.Stage = resp.Stage
+	if out.Stage == "" {
+		out.Stage = "pcba-pass"
+	}
+	out.Action = resp.Action
+	out.ClearedReason = clearedReason
+
+	f, lerr := e.appendLedger(ledger.Record{
+		Station:       "aging_reset",
+		Board:         snap.Profile.Board,
+		OSFamily:      snap.Profile.OSFamily,
+		DeviceSN:      snap.SN,
+		MAC1:          mac1,
+		MAC2:          mac2,
+		StageBefore:   "pcba-pass",
+		StageAfter:    out.Stage,
+		PCBASummary:   strings.Join(summaryParts, " | "),
+		AgingMinutes:  snap.Aging.ElapsedS / 60,
+		AgingMaxTempC: snap.Aging.MaxTempC,
+		Result:        "PASS",
+		Operator:      req.Operator,
+	})
+	out.LedgerFile = f
+	if lerr != nil {
+		out.LedgerError = lerr.Error()
+		out.NeedsReconcile = true
+	}
+	return out, nil
 }
 
 // Finish 执行老化后出货收尾（POST /api/v1/finish：aging-pass -> shipped），全量由 capabilities 驱动。
