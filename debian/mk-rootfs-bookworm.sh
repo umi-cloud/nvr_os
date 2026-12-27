@@ -21,6 +21,9 @@ esac
 if [ ! $VERSION ]; then
 	VERSION="release"
 fi
+if [ -n "${MIN_FW_VERSION:-}" ]; then
+	../tools/ota/write-min-fw-version.sh --validate-only "$MIN_FW_VERSION"
+fi
 echo -e "\033[36m Building bookworm ($VERSION) for $ARCH \033[0m"
 
 finish() {
@@ -663,6 +666,12 @@ FW_VER="${FW_VER#v}"
 sudo sed -i '/^UMI_FW_VERSION=/d; /^FW_VERSION=/d' $TARGET_ROOTFS_DIR/etc/os-release
 printf 'FW_VERSION="%s"\n' "$FW_VER" | sudo tee -a $TARGET_ROOTFS_DIR/etc/os-release > /dev/null
 echo -e "\033[36m 已写入出厂固件版本: FW_VERSION=$FW_VER \033[0m"
+
+# 可选防降级水位(MIN_FW_VERSION): 非空时写入只读根分区 /etc/nvr/min_fw_version(兼容 RAUC 1.8)
+sudo ../tools/ota/write-min-fw-version.sh "$TARGET_ROOTFS_DIR" "${MIN_FW_VERSION:-}"
+if [ -n "${MIN_FW_VERSION:-}" ]; then
+	echo -e "\033[36m 已写入防降级水位: /etc/nvr/min_fw_version=$MIN_FW_VERSION \033[0m"
+fi
 
 sudo rm -f $TARGET_ROOTFS_DIR/usr/bin/qemu-aarch64-static
 

@@ -41,6 +41,13 @@ else
 	echo "警告: 未指定 FW_VERSION 且当前提交无 v[0-9]* tag，出厂固件版本将回退为 3.0.0-alpha.1（正式出货请显式传入 FW_VERSION=X.Y.Z）" >&2
 fi
 
+# 可选防降级水位(MIN_FW_VERSION): 非空时校验 SemVer 并透传写入只读 rootfs /etc/nvr/min_fw_version
+MIN_FW_VERSION="${MIN_FW_VERSION:-}"
+if [ -n "$MIN_FW_VERSION" ]; then
+	./tools/ota/write-min-fw-version.sh --validate-only "$MIN_FW_VERSION"
+	export MIN_FW_VERSION
+fi
+
 ts=$(date +%Y%m%d-%H%M)
 out=rockdev/$board/$board-$ts
 mkdir -p "$out"
@@ -74,6 +81,9 @@ dirty=$(git status --porcelain)
 	echo "芯片      $product"
 	echo "DTS       $dts"
 	echo "固件版本  ${FW_VERSION:-3.0.0-alpha.1(默认兜底)}"
+	if [ -n "${MIN_FW_VERSION:-}" ]; then
+		echo "最低水位  $MIN_FW_VERSION"
+	fi
 	echo "内核      $(cat kernel/include/config/kernel.release)"
 	echo "loader    $(basename "$(readlink -f rockdev/MiniLoaderAll.bin)")"
 	echo "分区表    $(readlink -f rockdev/parameter.txt | sed "s#^$TOP/##")"

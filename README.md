@@ -61,6 +61,7 @@ docker build --network=host -t nvr-os-builder:20.04 docker/
 
 - 优先级：`FW_VERSION` 环境变量 → 当前精确匹配的 `v[0-9]*` Git tag（自动去前导 `v`）→ 无 tag 时兜底 `3.0.0-alpha.1`（`release.sh` 过渡期兼容旧变量 `OTA_VERSION`）。
 - `release.sh` 校验通过后由 `docker/run.sh` 透传 `FW_VERSION` 进容器，写入镜像 `/etc/os-release` 的 `BOARD` 与 `FW_VERSION`，并在产物 `README.txt` 记录 `固件版本`。
+- 可选防降级水位 `MIN_FW_VERSION`（同 SemVer 格式）：传入非空值时经 `docker/run.sh` 透传并在 rootfs 打包阶段写入只读根分区 `/etc/nvr/min_fw_version`（权限 `0644`，单行版本号，兼容 RAUC 1.8）；为空时不写入。
 
 ### 4. RAUC OTA 固件包构建
 
