@@ -557,7 +557,7 @@ func (e *Engine) Finish(ctx context.Context, snap BoardSnapshot, req FinishReque
 		confirmedShipped := checkErr == nil && checkSt.Stage == "shipped"
 		if !confirmedShipped && checkErr != nil {
 			var apiErr *agentclient.APIError
-			if errors.As(checkErr, &apiErr) && (apiErr.StatusCode == http.StatusForbidden || apiErr.Code == "shipped") {
+			if errors.As(checkErr, &apiErr) && apiErr.StatusCode == http.StatusForbidden && apiErr.Code == "shipped" {
 				confirmedShipped = true
 			}
 		}

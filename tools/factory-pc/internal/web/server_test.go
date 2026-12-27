@@ -1424,4 +1424,7 @@ func TestStaticUIClearsQCCheckOnRunQCAndSupportsNeedsReconcile(t *testing.T) {
 	if !strings.Contains(snippet, "qcCheckEl.checked = false") {
 		t.Fatalf("submitRunQC must clear qcCheck before triggering retest, snippet=%s", snippet)
 	}
+	if !strings.Contains(html, "if (resp && resp.ok !== false)") {
+		t.Fatal("submitFinish must guard justFinishedNonce with resp.ok !== false")
+	}
 }

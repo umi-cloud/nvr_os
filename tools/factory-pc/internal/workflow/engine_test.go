@@ -939,4 +939,25 @@ func TestEngineFinishInterruptReconcileBranches(t *testing.T) {
 			t.Fatalf("expected stage_after=unknown result=NEEDS_RECONCILE, got %v", row)
 		}
 	})
+
+	// 分支 3b：回执中断且复查返回非 shipped 的 HTTP 403（如代理拦截/空 code）-> 必须记 NEEDS_RECONCILE，绝不误判为 PASS
+	t.Run("recheck non-shipped 403 records NEEDS_RECONCILE", func(t *testing.T) {
+		dir := t.TempDir()
+		eng := &Engine{
+			Agent: &finishReconcileAgent{
+				finishErr: errors.New("EOF"),
+				statusErr: &agentclient.APIError{StatusCode: http.StatusForbidden, Code: "proxy_blocked", Message: "forbidden"},
+			},
+			Ledger: &ledger.Writer{Dir: dir, Now: func() time.Time { return pcNow }},
+			Now:    func() time.Time { return pcNow },
+		}
+		res, err := eng.Finish(context.Background(), baseSnap, FinishRequest{FinishAction: "poweroff", Operator: "OP4"})
+		if err == nil || !res.NeedsReconcile {
+			t.Fatalf("non-shipped 403 must require reconcile, got res=%+v err=%v", res, err)
+		}
+		row := readLastRow(t, dir)
+		if row[10] != "unknown" || row[14] != "NEEDS_RECONCILE" {
+			t.Fatalf("expected stage_after=unknown result=NEEDS_RECONCILE, got %v", row)
+		}
+	})
 }
