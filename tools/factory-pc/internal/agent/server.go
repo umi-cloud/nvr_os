@@ -69,6 +69,7 @@ type Options struct {
 	QCReportFile   string
 	QCPassFile     string
 	QCFailFile     string
+	QCLockFile     string
 	Now            func() time.Time
 	WriteTimeout   time.Duration       // 写接口独立超时（默认 60s，脱离 HTTP 请求上下文）
 	OnFinish       func(action string) // 写完 HTTP 200 响应后异步触发退出与关机/重启
@@ -99,6 +100,7 @@ type Server struct {
 	qcReportFile   string
 	qcPassFile     string
 	qcFailFile     string
+	qcLockFile     string
 	agingProgFile  string
 	agingJSONFile  string
 	agingFailFile  string
@@ -205,6 +207,7 @@ func NewServer(opts Options) (*Server, error) {
 	qcReport := strings.TrimSpace(opts.QCReportFile)
 	qcPass := strings.TrimSpace(opts.QCPassFile)
 	qcFail := strings.TrimSpace(opts.QCFailFile)
+	qcLock := strings.TrimSpace(opts.QCLockFile)
 	agingProg := DefaultAgingProgressFile
 	agingJSON := DefaultAgingJSONFile
 	agingFail := DefaultAgingFailFile
@@ -221,6 +224,9 @@ func NewServer(opts Options) (*Server, error) {
 		}
 		if qcFail == "" {
 			qcFail = opts.Controller.Paths.QCFailFile()
+		}
+		if qcLock == "" {
+			qcLock = opts.Controller.Paths.QCLockFile()
 		}
 		agingProg = opts.Controller.Paths.AgingProgressFile()
 		agingJSON = opts.Controller.Paths.AgingResultFile()
@@ -276,6 +282,7 @@ func NewServer(opts Options) (*Server, error) {
 		qcReportFile:   qcReport,
 		qcPassFile:     qcPass,
 		qcFailFile:     qcFail,
+		qcLockFile:     qcLock,
 		agingProgFile:  agingProg,
 		agingJSONFile:  agingJSON,
 		agingFailFile:  agingFail,

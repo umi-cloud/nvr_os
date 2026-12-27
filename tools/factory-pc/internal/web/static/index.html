@@ -573,7 +573,7 @@ const AGING_STAGE_LABELS = { running: "老化中", pass: "老化通过", fail: "
 const STATUS_TONES = { running: "warn", pass: "ok", fail: "err" };
 const POOL_STATUS_LABELS = { pending: "待用", reserved: "已保留", used: "已用", skipped: "已跳过" };
 const STATION_LOG_LABELS = { pcba: "单板写号", "pcba-resign": "证书补签", finish: "出货收尾", aging: "老化", aging_reset: "解锁重跑老化" };
-const RESULT_LABELS = { PASS: "通过", OK: "通过", SUCCESS: "通过", FAIL: "失败" };
+const RESULT_LABELS = { PASS: "通过", OK: "通过", SUCCESS: "通过", FAIL: "失败", NEEDS_RECONCILE: "待核对" };
 const QC_STATE_LABELS = { "": "未执行", running: "快检中", pass: "通过", fail: "失败", timeout: "超时" };
 const QC_ITEM_LABELS = { pass: "通过", fail: "失败", pending: "待测", skip: "跳过" };
 const FINISH_ACTION_LABELS = { poweroff: "即将关机装箱", reboot: "即将重启进正式模式", none: "已切换至出货态" };
@@ -959,9 +959,11 @@ function renderToday(today) {
         const tm = r.timestamp_utc ? new Date(r.timestamp_utc).toLocaleTimeString() : "-";
         const resKey = (r.result || "").toUpperCase();
         const ok = ["PASS","OK","SUCCESS"].includes(resKey);
+        const reconcile = resKey === "NEEDS_RECONCILE";
         const stationTxt = STATION_LOG_LABELS[r.station] || r.station || "-";
         const resTxt = RESULT_LABELS[resKey] || r.result || "-";
-        return `<tr class="${ok ? "ok" : "fail"}">
+        const rowClass = ok ? "ok" : (reconcile ? "warn" : "fail");
+        return `<tr class="${rowClass}">
           <td>${esc(tm)}</td><td>${esc(stationTxt)}</td>
           <td><code>${esc(r.device_sn || "-")}</code></td>
           <td><code>${esc(r.mac1 || "-")}</code></td>
@@ -1618,6 +1620,9 @@ async function submitResign() {
 
 async function submitRunQC() {
   if (actionSubmitting) return;
+  // 重测快检时立即清空感官复检勾选，防止旧勾选残留直接放行
+  const qcCheckEl = document.getElementById("qcCheck");
+  if (qcCheckEl) qcCheckEl.checked = false;
   setActionButtonsBusy(true);
   showOutcome("正在触发板端重测整机快检...", "");
   try {

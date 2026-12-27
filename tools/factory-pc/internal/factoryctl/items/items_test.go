@@ -453,3 +453,111 @@ func TestPureGoNetworkRouteParsingSecondaryExclusionPingAndPluginEnv(t *testing.
 		t.Fatalf("expected HDMI_REQUIRED=1, got %v", gotEnv)
 	}
 }
+
+func TestRunQCItemPollsUntilReadyAndPassesImmediatelyWhenReady(t *testing.T) {
+	// 1. 已提前就绪：第 1 次即通过，不 sleep 拖慢
+	t.Run("immediate pass without sleep", func(t *testing.T) {
+		root := t.TempDir()
+		nicDir := filepath.Join(root, "sys", "class", "net", "end0")
+		_ = os.MkdirAll(nicDir, 0o755)
+		_ = os.WriteFile(filepath.Join(nicDir, "carrier"), []byte("1\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(nicDir, "speed"), []byte("1000\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(nicDir, "duplex"), []byte("full\n"), 0o644)
+
+		sleeps := 0
+		env := &Env{
+			Spec:    Spec{EthPrimary: EthSpec{Iface: "end0", MinSpeedMbps: 1000}},
+			RootDir: root,
+			Sleep: func(context.Context, time.Duration) error {
+				sleeps++
+				return nil
+			},
+		}
+		res := env.RunQCItem(context.Background(), "eth", "")
+		if !res.Pass {
+			t.Fatalf("expected immediate pass, got %+v", res)
+		}
+		if sleeps != 0 {
+			t.Fatalf("already-ready device must not sleep, got %d sleeps", sleeps)
+		}
+	})
+
+	// 2. 延迟就绪（模拟机械盘/网口冷启延迟）：第 3 次轮询时设备/链路才就绪，立即通过
+	t.Run("delayed ready passes on 3rd poll", func(t *testing.T) {
+		root := t.TempDir()
+		nicDir := filepath.Join(root, "sys", "class", "net", "end0")
+		_ = os.MkdirAll(nicDir, 0o755)
+		_ = os.WriteFile(filepath.Join(nicDir, "carrier"), []byte("0\n"), 0o644)
+
+		// 同时准备延迟就绪的 SATA 盘（jms578_uas）
+		usbDev := filepath.Join(root, "sys", "devices", "usb1", "1-1")
+		_ = os.MkdirAll(usbDev, 0o755)
+		_ = os.WriteFile(filepath.Join(usbDev, "idVendor"), []byte("152d\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(usbDev, "idProduct"), []byte("0578\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(usbDev, "speed"), []byte("5000\n"), 0o644)
+
+		ethSleeps := 0
+		ethEnv := &Env{
+			Spec:    Spec{EthPrimary: EthSpec{Iface: "end0", MinSpeedMbps: 1000}},
+			RootDir: root,
+			Sleep: func(_ context.Context, _ time.Duration) error {
+				ethSleeps++
+				if ethSleeps == 2 {
+					_ = os.WriteFile(filepath.Join(nicDir, "carrier"), []byte("1\n"), 0o644)
+					_ = os.WriteFile(filepath.Join(nicDir, "speed"), []byte("1000\n"), 0o644)
+					_ = os.WriteFile(filepath.Join(nicDir, "duplex"), []byte("full\n"), 0o644)
+				}
+				return nil
+			},
+		}
+		res := ethEnv.RunQCItem(context.Background(), "eth", "")
+		if !res.Pass || ethSleeps != 2 {
+			t.Fatalf("expected eth pass after 2 sleeps, got res=%+v sleeps=%d", res, ethSleeps)
+		}
+
+		sataSleeps := 0
+		sataEnv := &Env{
+			Spec:    Spec{SATA: &SATASpec{Mode: "jms578_uas", MinReadMbps: 60}},
+			RootDir: root,
+			ReadBlockMB: func(context.Context, string, int) (int, error) {
+				return 180, nil
+			},
+			Sleep: func(_ context.Context, _ time.Duration) error {
+				sataSleeps++
+				if sataSleeps == 2 {
+					blkDir := filepath.Join(root, "sys", "block", "sda")
+					_ = os.MkdirAll(blkDir, 0o755)
+					_ = os.Symlink(usbDev, filepath.Join(blkDir, "device"))
+				}
+				return nil
+			},
+		}
+		sataRes := sataEnv.RunQCItem(context.Background(), "sata", "")
+		if !sataRes.Pass || sataSleeps != 2 {
+			t.Fatalf("expected sata pass after 2 sleeps, got res=%+v sleeps=%d", sataRes, sataSleeps)
+		}
+	})
+
+	// 3. 超时仍未就绪：保留最后一次有意义的失败原因
+	t.Run("timeout preserves last failure reason", func(t *testing.T) {
+		root := t.TempDir()
+		ctx, cancel := context.WithCancel(context.Background())
+		attempts := 0
+		env := &Env{
+			Spec:    Spec{SATA: &SATASpec{Mode: "jms578_uas"}},
+			RootDir: root,
+			Sleep: func(_ context.Context, _ time.Duration) error {
+				attempts++
+				if attempts >= 2 {
+					cancel()
+					return context.Canceled
+				}
+				return nil
+			},
+		}
+		res := env.RunQCItem(ctx, "sata", "")
+		if res.Pass || !strings.Contains(res.Msg, "no disk behind USB3-SATA bridge") {
+			t.Fatalf("expected preserved failure reason on timeout, got %+v", res)
+		}
+	})
+}

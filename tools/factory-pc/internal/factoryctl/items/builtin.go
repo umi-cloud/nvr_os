@@ -7,7 +7,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
+
+const qcPollInterval = 500 * time.Millisecond
 
 // StdinRunner 为支持标准输入管道的可选 Runner 扩展接口（供单测注入 nvr-tee-seal 等命令）。
 type StdinRunner interface {
@@ -75,17 +78,44 @@ func (e *Env) RunPCBAItem(ctx context.Context, name string) Result {
 	}
 }
 
+// pollQCReady 在当前单项上下文超时（item_timeout_sec）内持续轮询等待外设或链路就绪：
+// 首次已就绪时立即返回（不人为拖慢），未就绪时每 500ms 重试直至通过或上下文到期。
+func (e *Env) pollQCReady(ctx context.Context, fn func(context.Context) Result) Result {
+	last := fn(ctx)
+	if last.Pass || last.Skip {
+		return last
+	}
+	for {
+		if ctx.Err() != nil {
+			return last
+		}
+		if err := e.sleep(ctx, qcPollInterval); err != nil {
+			return last
+		}
+		if ctx.Err() != nil {
+			return last
+		}
+		res := fn(ctx)
+		if res.Pass || res.Skip {
+			return res
+		}
+		if strings.TrimSpace(res.Msg) != "" {
+			last = res
+		}
+	}
+}
+
 // RunQCItem 执行单个整机快检内建测项（builtin_items 模式）。
 func (e *Env) RunQCItem(ctx context.Context, name, sn string) Result {
 	switch name {
 	case "sata":
-		return e.runSATA(ctx, true)
+		return e.pollQCReady(ctx, func(c context.Context) Result { return e.runSATA(c, true) })
 	case "eth":
-		return e.runEth(ctx, true)
+		return e.pollQCReady(ctx, func(c context.Context) Result { return e.runEth(c, true) })
 	case "usbeth":
-		return e.runUSBEth(ctx, true)
+		return e.pollQCReady(ctx, func(c context.Context) Result { return e.runUSBEth(c, true) })
 	case "usb":
-		return e.runUSB2(ctx, true)
+		return e.pollQCReady(ctx, func(c context.Context) Result { return e.runUSB2(c, true) })
 	case "rtc":
 		return e.runRTC(ctx, true)
 	case "thermal":
