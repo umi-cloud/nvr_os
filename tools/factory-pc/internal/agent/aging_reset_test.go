@@ -7,10 +7,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"factory-pc/internal/factoryctl"
 	"factory-pc/internal/proto"
 )
 
@@ -196,5 +198,151 @@ func TestHandleAgingResetRejectsInvalidStates(t *testing.T) {
 				t.Fatal("OnFinish must not be called on rejected request")
 			}
 		})
+	}
+}
+
+func TestHandleAgingResetFinishingBlocksRebootWindowWrites(t *testing.T) {
+	failJSON := `{"finished_at":"2026-12-27T10:00:00Z","elapsed_s":1800,"target_s":7200,"reason":"overheat 92C","max_temp_c":92}`
+	files := map[string]string{DefaultAgingFailFile: failJSON}
+	ex := &agingResetMockExec{
+		stage: "pcba-pass",
+		sn:    "SZNVRB1126001964",
+		onStageSet: func() {
+			delete(files, DefaultAgingFailFile)
+		},
+	}
+	srv, err := NewServer(Options{
+		Exec: ex,
+		ReadFile: func(path string) ([]byte, error) {
+			if v, ok := files[path]; ok {
+				return []byte(v), nil
+			}
+			return nil, os.ErrNotExist
+		},
+		OnFinish: func(string) {},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	payload, _ := json.Marshal(proto.AgingResetRequest{
+		BootNonce:     srv.BootNonce(),
+		ExpectedStage: "pcba-pass",
+		Reboot:        true,
+	})
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, proto.PathAgingReset, bytes.NewReader(payload)))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("first reset expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// 重启窗口期内（s.finishing=true），后续写接口必须返回 409 finish_running
+	for _, tc := range []struct {
+		path string
+		body any
+	}{
+		{proto.PathAgingReset, proto.AgingResetRequest{BootNonce: srv.BootNonce(), ExpectedStage: "pcba-pass", Reboot: true}},
+		{proto.PathQCRun, proto.QCRunRequest{BootNonce: srv.BootNonce(), ExpectedStage: "aging-pass"}},
+		{proto.PathFinish, proto.FinishRequest{BootNonce: srv.BootNonce(), ExpectedStage: "aging-pass", Action: "poweroff"}},
+	} {
+		b, _ := json.Marshal(tc.body)
+		r2 := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(r2, httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(b)))
+		if r2.Code != http.StatusConflict {
+			t.Fatalf("%s during reboot window expected 409, got %d: %s", tc.path, r2.Code, r2.Body.String())
+		}
+		var errResp proto.ErrorResponse
+		_ = json.Unmarshal(r2.Body.Bytes(), &errResp)
+		if errResp.Code != "finish_running" {
+			t.Fatalf("%s expected code finish_running, got %q", tc.path, errResp.Code)
+		}
+	}
+}
+
+type stubVendor struct {
+	stage string
+	sn    string
+}
+
+func (v *stubVendor) Ready() bool { return true }
+func (v *stubVendor) ReadInfo(context.Context) (factoryctl.VendorInfo, error) {
+	return factoryctl.VendorInfo{Ready: true, Stage: v.stage, SN: v.sn}, nil
+}
+func (v *stubVendor) ReadStage(context.Context) (string, error) { return v.stage, nil }
+func (v *stubVendor) WriteStage(_ context.Context, stage string) error {
+	v.stage = stage
+	return nil
+}
+func (v *stubVendor) ReadSN(context.Context) (string, error)               { return v.sn, nil }
+func (v *stubVendor) ReadMACs(context.Context) (string, string, error)     { return "", "", nil }
+func (v *stubVendor) WriteIdentity(context.Context, string, string, string) error { return nil }
+
+func TestHandleAgingResetBlockedWhenAgingLockHeld(t *testing.T) {
+	tmp := t.TempDir()
+	paths := factoryctl.Paths{
+		RunDir:      filepath.Join(tmp, "run"),
+		UserdataDir: filepath.Join(tmp, "userdata"),
+		RootDir:     tmp,
+	}
+	if err := os.MkdirAll(paths.RunDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(paths.UserdataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	failJSON := `{"finished_at":"2026-12-27T10:00:00Z","elapsed_s":1200,"target_s":7200,"reason":"npu fail","max_temp_c":78}`
+	if err := os.WriteFile(paths.AgingFailFile(), []byte(failJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctrl := &factoryctl.Controller{
+		Paths:  paths,
+		Vendor: &stubVendor{stage: "pcba-pass", sn: "SZNVRB1126001964"},
+	}
+	srv, err := NewServer(Options{
+		Controller: ctrl,
+		OnFinish:   func(string) {},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 外部持有 aging.lock 模拟老化进程正在运行
+	lock, err := factoryctl.AcquireLock(paths.AgingLockFile())
+	if err != nil {
+		t.Fatalf("acquire aging lock: %v", err)
+	}
+
+	payload, _ := json.Marshal(proto.AgingResetRequest{
+		BootNonce:     srv.BootNonce(),
+		ExpectedStage: "pcba-pass",
+		Reboot:        true,
+	})
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, proto.PathAgingReset, bytes.NewReader(payload)))
+	if rr.Code != http.StatusConflict {
+		lock.Release()
+		t.Fatalf("expected 409 when aging.lock held, got %d: %s", rr.Code, rr.Body.String())
+	}
+	var errResp proto.ErrorResponse
+	_ = json.Unmarshal(rr.Body.Bytes(), &errResp)
+	if errResp.Code != "aging_running" {
+		lock.Release()
+		t.Fatalf("expected error code aging_running, got %q", errResp.Code)
+	}
+	if _, statErr := os.Stat(paths.AgingFailFile()); statErr != nil {
+		lock.Release()
+		t.Fatalf("aging fail file must remain intact when rejected: %v", statErr)
+	}
+
+	// 释放锁后（此前失败未锁死 finishing），再次请求应成功清理
+	lock.Release()
+	rr2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr2, httptest.NewRequest(http.MethodPost, proto.PathAgingReset, bytes.NewReader(payload)))
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("expected 200 after lock released, got %d: %s", rr2.Code, rr2.Body.String())
+	}
+	if _, statErr := os.Stat(paths.AgingFailFile()); !os.IsNotExist(statErr) {
+		t.Fatalf("expected aging fail file removed, stat err=%v", statErr)
 	}
 }

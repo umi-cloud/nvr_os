@@ -1207,6 +1207,32 @@ qc:
 	}
 }
 
+func TestSetStageReturnsErrorWhenPersistedStateCannotBeRemoved(t *testing.T) {
+	tmp := t.TempDir()
+	paths := Paths{
+		RunDir:      filepath.Join(tmp, "run"),
+		UserdataDir: filepath.Join(tmp, "userdata"),
+		RootDir:     tmp,
+	}
+	if err := os.MkdirAll(paths.RunDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 用非空目录占位老化失败文件路径，确保 os.Remove 必然失败（兼容任意用户权限）
+	if err := os.MkdirAll(filepath.Join(paths.AgingFailFile(), "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	v := &memVendor{ready: true, stage: "pcba-pass", sn: "SZNVRB1126001964"}
+	ctrl := &Controller{Paths: paths, Vendor: v}
+
+	err := ctrl.SetStage(context.Background(), "pcba-pass")
+	if err == nil {
+		t.Fatal("expected SetStage to return error when aging fail file cannot be removed")
+	}
+	if !strings.Contains(err.Error(), ".factory-ctl-aging-fail.json") {
+		t.Fatalf("expected error to mention aging fail file path, got %q", err.Error())
+	}
+}
+
 type errVendor struct {
 	ready   bool
 	readErr error

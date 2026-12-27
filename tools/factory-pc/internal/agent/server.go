@@ -1078,10 +1078,22 @@ func (s *Server) handleAgingReset(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.finishing {
 		s.qcMu.Unlock()
-		writeError(w, http.StatusConflict, "finish_running", "出货收尾正在执行或已完成，禁止解锁老化")
+		writeError(w, http.StatusConflict, "finish_running", "出货收尾或重启流程正在执行，禁止解锁老化")
 		return
 	}
+	if req.Reboot {
+		s.finishing = true
+	}
 	s.qcMu.Unlock()
+
+	resetSucceeded := false
+	defer func() {
+		if req.Reboot && !resetSucceeded {
+			s.qcMu.Lock()
+			s.finishing = false
+			s.qcMu.Unlock()
+		}
+	}()
 
 	ctx, cancel := s.writeContext()
 	defer cancel()
@@ -1094,6 +1106,16 @@ func (s *Server) handleAgingReset(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "stage_mismatch",
 			fmt.Sprintf("老化解锁仅允许在 pcba-pass 失败态执行，当前阶段为 %q（预期 %q）", curStage, req.ExpectedStage))
 		return
+	}
+
+	// 进程内 Controller 场景下非阻塞探查并持有 aging.lock，防止并发破坏正在运行的老化进程
+	if s.ctrl != nil {
+		agingLock, lerr := factoryctl.AcquireLock(s.ctrl.Paths.AgingLockFile())
+		if lerr != nil {
+			writeError(w, http.StatusConflict, "aging_running", "老化进程锁已被占用，主板正在执行老化，禁止解锁重跑")
+			return
+		}
+		defer agingLock.Release()
 	}
 
 	ag, failSummary := s.collectAgingStatus(curStage)
@@ -1119,6 +1141,7 @@ func (s *Server) handleAgingReset(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	resetSucceeded = true
 
 	action := "none"
 	if req.Reboot {

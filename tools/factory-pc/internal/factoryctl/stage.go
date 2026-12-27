@@ -45,7 +45,9 @@ func (c *Controller) SetStage(ctx context.Context, stage string) error {
 		filepath.Join(c.Paths.UserdataDir, ".factory-ctl-qc-fail"),
 	}
 	for _, p := range userdataResiduals {
-		_ = os.Remove(p)
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove persisted aging/qc state %s: %w", p, err)
+		}
 	}
 	runCaches := []string{
 		c.Paths.QCReportFile(),
