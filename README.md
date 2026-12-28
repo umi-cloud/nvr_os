@@ -36,6 +36,14 @@ docker build --network=host -t nvr-os-builder:20.04 docker/
 
 ### 1. 正式出货构建（唯一入口）
 
+rootfs 要装入两个不入库的产物，克隆后或版本更新后先在宿主机准备好：
+
+```bash
+./tools/factory-pc/build.sh        # 产测二进制 → tools/factory-pc/dist/factory-ctl
+make -C ../nvr-edge baseline       # nvr-edge 出厂基线 → nvr-edge/out/baseline/
+./debian/sync-nvr-edge.sh          # 校验基线并装入 debian/overlay-nvr/（默认取 ../nvr-edge）
+```
+
 在宿主机直接执行 `./release.sh <板型>`，脚本自动加锁、切 `.BoardConfig.mk`、全量重编 `u-boot` / `kernel` / `debian`、执行 `mkfirmware.sh` 与 `updateimg`（含芯片与板型一致性校验），产物输出到 `rockdev/<板型>/<板型>-<时间>/`（含 `update-*.img`、分区单烧件、`SHA256SUMS`、`README.txt` 及 `.zip`）：
 
 ```bash
@@ -54,6 +62,8 @@ docker build --network=host -t nvr-os-builder:20.04 docker/
 ./mkfirmware.sh                      # 在宿主机跑，汇总到 rockdev/
 ./build.sh updateimg                 # 整机包 rockdev/update.img
 ```
+
+`build.sh debian` 依次调用 `debian/mk-rootfs-bookworm.sh`（装配 rootfs，同样需要上面两个产物）和 `debian/mk-image.sh`（打成 ext4 镜像）。重打 Rockchip 组件 deb 见 [debian/pkgbuild/README.md](debian/pkgbuild/README.md)。
 
 ### 3. 版本号规则与透传
 

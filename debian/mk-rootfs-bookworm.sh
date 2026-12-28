@@ -1,9 +1,9 @@
 #!/bin/bash -e
 
 # NVR headless Debian 12 (bookworm, glibc 2.36) rootfs
-# 调用约定与 mk-rootfs-bullseye.sh 一致: VERSION=release ARCH=arm64 ./mk-rootfs-bookworm.sh
-# 差异: 不依赖 linaro 桌面基底,直接 debootstrap;不装 X/桌面;
-#       安装硬件加速组件: mpp / rga / rknpu2 / libmali(g24p0-x11-wayland-gbm,同时支持 GBM/X11/Wayland)
+# 由 build.sh debian 调用: VERSION=release ARCH=arm64 ./mk-rootfs-bookworm.sh
+# 不依赖 linaro 桌面基底,直接 debootstrap;不装 X/桌面;
+# 安装硬件加速组件: mpp / rga / rknpu2 / libmali(g24p0-x11-wayland-gbm,同时支持 GBM/X11/Wayland)
 
 TARGET_ROOTFS_DIR="binary"
 MIRROR=${MIRROR:-http://deb.debian.org/debian}
@@ -82,8 +82,8 @@ sudo rm -f $TARGET_ROOTFS_DIR/usr/lib/systemd/system/resize-disk.service \
 	$TARGET_ROOTFS_DIR/etc/init.d/resize-disk.sh $TARGET_ROOTFS_DIR/etc/init.d/rockchip.sh \
 	$TARGET_ROOTFS_DIR/etc/init.d/rkwifibt.sh \
 	$TARGET_ROOTFS_DIR/etc/Powermanager/03wifibt $TARGET_ROOTFS_DIR/etc/Powermanager/04wifibt
-# overlay 为 dragon 板(bullseye)共用,其 NetworkManager 配置在本板无用 —— 网络改由
-# systemd-networkd 接管;残留配置目录会误导现场排查,一并移除(勿删 overlay 内的原件)
+# overlay 里的 NetworkManager 配置用不上:网络由 systemd-networkd 接管,
+# 残留配置目录会误导现场排查,一并移除
 sudo rm -rf $TARGET_ROOTFS_DIR/etc/NetworkManager
 # NVR 应用层: nvr-edge 出厂基线 + 引导器 + systemd unit(见 nvr-contracts/docs/nvr-os/nvr-edge-integration.md)
 # 只内置 nvr-edge 一个组件,sidecar/ffmpeg/ffprobe/go2rtc 与引擎 .so、模型均远程下发
