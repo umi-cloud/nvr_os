@@ -19,6 +19,19 @@ if [ -z "$conf" ]; then
 	exit 2
 fi
 
+# rootfs 要装入的两个不入库产物,判断条件与 debian/mk-rootfs-bookworm.sh 相同。
+# 那边要等 uboot、kernel 编完才会查到,这里提前拦下
+missing=0
+if [ ! -f tools/factory-pc/dist/factory-ctl ]; then
+	echo "缺少产测二进制 tools/factory-pc/dist/factory-ctl;先执行 ./tools/factory-pc/build.sh" >&2
+	missing=1
+fi
+if [ ! -x debian/overlay-nvr/usr/local/lib/nvr/nvr-edge ]; then
+	echo "缺少 nvr-edge 出厂基线;先在 nvr-edge 仓执行 make baseline,再执行 ./debian/sync-nvr-edge.sh" >&2
+	missing=1
+fi
+[ "$missing" -eq 0 ] || exit 1
+
 # 同一时刻只允许一次出货构建;直接调 build.sh 的构建不受此锁约束,出货前确认没有别人在编
 mkdir -p rockdev
 exec 9>rockdev/.release.lock
